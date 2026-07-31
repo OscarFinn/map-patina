@@ -24,7 +24,7 @@ const EARTH_RADIUS_M: f64 = 6_378_137.0;
 
 /// Checkerboard tones.
 pub const COLOR_A: [f32; 3] = [50.0 / 255.0, 160.0 / 255.0, 120.0 / 255.0];
-pub const COLOR_B: [f32; 3] = [125.0 / 225.0, 63.0 / 255.0, 43.0 / 255.0];
+pub const COLOR_B: [f32; 3] = [125.0 / 255.0, 63.0 / 255.0, 43.0 / 255.0];
 
 /// Cells per side of the grid.
 pub fn cells_per_side() -> usize {
