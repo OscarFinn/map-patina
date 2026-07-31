@@ -1,0 +1,36 @@
+// Per-tile placement transform, same contract as tile_fill.wgsl's.
+var<immediate> transform: mat4x4f;
+
+// Half-width per `style::LineClass` width-class index, in tile-local (normalized
+// mercator) units, re-evaluated and re-uploaded once per frame from
+// `style::width_px` at the camera's current zoom — see `render::mod`'s doc.
+// Only `.x` of each slot is used; array-of-vec4 (not array<f32>) sidesteps
+// WGSL's 16-byte-stride rule for scalar arrays in uniform buffers.
+// 11: must match `style::LineClass`'s variant count.
+@group(0) @binding(0)
+var<uniform> half_widths: array<vec4f, 11>;
+
+struct VsOut {
+    @builtin(position) pos: vec4f,
+    @location(0) color: vec3f,
+}
+
+@vertex
+fn vs_main(
+    @location(0) pos: vec2f,
+    @location(1) normal: vec2f,
+    @location(2) color: vec3f,
+    @location(3) width_class: u32,
+) -> VsOut {
+    var out: VsOut;
+    let half_width = half_widths[width_class].x;
+    let extruded = pos + normal * half_width;
+    out.pos = transform * vec4f(extruded, 0.0, 1.0);
+    out.color = color;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4f {
+    return vec4f(in.color, 1.0);
+}

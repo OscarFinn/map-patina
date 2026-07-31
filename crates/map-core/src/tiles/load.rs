@@ -35,10 +35,21 @@ impl DiskTileSource {
 
 impl TileSource for DiskTileSource {
     fn load(&self, tile: TileId) -> Option<TileMesh> {
-        let bytes = std::fs::read(self.tile_path(tile)).ok()?;
-        let reader = decode::decode(&bytes).ok()?;
+        let path = self.tile_path(tile);
+        let bytes = std::fs::read(&path)
+            .inspect_err(|e| log_load_failure(tile, &path, e))
+            .ok()?;
+        let reader = decode::decode(&bytes)
+            .inspect_err(|e| log_load_failure(tile, &path, e))
+            .ok()?;
         Some(tessellate_tile(&reader, tile))
     }
+}
+
+/// One log line per failed tile load/decode, so a bad tile is visible in the log
+/// rather than a silent void where it should have rendered.
+fn log_load_failure(tile: TileId, path: &std::path::Path, error: impl std::fmt::Display) {
+    log::warn!("tile {tile:?} at {path:?} failed to load: {error}");
 }
 
 #[cfg(test)]

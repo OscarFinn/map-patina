@@ -14,4 +14,4 @@ pub use id::{Rect, TILE_Z, TileId};
 pub use load::{DiskTileSource, TileSource};
 pub use mesh::{FillMesh, FillVertex, LineMesh, LineVertex, TileMesh};
 pub use resident::resident_set;
-pub use style::{RoadClass, WidthStop, colors, width_px};
+pub use style::{LINE_DRAW_ORDER, LineClass, WidthStop, colors, width_px};

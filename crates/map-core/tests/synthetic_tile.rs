@@ -288,7 +288,7 @@ fn line_vertices_sit_on_the_centreline_with_unit_perpendicular_normals() {
 
     // The one road feature is class "primary" — every line vertex should carry
     // its colour and width class.
-    let primary = map_core::tiles::RoadClass::Primary;
+    let primary = map_core::tiles::LineClass::Primary;
     for v in &line.vertices {
         assert_eq!(v.color, primary.color());
         assert_eq!(v.width_class, primary.width_class_index());
@@ -338,6 +338,100 @@ fn line_vertices_sit_on_the_centreline_with_unit_perpendicular_normals() {
     assert!(
         found_opposite_pair,
         "expected at least one centreline point extruded symmetrically in both directions"
+    );
+}
+
+/// A tile with a "waterway" layer (one untagged linestring — the layer isn't
+/// class-filtered) alongside the same "transportation" primary road
+/// `build_synthetic_tile_bytes` uses.
+fn build_synthetic_tile_with_waterway(extent: u32) -> Vec<u8> {
+    let river_line = encode_line(&[(0, 500), (4000, 500)]);
+    let waterway_layer = Layer {
+        version: 2,
+        name: "waterway".to_string(),
+        keys: vec![],
+        values: vec![],
+        features: vec![Feature {
+            id: Some(1),
+            tags: vec![],
+            r#type: Some(GEOM_TYPE_LINESTRING),
+            geometry: river_line,
+        }],
+        extent: Some(extent),
+    };
+
+    let road_line = encode_line(&[(500, 3000), (3500, 3000)]);
+    let road_layer = Layer {
+        version: 2,
+        name: "transportation".to_string(),
+        keys: vec!["class".to_string()],
+        values: vec![Value {
+            string_value: Some("primary".to_string()),
+        }],
+        features: vec![Feature {
+            id: Some(2),
+            tags: vec![0, 0],
+            r#type: Some(GEOM_TYPE_LINESTRING),
+            geometry: road_line,
+        }],
+        extent: Some(extent),
+    };
+
+    let tile = Tile {
+        layers: vec![waterway_layer, road_layer],
+    };
+    gzip(&tile.encode_to_vec())
+}
+
+#[test]
+fn waterway_lines_are_classified_water_coloured_and_drawn_under_roads() {
+    let extent = 4096;
+    let tile = TileId::new(104, 200);
+    let bytes = build_synthetic_tile_with_waterway(extent);
+    let source = source_with_tile("waterway", tile, &bytes);
+
+    let mesh = source
+        .load(tile)
+        .expect("synthetic tile should decode and tessellate");
+    let line = mesh.line;
+
+    let waterway = map_core::tiles::LineClass::Waterway;
+    let primary = map_core::tiles::LineClass::Primary;
+
+    assert!(
+        line.vertices
+            .iter()
+            .any(|v| v.width_class == waterway.width_class_index()),
+        "expected at least one waterway-classed line vertex"
+    );
+    for v in line
+        .vertices
+        .iter()
+        .filter(|v| v.width_class == waterway.width_class_index())
+    {
+        assert_eq!(
+            v.color,
+            colors::WATER,
+            "waterway lines should be water-coloured"
+        );
+    }
+
+    // `LINE_DRAW_ORDER` puts `Waterway` first (drawn under every road class), and
+    // vertex-buffer order is exactly draw order (see `tessellate`'s doc) — so the
+    // first waterway vertex must precede the first primary-road vertex.
+    let first_waterway = line
+        .vertices
+        .iter()
+        .position(|v| v.width_class == waterway.width_class_index())
+        .expect("waterway vertex present");
+    let first_primary = line
+        .vertices
+        .iter()
+        .position(|v| v.width_class == primary.width_class_index())
+        .expect("primary road vertex present");
+    assert!(
+        first_waterway < first_primary,
+        "waterway should be drawn (and therefore appear in the buffer) before roads"
     );
 }
 

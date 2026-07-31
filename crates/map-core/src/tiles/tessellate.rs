@@ -28,7 +28,7 @@ use mvt_reader::layer::Layer;
 
 use super::id::{Rect, TileId};
 use super::mesh::{FillMesh, FillVertex, LineMesh, LineVertex, TileMesh};
-use super::style::{self, RoadClass};
+use super::style::{self, LineClass};
 
 /// MVT tile extent (local coordinate resolution) assumed when a layer's own
 /// extent is unavailable — per the MVT spec, extent defaults to 4096 when a
@@ -253,38 +253,63 @@ fn tessellate_fills(reader: &Reader, layer_metadata: &[Layer], rect: Rect) -> Fi
     }
 }
 
+/// A line-drawing MVT layer, and how to turn one of its features' tags into the
+/// `LineClass` (width curve + colour) it draws as.
+///
+/// `waterway` has no class-based filter (brief: every feature in the layer is a
+/// waterway, unlike `transportation`'s per-class match) — its classifier ignores
+/// the tags entirely and always returns `Waterway`.
+struct LineLayerRule {
+    layer: &'static str,
+    classify: fn(Option<&str>, Option<&str>) -> Option<LineClass>,
+}
+
+const LINE_SOURCE_LAYERS: &[LineLayerRule] = &[
+    LineLayerRule {
+        layer: "transportation",
+        classify: |class, subclass| LineClass::classify(class?, subclass),
+    },
+    LineLayerRule {
+        layer: "waterway",
+        classify: |_class, _subclass| Some(LineClass::Waterway),
+    },
+];
+
 fn tessellate_lines(reader: &Reader, layer_metadata: &[Layer], rect: Rect) -> LineMesh {
     let mut buffers: VertexBuffers<LineVertex, u32> = VertexBuffers::new();
 
-    let Some(layer) = layer_metadata.iter().find(|l| l.name == "transportation") else {
-        return LineMesh::default();
-    };
-    let Ok(features) = reader.get_features_as::<f32>(layer.layer_index) else {
-        return LineMesh::default();
-    };
-    let frame = TileFrame::new(rect, layer.extent);
-
-    // Bucket by class first (one pass over features) rather than one full scan
-    // per `LINE_DRAW_ORDER` entry: a tile's transportation layer can carry a lot
-    // of features and this is on the hot per-tile-load path.
-    let mut paths: HashMap<u32, LyonPathBuilder> = HashMap::new();
-    for feature in &features {
-        let class = feature_tag(feature.properties.as_ref(), "class");
-        let subclass = feature_tag(feature.properties.as_ref(), "subclass");
-        let Some(class) = class else { continue };
-        let Some(road_class) = RoadClass::classify(class, subclass) else {
+    // Bucket by class first (one pass over each source layer's features) rather
+    // than one full scan per `LINE_DRAW_ORDER` entry: these layers can carry a
+    // lot of features and this is on the hot per-tile-load path. Each class maps
+    // to exactly one source layer, so a shared map keyed by width class (paired
+    // with that layer's own extent/frame) is safe across layers.
+    let mut paths: HashMap<u32, (LyonPathBuilder, TileFrame)> = HashMap::new();
+    for rule in LINE_SOURCE_LAYERS {
+        let Some(layer) = layer_metadata.iter().find(|l| l.name == rule.layer) else {
             continue;
         };
-        let builder = paths
-            .entry(road_class.width_class_index())
-            .or_insert_with(Path::builder);
-        add_line_geometry(&feature.geometry, builder);
+        let Ok(features) = reader.get_features_as::<f32>(layer.layer_index) else {
+            continue;
+        };
+        let frame = TileFrame::new(rect, layer.extent);
+
+        for feature in &features {
+            let class = feature_tag(feature.properties.as_ref(), "class");
+            let subclass = feature_tag(feature.properties.as_ref(), "subclass");
+            let Some(road_class) = (rule.classify)(class, subclass) else {
+                continue;
+            };
+            let (builder, _) = paths
+                .entry(road_class.width_class_index())
+                .or_insert_with(|| (Path::builder(), frame));
+            add_line_geometry(&feature.geometry, builder);
+        }
     }
 
     let mut stroke_tess = StrokeTessellator::new();
     let options = StrokeOptions::default().with_line_width(NOMINAL_STROKE_WIDTH);
     for &road_class in style::LINE_DRAW_ORDER {
-        let Some(builder) = paths.remove(&road_class.width_class_index()) else {
+        let Some((builder, frame)) = paths.remove(&road_class.width_class_index()) else {
             continue;
         };
         let path = builder.build();

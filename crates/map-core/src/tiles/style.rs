@@ -73,11 +73,11 @@ pub const FILL_DRAW_ORDER: &[FillRule] = &[
     },
 ];
 
-/// Road/rail classes the line style table covers. Doubles as the
+/// Line classes the style table covers: roads, rail, waterways. Doubles as the
 /// `LineVertex::width_class` discriminant (`self as u32`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-pub enum RoadClass {
+pub enum LineClass {
     Motorway = 0,
     Trunk = 1,
     Primary = 2,
@@ -88,33 +88,36 @@ pub enum RoadClass {
     Path = 7,
     PathPedestrian = 8,
     Rail = 9,
+    Waterway = 10,
 }
 
-impl RoadClass {
+impl LineClass {
     /// `LineVertex::width_class` value for this class.
     pub fn width_class_index(self) -> u32 {
         self as u32
     }
 
     /// Classifies a `transportation` layer feature's `class` (and, for `path`,
-    /// `subclass`) tag into a `RoadClass`, or `None` if the feature's class isn't
-    /// one the style table covers.
+    /// `subclass`) tag into a `LineClass`, or `None` if the feature's class isn't
+    /// one the style table covers. Never returns `Waterway` — every feature in
+    /// the `waterway` layer maps to it directly (see `tessellate`), unfiltered by
+    /// class, so it has no tag-based classifier of its own.
     ///
     /// `path_pedestrian` is not an OpenMapTiles schema tag value by itself — the
     /// schema encodes it as `class = "path"` with `subclass = "pedestrian"` — so
     /// it's keyed here as that composite, matched before the plain `path` case.
-    pub fn classify(class: &str, subclass: Option<&str>) -> Option<RoadClass> {
+    pub fn classify(class: &str, subclass: Option<&str>) -> Option<LineClass> {
         match class {
-            "motorway" => Some(RoadClass::Motorway),
-            "trunk" => Some(RoadClass::Trunk),
-            "primary" => Some(RoadClass::Primary),
-            "secondary" => Some(RoadClass::Secondary),
-            "tertiary" => Some(RoadClass::Tertiary),
-            "minor" => Some(RoadClass::Minor),
-            "service" => Some(RoadClass::Service),
-            "rail" => Some(RoadClass::Rail),
-            "path" if subclass == Some("pedestrian") => Some(RoadClass::PathPedestrian),
-            "path" => Some(RoadClass::Path),
+            "motorway" => Some(LineClass::Motorway),
+            "trunk" => Some(LineClass::Trunk),
+            "primary" => Some(LineClass::Primary),
+            "secondary" => Some(LineClass::Secondary),
+            "tertiary" => Some(LineClass::Tertiary),
+            "minor" => Some(LineClass::Minor),
+            "service" => Some(LineClass::Service),
+            "rail" => Some(LineClass::Rail),
+            "path" if subclass == Some("pedestrian") => Some(LineClass::PathPedestrian),
+            "path" => Some(LineClass::Path),
             _ => None,
         }
     }
@@ -122,28 +125,30 @@ impl RoadClass {
     /// Flat line colour for this class.
     pub fn color(self) -> [f32; 3] {
         match self {
-            RoadClass::Motorway | RoadClass::Trunk => colors::ROAD_MOTORWAY,
-            RoadClass::Primary | RoadClass::Secondary => colors::ROAD_MAJOR,
-            RoadClass::Tertiary | RoadClass::Minor | RoadClass::Service => colors::ROAD_MINOR,
-            RoadClass::Path | RoadClass::PathPedestrian => colors::ROAD_PATH,
-            RoadClass::Rail => colors::ROAD_RAIL,
+            LineClass::Motorway | LineClass::Trunk => colors::ROAD_MOTORWAY,
+            LineClass::Primary | LineClass::Secondary => colors::ROAD_MAJOR,
+            LineClass::Tertiary | LineClass::Minor | LineClass::Service => colors::ROAD_MINOR,
+            LineClass::Path | LineClass::PathPedestrian => colors::ROAD_PATH,
+            LineClass::Rail => colors::ROAD_RAIL,
+            LineClass::Waterway => colors::WATER,
         }
     }
 }
 
-/// Line draw order, back-to-front: rail under paths under minor roads under
-/// major roads under motorways.
-pub const LINE_DRAW_ORDER: &[RoadClass] = &[
-    RoadClass::Rail,
-    RoadClass::Path,
-    RoadClass::PathPedestrian,
-    RoadClass::Service,
-    RoadClass::Minor,
-    RoadClass::Tertiary,
-    RoadClass::Secondary,
-    RoadClass::Primary,
-    RoadClass::Trunk,
-    RoadClass::Motorway,
+/// Line draw order, back-to-front: waterways under rail under paths under minor
+/// roads under major roads under motorways.
+pub const LINE_DRAW_ORDER: &[LineClass] = &[
+    LineClass::Waterway,
+    LineClass::Rail,
+    LineClass::Path,
+    LineClass::PathPedestrian,
+    LineClass::Service,
+    LineClass::Minor,
+    LineClass::Tertiary,
+    LineClass::Secondary,
+    LineClass::Primary,
+    LineClass::Trunk,
+    LineClass::Motorway,
 ];
 
 /// One zoom-width stop: at `zoom`, a road of the owning class is `px` logical
@@ -253,19 +258,32 @@ const RAIL_STOPS: &[WidthStop] = &[
         px: 2.0,
     },
 ];
+/// Placeholder, not sourced from the basemap style like the road bands above —
+/// wants hand-tuning against real waterway rendering.
+const WATERWAY_STOPS: &[WidthStop] = &[
+    WidthStop {
+        zoom: 13.0,
+        px: 1.0,
+    },
+    WidthStop {
+        zoom: 17.0,
+        px: 3.0,
+    },
+];
 
 /// The zoom-width stop table for `class`. Every table above is non-empty and
 /// sorted ascending by zoom.
-fn stops_for(class: RoadClass) -> &'static [WidthStop] {
+fn stops_for(class: LineClass) -> &'static [WidthStop] {
     match class {
-        RoadClass::Motorway | RoadClass::Trunk => MOTORWAY_TRUNK_STOPS,
-        RoadClass::Primary => PRIMARY_STOPS,
-        RoadClass::Secondary | RoadClass::Tertiary | RoadClass::Minor => {
+        LineClass::Motorway | LineClass::Trunk => MOTORWAY_TRUNK_STOPS,
+        LineClass::Primary => PRIMARY_STOPS,
+        LineClass::Secondary | LineClass::Tertiary | LineClass::Minor => {
             SECONDARY_TERTIARY_MINOR_STOPS
         }
-        RoadClass::Service => SERVICE_STOPS,
-        RoadClass::Path | RoadClass::PathPedestrian => PATH_STOPS,
-        RoadClass::Rail => RAIL_STOPS,
+        LineClass::Service => SERVICE_STOPS,
+        LineClass::Path | LineClass::PathPedestrian => PATH_STOPS,
+        LineClass::Rail => RAIL_STOPS,
+        LineClass::Waterway => WATERWAY_STOPS,
     }
 }
 
@@ -273,7 +291,7 @@ fn stops_for(class: RoadClass) -> &'static [WidthStop] {
 /// `stops_for(class)`'s stops, clamped to the end stop's value outside their
 /// range. Called per frame by the render layer — width is never baked into
 /// tessellated geometry (see `tiles::mesh`'s doc).
-pub fn width_px(class: RoadClass, zoom: f64) -> f32 {
+pub fn width_px(class: LineClass, zoom: f64) -> f32 {
     let stops = stops_for(class);
     let first = stops[0];
     let last = stops[stops.len() - 1];
@@ -301,15 +319,15 @@ mod tests {
     #[test]
     fn path_pedestrian_is_keyed_by_class_and_subclass_composite() {
         assert_eq!(
-            RoadClass::classify("path", Some("pedestrian")),
-            Some(RoadClass::PathPedestrian)
+            LineClass::classify("path", Some("pedestrian")),
+            Some(LineClass::PathPedestrian)
         );
         assert_eq!(
-            RoadClass::classify("path", Some("footway")),
-            Some(RoadClass::Path)
+            LineClass::classify("path", Some("footway")),
+            Some(LineClass::Path)
         );
-        assert_eq!(RoadClass::classify("path", None), Some(RoadClass::Path));
-        assert_eq!(RoadClass::classify("not_a_class", None), None);
+        assert_eq!(LineClass::classify("path", None), Some(LineClass::Path));
+        assert_eq!(LineClass::classify("not_a_class", None), None);
     }
 
     #[test]
@@ -346,20 +364,20 @@ mod tests {
     #[test]
     fn shared_width_bands_match_across_their_classes() {
         assert_eq!(
-            width_px(RoadClass::Motorway, 16.0),
-            width_px(RoadClass::Trunk, 16.0)
+            width_px(LineClass::Motorway, 16.0),
+            width_px(LineClass::Trunk, 16.0)
         );
         assert_eq!(
-            width_px(RoadClass::Secondary, 16.0),
-            width_px(RoadClass::Tertiary, 16.0)
+            width_px(LineClass::Secondary, 16.0),
+            width_px(LineClass::Tertiary, 16.0)
         );
         assert_eq!(
-            width_px(RoadClass::Secondary, 16.0),
-            width_px(RoadClass::Minor, 16.0)
+            width_px(LineClass::Secondary, 16.0),
+            width_px(LineClass::Minor, 16.0)
         );
         assert_eq!(
-            width_px(RoadClass::Path, 16.0),
-            width_px(RoadClass::PathPedestrian, 16.0)
+            width_px(LineClass::Path, 16.0),
+            width_px(LineClass::PathPedestrian, 16.0)
         );
     }
 }

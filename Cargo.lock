@@ -1040,6 +1040,7 @@ dependencies = [
  "flate2",
  "geo-types",
  "glam",
+ "log",
  "lyon",
  "mvt-reader",
  "prost",

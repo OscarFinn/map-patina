@@ -32,7 +32,7 @@ pub struct LineVertex {
     pub pos: [f32; 2],
     pub normal: [f32; 2],
     pub color: [f32; 3],
-    /// `style::RoadClass` discriminant: which zoom-width curve applies.
+    /// `style::LineClass` discriminant: which zoom-width curve applies.
     pub width_class: u32,
 }
 
