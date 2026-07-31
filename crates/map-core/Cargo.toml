@@ -7,3 +7,18 @@ edition.workspace = true
 bytemuck = { version = "1.25.2", features = ["derive"] }
 glam = { version = "0.33.2", features = ["bytemuck"] }
 wgpu = "30.0.0"
+
+# tiles: MVT decode + tessellation, all in this crate.
+# flate2 default backend (miniz_oxide) is pure Rust — no C compiler / system zlib
+# needed, which matters for cargo-ndk cross-compiling to Android.
+flate2 = "1.1.5"
+mvt-reader = "2.4.0"
+geo-types = { version = "0.7", default-features = false }
+lyon = "1.0.19"
+
+[dev-dependencies]
+# Only for tests/synthetic_tile.rs: hand-encoding a tiny MVT tile via the same wire
+# format mvt-reader decodes (its own generated protobuf types are crate-private, so
+# this mirrors the relevant subset of vector_tile.proto locally). Version pinned to
+# what mvt-reader itself resolves so cargo doesn't need two prost versions.
+prost = "0.13"
