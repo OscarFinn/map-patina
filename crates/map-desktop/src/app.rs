@@ -2,6 +2,7 @@
 //! redraw scheduling, and mouse/keyboard input translated into camera gestures.
 
 use std::f64::consts::{PI, TAU};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -10,12 +11,13 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
-use winit::keyboard::ModifiersState;
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use map_core::camera::{Camera, Pose, Viewport};
 use map_core::inertia::Inertia;
 use map_core::render::Engine;
+use map_core::tiles::DiskTileSource;
 
 /// Initial window size, logical px: portrait phone aspect ratio.
 const WINDOW_WIDTH: f64 = 400.0;
@@ -23,6 +25,23 @@ const WINDOW_HEIGHT: f64 = 800.0;
 
 /// Initial zoom: matches the app's starting zoom, for direct comparison.
 const INITIAL_ZOOM: f64 = 14.5;
+
+/// Env var naming the on-disk tile directory (see `DiskTileSource`); unset
+/// falls back to `DEFAULT_TILE_DIR`.
+const TILE_DIR_ENV: &str = "PATINA_TILE_DIR";
+
+/// Default tile directory: the spike's bundled tile set, resolved relative to
+/// the process's working directory — correct when launched via
+/// `cargo run -p map-desktop` from the map-patina repo root.
+const DEFAULT_TILE_DIR: &str = "../patina-map-spike/tiles-data";
+
+/// Resolves the tile directory from `TILE_DIR_ENV`, falling back to
+/// `DEFAULT_TILE_DIR` if the env var is unset.
+fn tile_dir() -> PathBuf {
+    std::env::var(TILE_DIR_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(DEFAULT_TILE_DIR))
+}
 
 /// Right-drag behaviour: rotate unless Shift is held, then pitch.
 #[derive(Clone, Copy)]
@@ -87,8 +106,18 @@ impl ApplicationHandler for App {
         );
 
         let physical = window.inner_size();
-        let engine =
+        let mut engine =
             pollster::block_on(Engine::new(window.clone(), physical.width, physical.height));
+
+        let dir = tile_dir();
+        if dir.is_dir() {
+            engine.set_tile_source(Box::new(DiskTileSource::new(dir)));
+        } else {
+            log::warn!(
+                "tile directory {dir:?} not found (set {TILE_DIR_ENV} to override) — \
+                 map renders void until tiles are available"
+            );
+        }
 
         let logical = physical_to_logical(
             window.scale_factor(),
@@ -225,6 +254,18 @@ impl ApplicationHandler for App {
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if !event.repeat
+                    && event.state == ElementState::Pressed
+                    && event.physical_key == PhysicalKey::Code(KeyCode::KeyB)
+                    && let Some(engine) = &mut self.engine
+                {
+                    engine.toggle_checkerboard();
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if state == ElementState::Pressed

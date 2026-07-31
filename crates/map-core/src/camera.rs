@@ -103,9 +103,8 @@ impl Camera {
     const MAX_PITCH_DEG: f64 = 70.0;
     /// Pitch drag sensitivity: degrees of pitch per viewport-height of drag.
     const PITCH_DRAG_DEG: f64 = 120.0;
-    /// Zoom lower bound: whole world at one 512px "tile" (zoom 0 in the MapLibre
-    /// convention this app is calibrated against).
-    const MIN_ZOOM: f64 = 0.0;
+    /// Zoom lower bound: the app's own minimum zoom (app parity).
+    const MIN_ZOOM: f64 = 14.5;
     /// Zoom upper bound: a conventional map-SDK default: past this, retuning needs
     /// real content to judge against, not a camera-only guess.
     const MAX_ZOOM: f64 = 22.0;
