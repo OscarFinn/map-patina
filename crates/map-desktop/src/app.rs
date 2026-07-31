@@ -30,9 +30,9 @@ const INITIAL_ZOOM: f64 = 14.5;
 /// falls back to `DEFAULT_TILE_DIR`.
 const TILE_DIR_ENV: &str = "PATINA_TILE_DIR";
 
-/// Default tile directory: the spike's bundled tile set, resolved relative to
-/// the process's working directory — correct when launched via
-/// `cargo run -p map-desktop` from the map-patina repo root.
+/// Default tile directory, resolved relative to the process's working
+/// directory — correct when launched via `cargo run -p map-desktop` from the
+/// repo root.
 const DEFAULT_TILE_DIR: &str = "../patina-map-spike/tiles-data";
 
 /// Resolves the tile directory from `TILE_DIR_ENV`, falling back to

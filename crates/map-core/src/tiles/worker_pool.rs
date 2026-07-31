@@ -1,8 +1,6 @@
-//! Generic off-render-thread job pool: a fixed set of worker threads pull
-//! requested `TileId`s off a shared queue, run a caller-supplied job per tile,
-//! and deliver the result back for later draining. Owns only the threading —
-//! no opinion on what the job does (disk read, network fetch, decode,
-//! tessellate, ...), so the same pool backs every `TileSource` built on it.
+//! Generic off-render-thread job pool: worker threads pull requested `TileId`s
+//! off a shared queue, run a caller-supplied job per tile, and deliver results
+//! for draining. Owns only the threading; the job decides what a load is.
 
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -12,8 +10,8 @@ use super::id::TileId;
 use super::mesh::TileMesh;
 
 /// Runs `job` for every requested tile on a fixed pool of `thread_count`
-/// worker threads, message-passing throughout: a tile id in, an
-/// `Option<TileMesh>` out, never a shared reference to either side's data.
+/// worker threads. Message-passing only: a tile id in, an `Option<TileMesh>`
+/// out.
 pub(crate) struct WorkerPool {
     request_tx: Sender<TileId>,
     completion_rx: Receiver<(TileId, Option<TileMesh>)>,
@@ -77,11 +75,8 @@ impl WorkerPool {
 }
 
 impl Drop for WorkerPool {
-    /// Clean, deterministic shutdown: replacing `request_tx` drops the real
-    /// sender, which is every worker's only way to unblock from `recv()` (it
-    /// otherwise blocks indefinitely waiting for the next request). Once every
-    /// worker has observed the disconnect and exited, `join` them so no
-    /// detached thread outlives the pool.
+    /// Replacing `request_tx` disconnects every worker's blocking `recv()`,
+    /// then `join` so no detached thread outlives the pool.
     fn drop(&mut self) {
         self.request_tx = mpsc::channel().0;
         for worker in self.workers.drain(..) {

@@ -61,11 +61,9 @@ const CLEAR_COLOR: wgpu::Color = wgpu::Color {
 /// every backend's guaranteed minimum (Vulkan/DX12: >=128B, Metal: 4096B).
 const TILE_TRANSFORM_IMMEDIATE_BYTES: u32 = 64;
 
-/// Concurrent in-flight tile requests allowed at once (see `TileCache`'s
-/// in-flight bookkeeping). Requests are reissued fresh from the current
-/// nearest-first missing list every frame — no persistent queue — so this cap
-/// is what actually bounds concurrent worker load, not a per-frame issuance
-/// count: with fewer than this many outstanding, `render` tops back up to it.
+/// Concurrent outstanding tile requests allowed. Issued fresh from the
+/// nearest-first missing list every frame (no persistent queue), so this
+/// bounds concurrent worker load, not per-frame issuance.
 const IN_FLIGHT_CAP: usize = 6;
 
 /// GPU-resident tile cap: at least the resident-set hard cap, so a full
@@ -458,28 +456,22 @@ impl Engine {
         self.tile_cache.begin_frame(&resident);
 
         if let Some(source) = &self.tile_source {
-            // Drain first: freeing up in-flight slots before issuing this
-            // frame's new requests is what lets `missing` immediately refill
-            // them, rather than waiting a frame behind every delivery.
+            // Drain before issuing, so freed in-flight slots refill this
+            // same frame.
             for (id, mesh) in source.drain_completed() {
                 match mesh {
                     Some(tile_mesh) => {
                         let gpu_tile = GpuTile::upload(&self.device, &tile_mesh);
                         self.tile_cache.insert(id, gpu_tile);
                     }
-                    // Tombstoning is what stops this tile re-entering `missing`
-                    // (and therefore being re-requested) every subsequent
-                    // frame it's still nearest-first — see `tiles::load`'s doc
-                    // for the failure warn itself, now logged on the worker
-                    // thread that hit it rather than here.
+                    // Tombstone: stops the tile re-entering `missing` while it
+                    // stays resident. The failure warn is logged worker-side.
                     None => self.tile_cache.mark_absent(id),
                 }
             }
 
-            // Unbounded GPU upload above: decode/tessellate already happened
-            // off-thread, so all a delivery costs the render thread is one
-            // buffer upload — trivial even if every in-flight slot lands the
-            // same frame.
+            // Uploads above are unbounded per frame: a delivery only costs the
+            // render thread one buffer upload.
             for id in self.tile_cache.missing(&resident, IN_FLIGHT_CAP) {
                 source.request(id);
                 self.tile_cache.mark_in_flight(id);

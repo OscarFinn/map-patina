@@ -1,6 +1,6 @@
-//! Integration coverage over the real bundled tile set (the spike's
-//! `tiles-data/`), when it's present on this machine. Skips cleanly (prints and
-//! returns, doesn't fail) when it isn't — CI has no tiles.
+//! Integration coverage over the real bundled tile set, when it's present on
+//! this machine. Skips cleanly (prints and returns, doesn't fail) when it
+//! isn't — CI has no tiles.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -14,8 +14,8 @@ use common::wait_for_all;
 /// the expected total decode time, just a backstop against a genuine hang.
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// `PATINA_TILE_DIR` if set, else the spike's bundled tile directory relative to
-/// this crate — the same default the desktop harness resolves.
+/// `PATINA_TILE_DIR` if set, else the bundled tile directory the desktop
+/// harness also defaults to.
 fn tile_dir() -> PathBuf {
     std::env::var("PATINA_TILE_DIR")
         .map(PathBuf::from)

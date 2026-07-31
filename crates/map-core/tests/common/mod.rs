@@ -6,12 +6,9 @@ use std::time::{Duration, Instant};
 
 use map_core::tiles::{TileId, TileMesh, TileSource};
 
-/// Polls `source.drain_completed()` until every id in `ids` has delivered, or
-/// `timeout` elapses overall. Buffers every delivery seen (not just whichever
-/// id is currently awaited), so this stays correct with several requests in
-/// flight at once, where completions can land in any order — a poll that only
-/// looked for one id at a time would silently drop the others it saw along
-/// the way.
+/// Polls `source.drain_completed()` until every id in `ids` has delivered or
+/// `timeout` elapses. Buffers every delivery seen, so completions landing in
+/// any order are never dropped.
 pub fn wait_for_all(
     source: &dyn TileSource,
     ids: &[TileId],

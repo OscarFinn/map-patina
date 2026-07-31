@@ -16,34 +16,18 @@ struct Entry<V> {
 }
 
 /// Keyed by `TileId`. One frame is one `begin_frame` call: it advances the tick
-/// and refreshes every currently-cached, currently-resident entry's recency, so
-/// `evict_above_cap` afterwards has an accurate least-recently-resident ordering.
+/// and refreshes every cached, currently-resident entry's recency, giving
+/// `evict_above_cap` its least-recently-resident ordering.
 ///
-/// `absent` is a set of tombstones: tiles a load attempt already failed for.
-/// `missing` skips them permanently, so a tile past the edge of the bundled
-/// data doesn't re-consume the per-frame load budget (or re-attempt the load,
-/// or re-warn) every single frame it stays nearest-first in the resident set.
-/// No expiry policy for now — the bundled tile set is static within a session,
-/// so a tile that failed once will always fail again; a future network source
-/// wanting a retry-after-N-seconds policy can add that check inside
-/// `missing`/`mark_absent` without callers reshaping anything.
-///
-/// Unbounded growth isn't a practical concern: only tiles that actually entered
-/// a resident set during this session are ever attempted, and the resident set
-/// itself is coverage-quad-bounded and hard-capped per frame (see
-/// `tiles::resident_set`) — even a long session of continuous panning along the
-/// bundled data's edge accumulates at most a few thousand tombstoned `TileId`s
-/// (8 bytes each), nowhere near the full z15 tile universe. No active pruning:
-/// forgetting a tombstone only to immediately re-fail and re-warn for it would
-/// reintroduce exactly the thrash this exists to prevent, for a memory saving
-/// this small a session would never need.
+/// `absent` is the tombstone set: tiles whose load attempt failed. `missing`
+/// skips them permanently — no expiry, the tile set is static within a session.
+/// Never pruned: only tiles that entered a resident set are ever attempted, so
+/// it stays a few thousand ids at most.
 pub(crate) struct TileCache<V> {
     entries: HashMap<TileId, Entry<V>>,
     absent: HashSet<TileId>,
-    /// Tiles requested but not yet delivered (see `mark_in_flight`). Excluded
-    /// from `missing` so the same tile is never requested twice while its
-    /// first request is still outstanding, and counted against the in-flight
-    /// cap `missing` enforces on issuance.
+    /// Tiles requested but not yet delivered. Excluded from `missing` and
+    /// counted against the in-flight cap it enforces.
     in_flight: HashSet<TileId>,
     tick: u64,
 }
@@ -62,8 +46,7 @@ impl<V> TileCache<V> {
         self.entries.contains_key(&id)
     }
 
-    /// Has a load attempt for `id` already failed this session (see the struct
-    /// doc on why that's permanent for now)?
+    /// Has a load attempt for `id` already failed this session?
     pub fn is_absent(&self, id: TileId) -> bool {
         self.absent.contains(&id)
     }
@@ -73,21 +56,17 @@ impl<V> TileCache<V> {
         self.in_flight.contains(&id)
     }
 
-    /// Records `id` as a tombstone: a load attempt for it failed, and `missing`
-    /// should never offer it again. Idempotent — safe to call more than once
-    /// for the same tile. Clears any in-flight bookkeeping for `id`: a
-    /// tombstoning delivery is exactly what ends a request's in-flight state,
-    /// whether or not `id` is still resident (late deliveries for tiles that
-    /// have since left residency are recorded anyway — eviction owns cleanup).
+    /// Tombstones `id`: `missing` never offers it again. Idempotent. Ends any
+    /// in-flight state, even if `id` has left residency — late deliveries are
+    /// recorded; eviction owns cleanup.
     pub fn mark_absent(&mut self, id: TileId) {
         self.absent.insert(id);
         self.in_flight.remove(&id);
     }
 
-    /// Records `id` as requested: `missing` excludes it until it's delivered
-    /// (via `insert` or `mark_absent`) and it counts against the in-flight cap.
-    /// Callers mark a tile in flight themselves, right after actually issuing
-    /// its request — mirrors `mark_absent`'s existing call pattern.
+    /// Records `id` as requested: excluded from `missing` and counted against
+    /// the in-flight cap until delivery (`insert` or `mark_absent`). Callers
+    /// mark it right after issuing the request.
     pub fn mark_in_flight(&mut self, id: TileId) {
         self.in_flight.insert(id);
     }
@@ -108,17 +87,10 @@ impl<V> TileCache<V> {
         }
     }
 
-    /// `resident` tiles not yet cached, not tombstoned as failed, and not
-    /// already in flight, in `resident`'s own order (nearest-first, by the
-    /// resident set's own contract) — so a camera move that reshuffles
-    /// `resident` is naturally reflected the very next call, no memory of any
-    /// prior order. Capped to whatever room is left under `in_flight_cap`
-    /// given tiles already in flight, so issuing every id this returns can
-    /// never push the in-flight count past the cap. Skipping tombstones and
-    /// in-flight tiles here — not just deduplicating cached ones — is what
-    /// keeps issuance flowing to genuinely loadable, not-yet-requested tiles
-    /// instead of being spent every frame on ones already known to fail or
-    /// already underway.
+    /// `resident` tiles not yet cached, tombstoned, or in flight, in
+    /// `resident`'s own nearest-first order, capped to the room left under
+    /// `in_flight_cap`. No memory of prior calls: a camera move that
+    /// reshuffles `resident` is reflected immediately.
     pub fn missing(&self, resident: &[TileId], in_flight_cap: usize) -> Vec<TileId> {
         let room = in_flight_cap.saturating_sub(self.in_flight.len());
         resident
@@ -129,9 +101,8 @@ impl<V> TileCache<V> {
             .collect()
     }
 
-    /// Records a freshly loaded tile as resident as of the current frame.
-    /// Clears any in-flight bookkeeping for `id` (see `mark_absent`'s doc on
-    /// why that's unconditional, not residency-gated).
+    /// Records a freshly loaded tile as resident as of the current frame and
+    /// ends any in-flight state (unconditionally, as `mark_absent` does).
     pub fn insert(&mut self, id: TileId, value: V) {
         self.entries.insert(
             id,
@@ -265,46 +236,45 @@ mod tests {
     }
 
     #[test]
-    fn a_tile_that_failed_to_load_stops_consuming_budget_on_later_frames() {
+    fn a_tile_that_failed_to_load_stops_consuming_request_slots_on_later_frames() {
         let mut cache: TileCache<u32> = TileCache::new();
         let bad = tile(9, 9);
         let resident = vec![bad];
 
         cache.begin_frame(&resident);
         assert_eq!(cache.missing(&resident, 3), vec![bad]);
-        cache.mark_absent(bad); // simulates `TileSource::load` returning `None`
+        cache.mark_absent(bad); // simulates a `None` delivery
 
         // Same tile, still nearest-first every frame — it must never come back.
         for _ in 0..5 {
             cache.begin_frame(&resident);
             assert!(
                 cache.missing(&resident, 3).is_empty(),
-                "a tombstoned tile must not keep consuming the load budget"
+                "a tombstoned tile must not keep consuming request slots"
             );
         }
     }
 
     #[test]
-    fn loadable_tiles_behind_a_wall_of_failed_ones_load_within_the_budget_across_frames() {
+    fn loadable_tiles_behind_a_wall_of_failed_ones_load_within_the_cap_across_frames() {
         let mut cache: TileCache<u32> = TileCache::new();
         let (fail_a, fail_b) = (tile(0, 0), tile(1, 0));
         let (good_c, good_d) = (tile(2, 0), tile(3, 0));
         let resident = vec![fail_a, fail_b, good_c, good_d];
-        let budget = 2;
+        let cap = 2;
 
         // Frame 1: the nearest two are the ones that fail; both get tombstoned.
         cache.begin_frame(&resident);
-        let batch = cache.missing(&resident, budget);
+        let batch = cache.missing(&resident, cap);
         assert_eq!(batch, vec![fail_a, fail_b]);
         for id in batch {
             cache.mark_absent(id);
         }
 
-        // Frame 2: with the failed pair tombstoned, the budget now reaches the
-        // genuinely loadable tiles behind them, instead of being spent again on
-        // the same two failures.
+        // Frame 2: the failed pair is tombstoned, so the cap reaches the
+        // loadable tiles behind them.
         cache.begin_frame(&resident);
-        let batch = cache.missing(&resident, budget);
+        let batch = cache.missing(&resident, cap);
         assert_eq!(batch, vec![good_c, good_d]);
     }
 
@@ -349,22 +319,13 @@ mod tests {
         assert_eq!(missing.len(), 1, "the evicted tile should be reloadable");
     }
 
-    // --- in-flight bookkeeping ---
-    //
-    // These drive a hand-controlled fake `TileSource` frame by frame, mirroring
-    // exactly the sequence `Engine::render` runs each frame (see its doc):
-    // drain completions -> insert/tombstone, then issue new requests from the
-    // current missing list up to the in-flight cap. No real threads, no sleeps
-    // — the test decides exactly when each tile "delivers".
-
     use std::cell::RefCell;
     use std::collections::VecDeque;
 
     use crate::tiles::{TileMesh, TileSource};
 
-    /// A `TileSource` the test drives by hand: `request` just records the id,
-    /// and delivery only happens when the test explicitly queues one via
-    /// `complete` — `drain_completed` never invents a result on its own.
+    /// A `TileSource` driven by hand: `request` records the id;
+    /// `drain_completed` returns only what the test queued via `complete`.
     #[derive(Default)]
     struct FakeSource {
         requested: RefCell<Vec<TileId>>,
@@ -397,9 +358,9 @@ mod tests {
         Some(TileMesh::default())
     }
 
-    /// Mirrors `Engine::render`'s tile-load orchestration for one frame: drain
-    /// completions (insert/tombstone), then issue new requests from the
-    /// current missing list up to `in_flight_cap` — see the module doc.
+    /// Mirrors `Engine::render`'s per-frame tile-load sequence: drain
+    /// completions (insert/tombstone), then issue requests up to the cap.
+    /// No real threads — the test decides exactly when each tile delivers.
     fn drive_frame(
         cache: &mut TileCache<TileId>,
         source: &FakeSource,

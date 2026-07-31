@@ -256,9 +256,9 @@ fn tessellate_fills(reader: &Reader, layer_metadata: &[Layer], rect: Rect) -> Fi
 /// A line-drawing MVT layer, and how to turn one of its features' tags into the
 /// `LineClass` (width curve + colour) it draws as.
 ///
-/// `waterway` has no class-based filter (brief: every feature in the layer is a
-/// waterway, unlike `transportation`'s per-class match) — its classifier ignores
-/// the tags entirely and always returns `Waterway`.
+/// `waterway` has no class-based filter — every feature in the layer is a
+/// waterway, unlike `transportation`'s per-class match — so its classifier
+/// ignores the tags and always returns `Waterway`.
 struct LineLayerRule {
     layer: &'static str,
     classify: fn(Option<&str>, Option<&str>) -> Option<LineClass>,

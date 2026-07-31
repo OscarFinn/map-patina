@@ -25,9 +25,8 @@ use common::wait_for_all;
 /// near the expected decode time, just a backstop against a genuine hang.
 const TILE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Requests `tile` from `source` and blocks (bounded, real threads
-/// underneath) until it delivers — the only entry point `DiskTileSource`
-/// exposes now that loading happens off the render thread.
+/// Requests `tile` from `source` and blocks (bounded, real worker threads
+/// underneath) until it delivers.
 fn load(source: &DiskTileSource, tile: TileId) -> Option<TileMesh> {
     source.request(tile);
     wait_for_all(source, &[tile], TILE_TIMEOUT)

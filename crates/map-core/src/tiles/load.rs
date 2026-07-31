@@ -1,6 +1,5 @@
 //! Non-blocking tile loading: disk read (gzip-aware) -> decode -> tessellate,
-//! off the render thread. `TileSource` is the seam a later network fetch
-//! source replaces without any caller-side rework.
+//! off the render thread.
 
 use std::path::{Path, PathBuf};
 
@@ -10,15 +9,13 @@ use super::mesh::TileMesh;
 use super::tessellate::tessellate_tile;
 use super::worker_pool::WorkerPool;
 
-/// Requests a tile's mesh and, later, delivers it. Implementations may fail
-/// (missing file, corrupt data, network error, ...) — failure is reported as
-/// `None` in the delivered pair, never a panic, so a bad tile never takes down
-/// the resident set around it. `request` never blocks: the actual load runs
-/// off the render thread, and its result surfaces via `drain_completed`.
+/// Requests a tile's mesh and later delivers it. Failure (missing file,
+/// corrupt data, network error, ...) delivers as `None`, never a panic.
+/// `request` never blocks: the load runs off the render thread and its result
+/// surfaces via `drain_completed`.
 pub trait TileSource {
-    /// Starts loading `tile`. Fire-and-forget — does not itself guarantee
-    /// delivery arrives on any particular future frame, only that it will
-    /// arrive via `drain_completed` once the load finishes.
+    /// Starts loading `tile`. Fire-and-forget: the result arrives via some
+    /// later `drain_completed` call, on no particular frame.
     fn request(&self, tile: TileId);
 
     /// Every load that has finished since the last call, in delivery order.
@@ -26,10 +23,8 @@ pub trait TileSource {
     fn drain_completed(&self) -> Vec<(TileId, Option<TileMesh>)>;
 }
 
-/// Worker threads a `DiskTileSource` decodes/tessellates on. Plain
-/// `std::thread`, no async runtime: file I/O + gunzip + protobuf decode +
-/// lyon tessellation are all synchronous work that just needs to happen
-/// somewhere other than the render thread.
+/// Worker threads a `DiskTileSource` loads on. Plain `std::thread`: the work
+/// (file I/O, gunzip, decode, tessellation) is all synchronous.
 const WORKER_THREAD_COUNT: usize = 3;
 
 /// Reads gzip-compressed MVT tiles from a `<dir>/<z>/<x>_<y>.pbf` layout on
@@ -83,14 +78,10 @@ fn load_from_disk(dir: &Path, tile: TileId) -> Option<TileMesh> {
     Some(tessellate_tile(&reader, tile))
 }
 
-/// One log line per failed tile load/decode, so a bad tile is visible in the
-/// log rather than a silent void where it should have rendered. Logged here,
-/// on the worker thread that hit the failure, since that's where the specific
-/// I/O/decode error lives — the completion channel carries only
-/// `Option<TileMesh>` back to the render thread, no error detail.
-/// Stays a single line per tile in practice (not a flood) because the render
-/// loop's tile cache tombstones a tile on its first `None` delivery and never
-/// requests it again — see `render::tile_cache`'s doc.
+/// One warn per failed tile load, so a bad tile is visible rather than a
+/// silent void. Logged on the worker thread because the error detail lives
+/// here — the completion channel carries only `Option<TileMesh>`. Once per
+/// tile in practice: the first `None` delivery tombstones it.
 fn log_load_failure(tile: TileId, path: &Path, error: impl std::fmt::Display) {
     log::warn!("tile {tile:?} at {path:?} failed to load: {error}");
 }
