@@ -5,8 +5,20 @@
 //! with a real GPU-buffer payload.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use crate::tiles::TileId;
+
+/// Backoff base for a `Transient` delivery: not-before = now + base * 2^attempts.
+const RETRY_BACKOFF_BASE: Duration = Duration::from_secs(1);
+/// No tile waits longer than this between retries.
+const RETRY_BACKOFF_CAP: Duration = Duration::from_secs(60);
+
+/// Exponential-backoff bookkeeping for a tile that has delivered `Transient`.
+struct Retry {
+    attempts: u32,
+    not_before: Instant,
+}
 
 struct Entry<V> {
     value: V,
@@ -19,16 +31,21 @@ struct Entry<V> {
 /// and refreshes every cached, currently-resident entry's recency, giving
 /// `evict_above_cap` its least-recently-resident ordering.
 ///
-/// `absent` is the tombstone set: tiles whose load attempt failed. `missing`
-/// skips them permanently — no expiry, the tile set is static within a session.
-/// Never pruned: only tiles that entered a resident set are ever attempted, so
-/// it stays a few thousand ids at most.
+/// `absent` is the tombstone set: tiles whose load attempt failed permanently.
+/// `missing` skips them for good — no expiry, the tile set is static within a
+/// session. `retry` is the transient counterpart: tiles due another attempt only
+/// after their backoff's not-before instant passes. Neither set is ever pruned:
+/// only tiles that entered a resident set are ever attempted, so each stays a
+/// few thousand ids at most.
 pub(crate) struct TileCache<V> {
     entries: HashMap<TileId, Entry<V>>,
     absent: HashSet<TileId>,
     /// Tiles requested but not yet delivered. Excluded from `missing` and
     /// counted against the in-flight cap it enforces.
     in_flight: HashSet<TileId>,
+    /// Backoff state for tiles that have delivered `Transient` at least once.
+    /// Cleared on a `Loaded` delivery; absent tiles don't need it (permanent).
+    retry: HashMap<TileId, Retry>,
     tick: u64,
 }
 
@@ -38,6 +55,7 @@ impl<V> TileCache<V> {
             entries: HashMap::new(),
             absent: HashSet::new(),
             in_flight: HashSet::new(),
+            retry: HashMap::new(),
             tick: 0,
         }
     }
@@ -62,13 +80,32 @@ impl<V> TileCache<V> {
     pub fn mark_absent(&mut self, id: TileId) {
         self.absent.insert(id);
         self.in_flight.remove(&id);
+        self.retry.remove(&id);
     }
 
     /// Records `id` as requested: excluded from `missing` and counted against
-    /// the in-flight cap until delivery (`insert` or `mark_absent`). Callers
-    /// mark it right after issuing the request.
+    /// the in-flight cap until delivery (`insert`, `mark_absent`, or
+    /// `mark_transient`). Callers mark it right after issuing the request.
     pub fn mark_in_flight(&mut self, id: TileId) {
         self.in_flight.insert(id);
+    }
+
+    /// Records a `Transient` delivery: bumps `id`'s attempt count and schedules
+    /// when it re-enters `missing`, doubling the backoff each attempt up to
+    /// `RETRY_BACKOFF_CAP`. Ends in-flight state, same as `insert`/`mark_absent`.
+    pub fn mark_transient(&mut self, id: TileId, now: Instant) {
+        let attempts = self.retry.get(&id).map_or(0, |r| r.attempts) + 1;
+        let backoff = RETRY_BACKOFF_BASE
+            .saturating_mul(1u32.checked_shl(attempts).unwrap_or(u32::MAX))
+            .min(RETRY_BACKOFF_CAP);
+        self.retry.insert(
+            id,
+            Retry {
+                attempts,
+                not_before: now + backoff,
+            },
+        );
+        self.in_flight.remove(&id);
     }
 
     pub fn get(&self, id: TileId) -> Option<&V> {
@@ -87,22 +124,27 @@ impl<V> TileCache<V> {
         }
     }
 
-    /// `resident` tiles not yet cached, tombstoned, or in flight, in
-    /// `resident`'s own nearest-first order, capped to the room left under
-    /// `in_flight_cap`. No memory of prior calls: a camera move that
-    /// reshuffles `resident` is reflected immediately.
-    pub fn missing(&self, resident: &[TileId], in_flight_cap: usize) -> Vec<TileId> {
+    /// `resident` tiles not yet cached, tombstoned, in flight, or backed off
+    /// past `now`, in `resident`'s own nearest-first order, capped to the room
+    /// left under `in_flight_cap`. No memory of prior calls beyond retry state:
+    /// a camera move that reshuffles `resident` is reflected immediately.
+    pub fn missing(&self, resident: &[TileId], in_flight_cap: usize, now: Instant) -> Vec<TileId> {
         let room = in_flight_cap.saturating_sub(self.in_flight.len());
         resident
             .iter()
             .copied()
-            .filter(|id| !self.contains(*id) && !self.is_absent(*id) && !self.is_in_flight(*id))
+            .filter(|id| {
+                !self.contains(*id)
+                    && !self.is_absent(*id)
+                    && !self.is_in_flight(*id)
+                    && self.retry.get(id).is_none_or(|r| now >= r.not_before)
+            })
             .take(room)
             .collect()
     }
 
     /// Records a freshly loaded tile as resident as of the current frame and
-    /// ends any in-flight state (unconditionally, as `mark_absent` does).
+    /// ends any in-flight/retry state (unconditionally, as `mark_absent` does).
     pub fn insert(&mut self, id: TileId, value: V) {
         self.entries.insert(
             id,
@@ -112,6 +154,7 @@ impl<V> TileCache<V> {
             },
         );
         self.in_flight.remove(&id);
+        self.retry.remove(&id);
     }
 
     /// Evicts least-recently-resident entries until at most `cap` remain, never
@@ -163,10 +206,10 @@ mod tests {
         let cache: TileCache<u32> = TileCache::new();
         let resident = vec![tile(1, 1), tile(2, 2), tile(3, 3), tile(4, 4)];
 
-        let batch = cache.missing(&resident, 2);
+        let batch = cache.missing(&resident, 2, Instant::now());
         assert_eq!(batch, vec![tile(1, 1), tile(2, 2)]);
 
-        let all = cache.missing(&resident, 100);
+        let all = cache.missing(&resident, 100, Instant::now());
         assert_eq!(all, resident);
     }
 
@@ -177,7 +220,7 @@ mod tests {
         cache.begin_frame(&resident);
         cache.insert(tile(2, 2), 42);
 
-        let batch = cache.missing(&resident, 10);
+        let batch = cache.missing(&resident, 10, Instant::now());
         assert_eq!(batch, vec![tile(1, 1), tile(3, 3)]);
     }
 
@@ -242,14 +285,14 @@ mod tests {
         let resident = vec![bad];
 
         cache.begin_frame(&resident);
-        assert_eq!(cache.missing(&resident, 3), vec![bad]);
-        cache.mark_absent(bad); // simulates a `None` delivery
+        assert_eq!(cache.missing(&resident, 3, Instant::now()), vec![bad]);
+        cache.mark_absent(bad); // simulates an `Absent` delivery
 
         // Same tile, still nearest-first every frame — it must never come back.
         for _ in 0..5 {
             cache.begin_frame(&resident);
             assert!(
-                cache.missing(&resident, 3).is_empty(),
+                cache.missing(&resident, 3, Instant::now()).is_empty(),
                 "a tombstoned tile must not keep consuming request slots"
             );
         }
@@ -265,7 +308,7 @@ mod tests {
 
         // Frame 1: the nearest two are the ones that fail; both get tombstoned.
         cache.begin_frame(&resident);
-        let batch = cache.missing(&resident, cap);
+        let batch = cache.missing(&resident, cap, Instant::now());
         assert_eq!(batch, vec![fail_a, fail_b]);
         for id in batch {
             cache.mark_absent(id);
@@ -274,7 +317,7 @@ mod tests {
         // Frame 2: the failed pair is tombstoned, so the cap reaches the
         // loadable tiles behind them.
         cache.begin_frame(&resident);
-        let batch = cache.missing(&resident, cap);
+        let batch = cache.missing(&resident, cap, Instant::now());
         assert_eq!(batch, vec![good_c, good_d]);
     }
 
@@ -290,7 +333,7 @@ mod tests {
         for _ in 0..10 {
             cache.begin_frame(&[bad]);
             assert!(cache.is_absent(bad), "tombstone must not expire");
-            assert!(!cache.missing(&[bad], 10).contains(&bad));
+            assert!(!cache.missing(&[bad], 10, Instant::now()).contains(&bad));
         }
     }
 
@@ -315,21 +358,112 @@ mod tests {
         assert_eq!(evicted.len(), 1);
 
         let resident: Vec<TileId> = (0..5u32).map(|i| tile(i, 0)).collect();
-        let missing = cache.missing(&resident, 10);
+        let missing = cache.missing(&resident, 10, Instant::now());
         assert_eq!(missing.len(), 1, "the evicted tile should be reloadable");
+    }
+
+    #[test]
+    fn a_transient_delivery_sets_not_before_and_is_retried_once_it_passes() {
+        let mut cache: TileCache<u32> = TileCache::new();
+        let flaky = tile(7, 7);
+        let t0 = Instant::now();
+
+        cache.begin_frame(&[flaky]);
+        assert_eq!(cache.missing(&[flaky], 10, t0), vec![flaky]);
+        cache.mark_transient(flaky, t0);
+
+        // Immediately after: still backed off, must not be re-issued.
+        assert!(
+            cache.missing(&[flaky], 10, t0).is_empty(),
+            "a freshly transient tile must not be retried before its backoff"
+        );
+        // Just before not-before (base backoff is 1s * 2^1 = 2s): still withheld.
+        assert!(
+            cache
+                .missing(&[flaky], 10, t0 + Duration::from_millis(1999))
+                .is_empty()
+        );
+        // Once not-before has passed: eligible again.
+        assert_eq!(
+            cache.missing(&[flaky], 10, t0 + Duration::from_secs(2)),
+            vec![flaky],
+            "backoff elapsed: the tile must re-enter eligibility"
+        );
+    }
+
+    #[test]
+    fn repeated_transient_deliveries_double_the_backoff_up_to_the_cap() {
+        let mut cache: TileCache<u32> = TileCache::new();
+        let flaky = tile(8, 8);
+        let mut t = Instant::now();
+
+        // Attempt 1: 2s backoff (base 1s * 2^1).
+        cache.mark_transient(flaky, t);
+        assert!(
+            cache
+                .missing(&[flaky], 10, t + Duration::from_millis(1999))
+                .is_empty()
+        );
+        t += Duration::from_secs(2);
+        assert_eq!(cache.missing(&[flaky], 10, t), vec![flaky]);
+
+        // Attempt 2: 4s backoff (base 1s * 2^2).
+        cache.mark_transient(flaky, t);
+        assert!(
+            cache
+                .missing(&[flaky], 10, t + Duration::from_millis(3999))
+                .is_empty()
+        );
+        t += Duration::from_secs(4);
+        assert_eq!(cache.missing(&[flaky], 10, t), vec![flaky]);
+
+        // Many more failures: backoff never exceeds the 60s cap.
+        for _ in 0..10 {
+            cache.mark_transient(flaky, t);
+        }
+        assert!(
+            cache
+                .missing(&[flaky], 10, t + Duration::from_secs(59))
+                .is_empty()
+        );
+        assert_eq!(
+            cache.missing(&[flaky], 10, t + Duration::from_secs(60)),
+            vec![flaky],
+            "backoff must be capped at 60s regardless of attempt count"
+        );
+    }
+
+    #[test]
+    fn a_loaded_delivery_clears_retry_state() {
+        let mut cache: TileCache<u32> = TileCache::new();
+        let id = tile(3, 3);
+        let t0 = Instant::now();
+
+        cache.mark_transient(id, t0);
+        assert!(cache.missing(&[id], 10, t0).is_empty());
+
+        cache.insert(id, 1);
+        // Now cached, so `missing` would exclude it anyway; evict it and confirm
+        // it's immediately eligible again rather than still backed off.
+        cache.evict_above_cap(0, &[]);
+        assert_eq!(
+            cache.missing(&[id], 10, t0),
+            vec![id],
+            "insert must clear retry state, not just membership"
+        );
     }
 
     use std::cell::RefCell;
     use std::collections::VecDeque;
 
-    use crate::tiles::{TileMesh, TileSource};
+    use crate::tiles::{LoadOutcome, TileMesh, TileSource};
 
     /// A `TileSource` driven by hand: `request` records the id;
     /// `drain_completed` returns only what the test queued via `complete`.
     #[derive(Default)]
     struct FakeSource {
         requested: RefCell<Vec<TileId>>,
-        pending: RefCell<VecDeque<(TileId, Option<TileMesh>)>>,
+        pending: RefCell<VecDeque<(TileId, LoadOutcome)>>,
     }
 
     impl FakeSource {
@@ -338,8 +472,8 @@ mod tests {
         }
 
         /// Queues `id`'s delivery for the next `drain_completed` call.
-        fn complete(&self, id: TileId, mesh: Option<TileMesh>) {
-            self.pending.borrow_mut().push_back((id, mesh));
+        fn complete(&self, id: TileId, outcome: LoadOutcome) {
+            self.pending.borrow_mut().push_back((id, outcome));
         }
     }
 
@@ -348,33 +482,35 @@ mod tests {
             self.requested.borrow_mut().push(tile);
         }
 
-        fn drain_completed(&self) -> Vec<(TileId, Option<TileMesh>)> {
+        fn drain_completed(&self) -> Vec<(TileId, LoadOutcome)> {
             self.pending.borrow_mut().drain(..).collect()
         }
     }
 
-    /// One tile, present (as opposed to absent).
-    fn present() -> Option<TileMesh> {
-        Some(TileMesh::default())
+    /// One tile, loaded (as opposed to absent/transient).
+    fn present() -> LoadOutcome {
+        LoadOutcome::Loaded(TileMesh::default())
     }
 
     /// Mirrors `Engine::render`'s per-frame tile-load sequence: drain
-    /// completions (insert/tombstone), then issue requests up to the cap.
-    /// No real threads — the test decides exactly when each tile delivers.
+    /// completions (insert/tombstone/back off), then issue requests up to the
+    /// cap. No real threads — the test decides exactly when each tile delivers.
     fn drive_frame(
         cache: &mut TileCache<TileId>,
         source: &FakeSource,
         resident: &[TileId],
         in_flight_cap: usize,
+        now: Instant,
     ) {
         cache.begin_frame(resident);
-        for (id, mesh) in source.drain_completed() {
-            match mesh {
-                Some(_) => cache.insert(id, id),
-                None => cache.mark_absent(id),
+        for (id, outcome) in source.drain_completed() {
+            match outcome {
+                LoadOutcome::Loaded(_) => cache.insert(id, id),
+                LoadOutcome::Absent => cache.mark_absent(id),
+                LoadOutcome::Transient => cache.mark_transient(id, now),
             }
         }
-        for id in cache.missing(resident, in_flight_cap) {
+        for id in cache.missing(resident, in_flight_cap, now) {
             source.request(id);
             cache.mark_in_flight(id);
         }
@@ -386,14 +522,15 @@ mod tests {
         let source = FakeSource::default();
         let resident: Vec<TileId> = (0..10u32).map(|i| tile(i, 0)).collect();
         let cap = 3;
+        let now = Instant::now();
 
-        drive_frame(&mut cache, &source, &resident, cap);
+        drive_frame(&mut cache, &source, &resident, cap, now);
         assert_eq!(source.requested_ids().len(), 3, "first frame fills the cap");
         assert_eq!(cache.in_flight_len(), 3);
 
         // Nothing has delivered yet: the cap is already full, so a second
         // frame must not issue any further requests.
-        drive_frame(&mut cache, &source, &resident, cap);
+        drive_frame(&mut cache, &source, &resident, cap, now);
         assert_eq!(
             source.requested_ids().len(),
             3,
@@ -407,15 +544,16 @@ mod tests {
         let mut cache: TileCache<TileId> = TileCache::new();
         let source = FakeSource::default();
         let resident = vec![tile(0, 0), tile(1, 0)];
+        let now = Instant::now();
 
-        drive_frame(&mut cache, &source, &resident, 10);
+        drive_frame(&mut cache, &source, &resident, 10, now);
         assert_eq!(source.requested_ids(), resident);
 
         // Same resident set, several more frames, still nothing delivered:
         // both tiles are in flight throughout, so they must never reappear in
         // `missing` or get requested a second time.
         for _ in 0..5 {
-            drive_frame(&mut cache, &source, &resident, 10);
+            drive_frame(&mut cache, &source, &resident, 10, now);
         }
         assert_eq!(
             source.requested_ids(),
@@ -430,13 +568,14 @@ mod tests {
         let source = FakeSource::default();
         let (good, bad) = (tile(0, 0), tile(1, 0));
         let resident = vec![good, bad];
+        let now = Instant::now();
 
-        drive_frame(&mut cache, &source, &resident, 10);
+        drive_frame(&mut cache, &source, &resident, 10, now);
         assert!(cache.is_in_flight(good) && cache.is_in_flight(bad));
 
         source.complete(good, present());
-        source.complete(bad, None);
-        drive_frame(&mut cache, &source, &resident, 10);
+        source.complete(bad, LoadOutcome::Absent);
+        drive_frame(&mut cache, &source, &resident, 10, now);
 
         assert!(cache.contains(good), "successful delivery must insert");
         assert!(!cache.is_in_flight(good), "delivery clears in-flight");
@@ -449,16 +588,17 @@ mod tests {
         let mut cache: TileCache<TileId> = TileCache::new();
         let source = FakeSource::default();
         let (near_a, near_b, far_c) = (tile(0, 0), tile(1, 0), tile(2, 0));
+        let now = Instant::now();
 
         // Frame 1: cap only reaches the nearest tile.
-        drive_frame(&mut cache, &source, &[near_a, near_b, far_c], 1);
+        drive_frame(&mut cache, &source, &[near_a, near_b, far_c], 1, now);
         assert_eq!(source.requested_ids(), vec![near_a]);
 
         // The in-flight tile delivers, freeing a cap slot; the camera has also
         // moved, reordering the resident list so `far_c` is now nearest. The
         // very next frame must follow that new order, not remember the old one.
         source.complete(near_a, present());
-        drive_frame(&mut cache, &source, &[far_c, near_b], 1);
+        drive_frame(&mut cache, &source, &[far_c, near_b], 1, now);
         assert_eq!(
             source.requested_ids(),
             vec![near_a, far_c],
@@ -471,16 +611,17 @@ mod tests {
         let mut cache: TileCache<TileId> = TileCache::new();
         let source = FakeSource::default();
         let (near, never_reached) = (tile(0, 0), tile(1, 0));
+        let now = Instant::now();
 
         // Cap of 1: `never_reached` is missing but not issued this frame.
-        drive_frame(&mut cache, &source, &[near, never_reached], 1);
+        drive_frame(&mut cache, &source, &[near, never_reached], 1, now);
         assert_eq!(source.requested_ids(), vec![near]);
 
         // Camera moves on: `never_reached` drops out of residency before ever
         // being requested. `near` (already cached once its delivery lands)
         // stays resident, so this frame has nothing new to issue.
         source.complete(near, present());
-        drive_frame(&mut cache, &source, &[near], 1);
+        drive_frame(&mut cache, &source, &[near], 1, now);
 
         assert_eq!(
             source.requested_ids(),
@@ -494,8 +635,9 @@ mod tests {
         let mut cache: TileCache<TileId> = TileCache::new();
         let source = FakeSource::default();
         let id = tile(0, 0);
+        let now = Instant::now();
 
-        drive_frame(&mut cache, &source, &[id], 10);
+        drive_frame(&mut cache, &source, &[id], 10, now);
         assert!(cache.is_in_flight(id));
 
         // The camera moves away before the delivery arrives.
@@ -506,10 +648,11 @@ mod tests {
         // eviction (driven by residency) owns cleaning it back up later, not
         // the delivery path.
         source.complete(id, present());
-        for (delivered_id, mesh) in source.drain_completed() {
-            match mesh {
-                Some(_) => cache.insert(delivered_id, delivered_id),
-                None => cache.mark_absent(delivered_id),
+        for (delivered_id, outcome) in source.drain_completed() {
+            match outcome {
+                LoadOutcome::Loaded(_) => cache.insert(delivered_id, delivered_id),
+                LoadOutcome::Absent => cache.mark_absent(delivered_id),
+                LoadOutcome::Transient => cache.mark_transient(delivered_id, now),
             }
         }
         assert!(cache.contains(id), "late delivery must still be inserted");

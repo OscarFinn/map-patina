@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use map_core::tiles::{TileId, TileMesh, TileSource};
+use map_core::tiles::{LoadOutcome, TileId, TileSource};
 
 /// Polls `source.drain_completed()` until every id in `ids` has delivered or
 /// `timeout` elapses. Buffers every delivery seen, so completions landing in
@@ -13,12 +13,12 @@ pub fn wait_for_all(
     source: &dyn TileSource,
     ids: &[TileId],
     timeout: Duration,
-) -> HashMap<TileId, Option<TileMesh>> {
+) -> HashMap<TileId, LoadOutcome> {
     let deadline = Instant::now() + timeout;
     let mut results = HashMap::new();
     while results.len() < ids.len() {
-        for (id, mesh) in source.drain_completed() {
-            results.insert(id, mesh);
+        for (id, outcome) in source.drain_completed() {
+            results.insert(id, outcome);
         }
         if results.len() < ids.len() {
             assert!(

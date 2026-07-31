@@ -3,6 +3,7 @@
 //! raw MVT bytes into a styled, tessellated `TileMesh`.
 
 mod decode;
+mod http_source;
 mod id;
 mod load;
 mod mesh;
@@ -11,8 +12,9 @@ mod style;
 mod tessellate;
 mod worker_pool;
 
+pub use http_source::HttpTileSource;
 pub use id::{Rect, TILE_Z, TileId};
-pub use load::{DiskTileSource, TileSource};
+pub use load::{DiskTileSource, LoadOutcome, TileSource};
 pub use mesh::{FillMesh, FillVertex, LineMesh, LineVertex, TileMesh};
 pub use resident::resident_set;
 pub use style::{LINE_DRAW_ORDER, LineClass, WidthStop, colors, width_px};

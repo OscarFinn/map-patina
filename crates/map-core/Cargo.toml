@@ -17,6 +17,11 @@ mvt-reader = "2.4.0"
 geo-types = { version = "0.7", default-features = false }
 lyon = "1.0.19"
 
+# HTTP tile fetch: blocking, rustls (pure-Rust TLS, no C deps), no async runtime.
+# gzip left off deliberately — MapTiler's response body is stored raw as fetched
+# and gunzipped by the existing decode path, not by the HTTP client.
+ureq = { version = "3.3", default-features = false, features = ["rustls"] }
+
 [dev-dependencies]
 # Only for tests/synthetic_tile.rs: hand-encoding a tiny MVT tile via the same wire
 # format mvt-reader decodes (its own generated protobuf types are crate-private, so

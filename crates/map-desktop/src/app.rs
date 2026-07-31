@@ -17,7 +17,7 @@ use winit::window::{Window, WindowId};
 use map_core::camera::{Camera, Pose, Viewport};
 use map_core::inertia::Inertia;
 use map_core::render::Engine;
-use map_core::tiles::DiskTileSource;
+use map_core::tiles::{DiskTileSource, HttpTileSource};
 
 /// Initial window size, logical px: portrait phone aspect ratio.
 const WINDOW_WIDTH: f64 = 400.0;
@@ -26,8 +26,9 @@ const WINDOW_HEIGHT: f64 = 800.0;
 /// Initial zoom: matches the app's starting zoom, for direct comparison.
 const INITIAL_ZOOM: f64 = 14.5;
 
-/// Env var naming the on-disk tile directory (see `DiskTileSource`); unset
-/// falls back to `DEFAULT_TILE_DIR`.
+/// Env var naming the on-disk bundled tile directory (see `DiskTileSource`);
+/// unset falls back to `DEFAULT_TILE_DIR`. Always the offline bundled set,
+/// never the network cache.
 const TILE_DIR_ENV: &str = "PATINA_TILE_DIR";
 
 /// Default tile directory, resolved relative to the process's working
@@ -41,6 +42,45 @@ fn tile_dir() -> PathBuf {
     std::env::var(TILE_DIR_ENV)
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(DEFAULT_TILE_DIR))
+}
+
+/// MapTiler API key env var. Set -> tiles fetch over the network behind a disk
+/// cache; unset -> the bundled `DiskTileSource`, offline.
+const MAPTILER_KEY_ENV: &str = "MAPTILER_KEY";
+
+/// Env var naming the network tile cache directory (see `HttpTileSource`);
+/// unset falls back to `DEFAULT_CACHE_DIR`.
+const CACHE_DIR_ENV: &str = "PATINA_CACHE_DIR";
+
+/// Default cache directory, resolved the same way as `DEFAULT_TILE_DIR`.
+const DEFAULT_CACHE_DIR: &str = "./.tile-cache";
+
+/// Resolves the network tile cache directory from `CACHE_DIR_ENV`, falling
+/// back to `DEFAULT_CACHE_DIR` if the env var is unset.
+fn cache_dir() -> PathBuf {
+    std::env::var(CACHE_DIR_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(DEFAULT_CACHE_DIR))
+}
+
+/// Picks the tile source: `HttpTileSource` (network + disk cache) if
+/// `MAPTILER_KEY_ENV` is set, else the bundled `DiskTileSource`, unchanged.
+fn build_tile_source() -> Option<Box<dyn map_core::tiles::TileSource>> {
+    if let Ok(key) = std::env::var(MAPTILER_KEY_ENV) {
+        return Some(Box::new(HttpTileSource::new(cache_dir(), key)));
+    }
+
+    log::warn!("{MAPTILER_KEY_ENV} not set — network disabled, using the bundled tile set only");
+    let dir = tile_dir();
+    if dir.is_dir() {
+        Some(Box::new(DiskTileSource::new(dir)))
+    } else {
+        log::warn!(
+            "tile directory {dir:?} not found (set {TILE_DIR_ENV} to override) — \
+             map renders void until tiles are available"
+        );
+        None
+    }
 }
 
 /// Right-drag behaviour: rotate unless Shift is held, then pitch.
@@ -109,14 +149,8 @@ impl ApplicationHandler for App {
         let mut engine =
             pollster::block_on(Engine::new(window.clone(), physical.width, physical.height));
 
-        let dir = tile_dir();
-        if dir.is_dir() {
-            engine.set_tile_source(Box::new(DiskTileSource::new(dir)));
-        } else {
-            log::warn!(
-                "tile directory {dir:?} not found (set {TILE_DIR_ENV} to override) — \
-                 map renders void until tiles are available"
-            );
+        if let Some(source) = build_tile_source() {
+            engine.set_tile_source(source);
         }
 
         let logical = physical_to_logical(

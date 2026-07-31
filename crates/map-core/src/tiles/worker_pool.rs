@@ -7,14 +7,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use super::id::TileId;
-use super::mesh::TileMesh;
+use super::load::LoadOutcome;
 
 /// Runs `job` for every requested tile on a fixed pool of `thread_count`
-/// worker threads. Message-passing only: a tile id in, an `Option<TileMesh>`
-/// out.
+/// worker threads. Message-passing only: a tile id in, a `LoadOutcome` out.
 pub(crate) struct WorkerPool {
     request_tx: Sender<TileId>,
-    completion_rx: Receiver<(TileId, Option<TileMesh>)>,
+    completion_rx: Receiver<(TileId, LoadOutcome)>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -23,7 +22,7 @@ impl WorkerPool {
     /// ids arrive via `request` until the pool is dropped.
     pub fn new<F>(thread_count: usize, job: F) -> Self
     where
-        F: Fn(TileId) -> Option<TileMesh> + Send + Sync + 'static,
+        F: Fn(TileId) -> LoadOutcome + Send + Sync + 'static,
     {
         let (request_tx, request_rx) = mpsc::channel::<TileId>();
         let request_rx = Arc::new(Mutex::new(request_rx));
@@ -43,8 +42,8 @@ impl WorkerPool {
                         let Ok(id) = next else {
                             break; // every request_tx (the pool's) dropped: shut down.
                         };
-                        let mesh = job(id);
-                        if completion_tx.send((id, mesh)).is_err() {
+                        let outcome = job(id);
+                        if completion_tx.send((id, outcome)).is_err() {
                             break; // completion_rx (the pool's) dropped: nothing to deliver to.
                         }
                     }
@@ -69,7 +68,7 @@ impl WorkerPool {
 
     /// Every completion delivered since the last call, in delivery order.
     /// Never blocks: an empty result means nothing has finished yet.
-    pub fn drain_completed(&self) -> Vec<(TileId, Option<TileMesh>)> {
+    pub fn drain_completed(&self) -> Vec<(TileId, LoadOutcome)> {
         self.completion_rx.try_iter().collect()
     }
 }

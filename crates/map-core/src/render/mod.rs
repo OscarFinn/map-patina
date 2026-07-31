@@ -31,6 +31,8 @@ mod gpu_tile;
 mod mesh;
 mod tile_cache;
 
+use std::time::Instant;
+
 use glam::{DMat4, DVec2, Mat4, dvec3};
 use wgpu::VertexFormat::{Float32x2, Float32x3, Uint32};
 use wgpu::util::DeviceExt;
@@ -43,7 +45,7 @@ use wgpu::{
 };
 
 use crate::camera::Camera;
-use crate::tiles::{self, FillVertex, LineVertex, TileId, TileSource, width_px};
+use crate::tiles::{self, FillVertex, LineVertex, LoadOutcome, TileId, TileSource, width_px};
 use gpu_tile::GpuTile;
 use tile_cache::TileCache;
 
@@ -456,23 +458,26 @@ impl Engine {
         self.tile_cache.begin_frame(&resident);
 
         if let Some(source) = &self.tile_source {
+            let now = Instant::now();
             // Drain before issuing, so freed in-flight slots refill this
             // same frame.
-            for (id, mesh) in source.drain_completed() {
-                match mesh {
-                    Some(tile_mesh) => {
+            for (id, outcome) in source.drain_completed() {
+                match outcome {
+                    LoadOutcome::Loaded(tile_mesh) => {
                         let gpu_tile = GpuTile::upload(&self.device, &tile_mesh);
                         self.tile_cache.insert(id, gpu_tile);
                     }
                     // Tombstone: stops the tile re-entering `missing` while it
                     // stays resident. The failure warn is logged worker-side.
-                    None => self.tile_cache.mark_absent(id),
+                    LoadOutcome::Absent => self.tile_cache.mark_absent(id),
+                    // Backs off: re-enters `missing` once its backoff passes.
+                    LoadOutcome::Transient => self.tile_cache.mark_transient(id, now),
                 }
             }
 
             // Uploads above are unbounded per frame: a delivery only costs the
             // render thread one buffer upload.
-            for id in self.tile_cache.missing(&resident, IN_FLIGHT_CAP) {
+            for id in self.tile_cache.missing(&resident, IN_FLIGHT_CAP, now) {
                 source.request(id);
                 self.tile_cache.mark_in_flight(id);
             }

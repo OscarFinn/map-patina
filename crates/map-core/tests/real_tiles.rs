@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use map_core::tiles::{DiskTileSource, TileId, TileSource};
+use map_core::tiles::{DiskTileSource, LoadOutcome, TileId, TileSource};
 
 mod common;
 use common::wait_for_all;
@@ -78,14 +78,17 @@ fn decodes_a_sample_of_the_bundled_zoom_15_set() {
             .get(tile)
             .expect("every requested tile must deliver")
         {
-            Some(mesh) => {
+            LoadOutcome::Loaded(mesh) => {
                 decoded += 1;
                 fill_vertices += mesh.fill.vertices.len();
                 fill_indices += mesh.fill.indices.len();
                 line_vertices += mesh.line.vertices.len();
                 line_indices += mesh.line.indices.len();
             }
-            None => failed.push(*tile),
+            LoadOutcome::Absent => failed.push(*tile),
+            LoadOutcome::Transient => {
+                panic!("DiskTileSource must never produce Transient (tile {tile:?})")
+            }
         }
     }
     let elapsed = start.elapsed();

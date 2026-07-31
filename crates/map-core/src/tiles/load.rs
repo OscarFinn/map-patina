@@ -9,8 +9,20 @@ use super::mesh::TileMesh;
 use super::tessellate::tessellate_tile;
 use super::worker_pool::WorkerPool;
 
-/// Requests a tile's mesh and later delivers it. Failure (missing file,
-/// corrupt data, network error, ...) delivers as `None`, never a panic.
+/// How one tile load resolved. Never a panic, whatever goes wrong.
+#[derive(Debug)]
+pub enum LoadOutcome {
+    /// Decoded and tessellated, ready to upload.
+    Loaded(TileMesh),
+    /// Permanently missing: a 404/204 from the server, or a locally absent/corrupt
+    /// file. Callers tombstone — never retried this session.
+    Absent,
+    /// Temporarily unavailable: a timeout, connect failure, or 5xx. Callers retry
+    /// with backoff rather than tombstoning.
+    Transient,
+}
+
+/// Requests a tile's mesh and later delivers it via a `LoadOutcome`.
 /// `request` never blocks: the load runs off the render thread and its result
 /// surfaces via `drain_completed`.
 pub trait TileSource {
@@ -20,7 +32,7 @@ pub trait TileSource {
 
     /// Every load that has finished since the last call, in delivery order.
     /// Never blocks: an empty `Vec` means nothing has finished yet.
-    fn drain_completed(&self) -> Vec<(TileId, Option<TileMesh>)>;
+    fn drain_completed(&self) -> Vec<(TileId, LoadOutcome)>;
 }
 
 /// Worker threads a `DiskTileSource` loads on. Plain `std::thread`: the work
@@ -55,7 +67,7 @@ impl TileSource for DiskTileSource {
         self.pool.request(tile);
     }
 
-    fn drain_completed(&self) -> Vec<(TileId, Option<TileMesh>)> {
+    fn drain_completed(&self) -> Vec<(TileId, LoadOutcome)> {
         self.pool.drain_completed()
     }
 }
@@ -66,23 +78,37 @@ fn tile_path(dir: &Path, tile: TileId) -> PathBuf {
 }
 
 /// One tile's full load, run on a worker thread: file read, gunzip + protobuf
-/// decode, then lyon tessellation.
-fn load_from_disk(dir: &Path, tile: TileId) -> Option<TileMesh> {
+/// decode, then lyon tessellation. A missing or corrupt file is `Absent`, same
+/// as a server 404 — this source never produces `Transient`.
+fn load_from_disk(dir: &Path, tile: TileId) -> LoadOutcome {
     let path = tile_path(dir, tile);
-    let bytes = std::fs::read(&path)
-        .inspect_err(|e| log_load_failure(tile, &path, e))
-        .ok()?;
-    let reader = decode::decode(&bytes)
-        .inspect_err(|e| log_load_failure(tile, &path, e))
-        .ok()?;
-    Some(tessellate_tile(&reader, tile))
+    match std::fs::read(&path) {
+        Ok(bytes) => decode_and_tessellate(tile, &path, &bytes),
+        Err(e) => {
+            log_load_failure(tile, &path, &e);
+            LoadOutcome::Absent
+        }
+    }
+}
+
+/// Gunzip + protobuf decode + tessellate `bytes` (a tile's raw gzipped body,
+/// whether read from disk or freshly fetched over the network). A decode
+/// failure is `Absent`, never a panic.
+pub(super) fn decode_and_tessellate(tile: TileId, path: &Path, bytes: &[u8]) -> LoadOutcome {
+    match decode::decode(bytes) {
+        Ok(reader) => LoadOutcome::Loaded(tessellate_tile(&reader, tile)),
+        Err(e) => {
+            log_load_failure(tile, path, &e);
+            LoadOutcome::Absent
+        }
+    }
 }
 
 /// One warn per failed tile load, so a bad tile is visible rather than a
 /// silent void. Logged on the worker thread because the error detail lives
-/// here — the completion channel carries only `Option<TileMesh>`. Once per
-/// tile in practice: the first `None` delivery tombstones it.
-fn log_load_failure(tile: TileId, path: &Path, error: impl std::fmt::Display) {
+/// here — the completion channel only carries a `LoadOutcome`. Once per tile
+/// in practice: the first `Absent` delivery tombstones it.
+pub(super) fn log_load_failure(tile: TileId, path: &Path, error: impl std::fmt::Display) {
     log::warn!("tile {tile:?} at {path:?} failed to load: {error}");
 }
 
@@ -107,12 +133,12 @@ mod tests {
     /// Polls `source` until `tile` delivers or `timeout` elapses. Real worker
     /// threads underneath, so a bounded poll — not a fixed sleep — is the
     /// correct way to wait; used only by tests exercising the real pool.
-    fn wait_for(source: &DiskTileSource, tile: TileId, timeout: Duration) -> Option<TileMesh> {
+    fn wait_for(source: &DiskTileSource, tile: TileId, timeout: Duration) -> LoadOutcome {
         let deadline = Instant::now() + timeout;
         loop {
-            for (id, mesh) in source.drain_completed() {
+            for (id, outcome) in source.drain_completed() {
                 if id == tile {
-                    return mesh;
+                    return outcome;
                 }
             }
             assert!(
@@ -124,21 +150,27 @@ mod tests {
     }
 
     #[test]
-    fn missing_file_is_none_not_a_panic() {
+    fn missing_file_is_absent_not_a_panic() {
         let dir = scratch_dir("missing");
         let source = DiskTileSource::new(dir);
         let tile = TileId::new(1, 1);
         source.request(tile);
-        assert!(wait_for(&source, tile, Duration::from_secs(5)).is_none());
+        assert!(matches!(
+            wait_for(&source, tile, Duration::from_secs(5)),
+            LoadOutcome::Absent
+        ));
     }
 
     #[test]
-    fn corrupt_file_is_none_not_a_panic() {
+    fn corrupt_file_is_absent_not_a_panic() {
         let dir = scratch_dir("corrupt");
         let tile = TileId::new(2, 2);
         let source = DiskTileSource::new(&dir);
         std::fs::write(source.tile_path(tile), b"not a gzip stream").unwrap();
         source.request(tile);
-        assert!(wait_for(&source, tile, Duration::from_secs(5)).is_none());
+        assert!(matches!(
+            wait_for(&source, tile, Duration::from_secs(5)),
+            LoadOutcome::Absent
+        ));
     }
 }
