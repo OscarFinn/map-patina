@@ -133,6 +133,14 @@ impl Camera {
         512.0 * 2f64.powf(self.pose.zoom)
     }
 
+    /// Camera-to-centre distance, px: the distance along the view axis that fits
+    /// the viewport height exactly inside `CAM_FOV_DEG`, keeping `scale()`
+    /// viewport-size-independent.
+    fn cam_distance(&self) -> f64 {
+        let cam_fov = Self::CAM_FOV_DEG.to_radians();
+        (self.viewport.size.y / 2.0) / (cam_fov / 2.0).tan()
+    }
+
     /// World -> clip space. `pub(crate)`: consumed by the render pipeline.
     pub(crate) fn matrix(&self) -> DMat4 {
         let s = self.scale();
@@ -147,9 +155,7 @@ impl Camera {
             DMat4::from_translation(dvec3(-self.pose.centre.x, -self.pose.centre.y, 0.0));
 
         let cam_fov = Self::CAM_FOV_DEG.to_radians();
-        // Camera distance in px units that fits the viewport height exactly inside
-        // the FOV — keeps `scale()` viewport-size-independent.
-        let d = (vy / 2.0) / (cam_fov / 2.0).tan();
+        let d = self.cam_distance();
         let cam_pitch = DMat4::from_rotation_x(-self.pose.pitch);
         let cam_bearing = DMat4::from_rotation_z(-self.pose.bearing);
         let cam_z = DMat4::from_translation(dvec3(0.0, 0.0, -d));
@@ -193,15 +199,6 @@ impl Camera {
         self.pose.centre += drag_anchor - drag_point;
     }
 
-    /// Constant-speed pan: pixel delta converted to world at the screen-centre
-    /// ground rate, so pitch never changes pan speed. Unsaturated.
-    pub fn drag_by(&mut self, dx: f64, dy: f64) {
-        let mid = self.viewport.size / 2.0;
-        let from = self.screen_to_world(mid.x, mid.y);
-        let to = self.screen_to_world(mid.x + dx, mid.y + dy);
-        self.pose.centre += from - to;
-    }
-
     /// Pitch by a screen-space `dy` drag (drag up = pitch on); clamps to
     /// `[0, MAX_PITCH_DEG]`.
     pub fn pitch_by(&mut self, dy: f64) {
@@ -241,12 +238,11 @@ impl Camera {
         DVec2::new(hit.x, hit.y)
     }
 
-    /// `screen_to_world` with the drag distance saturated by the p-family curve
-    /// `d / (1 + (d/d_max)^p)^(1/p)`: caps how far from centre a drag can reach,
-    /// bounding pan speed (raw grab-drag panned too fast). Pins a drag's anchor.
+    /// `screen_to_world` with the drag distance saturated by `d_max * tanh(d /
+    /// d_max)`: caps how far from centre a drag can reach, bounding pan speed
+    /// (raw grab-drag panned too fast). Pins a drag's anchor.
     pub fn screen_to_ground_pan(&self, cx: f64, cy: f64) -> DVec2 {
-        let k = 1.5;
-        let p = 3.0;
+        let k = 2.8;
         // World units of vertical viewport extent at this zoom, scaled by `k` — see
         // `scale`'s px-per-world-unit contract.
         let d_max = k * (self.viewport.size.y / self.scale());
@@ -258,8 +254,7 @@ impl Camera {
             return hit;
         }
 
-        let x = d / d_max;
-        let d_adjusted = d / (1.0 + x.powf(p)).powf(1.0 / p);
+        let d_adjusted = d_max * (d / d_max).tanh();
         self.pose.centre + off * (d_adjusted / d)
     }
 }
