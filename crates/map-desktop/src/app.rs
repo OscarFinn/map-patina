@@ -3,6 +3,7 @@
 
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
+use std::time::Instant;
 
 use glam::DVec2;
 use winit::application::ApplicationHandler;
@@ -13,6 +14,7 @@ use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
 use map_core::camera::{Camera, Pose, Viewport};
+use map_core::inertia::Inertia;
 use map_core::render::Engine;
 
 /// Initial window size, logical px: portrait phone aspect ratio.
@@ -42,6 +44,13 @@ pub struct App {
     window: Option<Arc<Window>>,
     engine: Option<Engine>,
     camera: Option<Camera>,
+    inertia: Option<Inertia>,
+    // Fixed once at startup: converts `Instant::now()` into the monotonic
+    // seconds `Inertia` and frame `dt` are computed from. `map-core` stays
+    // clock-free, so this conversion lives here, not in the engine.
+    clock_origin: Option<Instant>,
+    // Seconds (via `clock_origin`) as of the last `RedrawRequested`, for `dt`.
+    last_frame_secs: Option<f64>,
     // Logical px throughout: `Camera` works in logical px, winit events are physical.
     drag_anchor: Option<DVec2>,
     cursor_pos: Option<DVec2>,
@@ -49,6 +58,15 @@ pub struct App {
     right_drag_mode: Option<RightDragMode>,
     rotate_pivot_from: Option<DVec2>,
     modifiers: ModifiersState,
+}
+
+impl App {
+    /// Seconds elapsed since `clock_origin`, or 0 before it is set.
+    fn now_secs(&self) -> f64 {
+        self.clock_origin.map_or(0.0, |origin| {
+            Instant::now().duration_since(origin).as_secs_f64()
+        })
+    }
 }
 
 impl ApplicationHandler for App {
@@ -92,6 +110,8 @@ impl ApplicationHandler for App {
 
         self.engine = Some(engine);
         self.camera = Some(camera);
+        self.inertia = Some(Inertia::new());
+        self.clock_origin = Some(Instant::now());
         self.window = Some(window);
     }
 
@@ -101,8 +121,21 @@ impl ApplicationHandler for App {
                 event_loop.exit();
             }
             WindowEvent::RedrawRequested => {
+                let now = self.now_secs();
+                let dt = self
+                    .last_frame_secs
+                    .map_or(0.0, |last| (now - last).max(0.0));
+                self.last_frame_secs = Some(now);
+
+                let flinging =
+                    if let (Some(inertia), Some(camera)) = (&mut self.inertia, &mut self.camera) {
+                        inertia.tick(camera, dt)
+                    } else {
+                        false
+                    };
+
                 if let (Some(engine), Some(camera)) = (&mut self.engine, &self.camera)
-                    && engine.render(camera)
+                    && (engine.render(camera) || flinging)
                     && let Some(window) = &self.window
                 {
                     window.request_redraw();
@@ -125,6 +158,11 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                // Zooming about the cursor while pan is flinging would read a moving
+                // anchor; rotate/pitch flings are unaffected by a zoom.
+                if let Some(inertia) = &mut self.inertia {
+                    inertia.cancel_pan();
+                }
                 if let (Some(camera), Some(cursor)) = (&mut self.camera, self.cursor_pos) {
                     let amount = match delta {
                         MouseScrollDelta::LineDelta(_, y) => y as f64,
@@ -139,10 +177,12 @@ impl ApplicationHandler for App {
             WindowEvent::CursorMoved { position, .. } => {
                 let scale = self.window.as_ref().map_or(1.0, |w| w.scale_factor());
                 let logical = physical_to_logical(scale, DVec2::new(position.x, position.y));
+                let t = self.now_secs();
 
-                if let Some(camera) = &mut self.camera {
+                if let (Some(camera), Some(inertia)) = (&mut self.camera, &mut self.inertia) {
                     if let Some(anchor) = self.drag_anchor {
                         camera.drag_to(logical.x, logical.y, anchor);
+                        inertia.record_pan(camera.pose().centre, t);
                         if let Some(window) = &self.window {
                             window.request_redraw();
                         }
@@ -154,6 +194,7 @@ impl ApplicationHandler for App {
                                 let dy = logical.y - self.pitch_from.unwrap();
                                 camera.pitch_by(dy);
                                 self.pitch_from = Some(logical.y);
+                                inertia.record_pitch(camera.pose().pitch, t);
                             }
                             RightDragMode::Rotate => {
                                 // Fades rotation in over the first `R_MIN` px of pivot
@@ -171,6 +212,7 @@ impl ApplicationHandler for App {
                                     dtheta = (dtheta + PI).rem_euclid(TAU) - PI;
                                     dtheta *= (r / R_MIN).min(1.0);
                                     camera.rotate_at(pivot.x, pivot.y, dtheta);
+                                    inertia.record_rotate(camera.pose().bearing, pivot, t);
                                 }
                             }
                         }
@@ -185,6 +227,13 @@ impl ApplicationHandler for App {
                 self.modifiers = modifiers.state();
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if state == ElementState::Pressed
+                    && let Some(inertia) = &mut self.inertia
+                {
+                    inertia.cancel_all();
+                }
+                let t = self.now_secs();
+
                 if button == MouseButton::Left
                     && let Some(camera) = &mut self.camera
                 {
@@ -194,6 +243,9 @@ impl ApplicationHandler for App {
                     }
                     if state == ElementState::Released {
                         self.drag_anchor = None;
+                        if let Some(inertia) = &mut self.inertia {
+                            inertia.release_pan(camera, t);
+                        }
                     }
                 }
                 if button == MouseButton::Right {
@@ -208,6 +260,13 @@ impl ApplicationHandler for App {
                         }
                     }
                     if state == ElementState::Released {
+                        if let Some(inertia) = &mut self.inertia {
+                            match self.right_drag_mode {
+                                Some(RightDragMode::Pitch) => inertia.release_pitch(t),
+                                Some(RightDragMode::Rotate) => inertia.release_rotate(t),
+                                None => {}
+                            }
+                        }
                         self.right_drag_mode = None;
                         self.pitch_from = None;
                         self.rotate_pivot_from = None;
