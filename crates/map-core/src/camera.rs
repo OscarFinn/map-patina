@@ -199,14 +199,26 @@ impl Camera {
         self.pose.centre += drag_anchor - drag_point;
     }
 
+    /// Translates centre directly by a world-space delta: no saturation, no
+    /// fixed screen anchor. `pub(crate)`: lets a pan fling continue centre's
+    /// raw world velocity after the drag that produced `drag_to` calls ends.
+    pub(crate) fn translate_centre(&mut self, delta: DVec2) {
+        self.pose.centre += delta;
+    }
+
     /// Pitch by a screen-space `dy` drag (drag up = pitch on); clamps to
     /// `[0, MAX_PITCH_DEG]`.
     pub fn pitch_by(&mut self, dy: f64) {
+        self.adjust_pitch((-dy / self.viewport.size.y) * Self::PITCH_DRAG_DEG.to_radians());
+    }
+
+    /// Adjusts pitch by a raw radians delta, clamped to `[0, MAX_PITCH_DEG]`.
+    /// `pub(crate)`: lets a pitch fling drive pitch without `pitch_by`'s
+    /// screen-drag scaling.
+    pub(crate) fn adjust_pitch(&mut self, delta_rad: f64) {
         let min_pitch = 0.0_f64.to_radians();
         let max_pitch = Self::MAX_PITCH_DEG.to_radians();
-        self.pose.pitch = (self.pose.pitch
-            + (-dy / self.viewport.size.y) * Self::PITCH_DRAG_DEG.to_radians())
-        .clamp(min_pitch, max_pitch);
+        self.pose.pitch = (self.pose.pitch + delta_rad).clamp(min_pitch, max_pitch);
     }
 
     /// Forward projection: world point (implicitly z=0, the ground plane) -> screen

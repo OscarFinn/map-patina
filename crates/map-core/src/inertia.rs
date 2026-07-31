@@ -1,0 +1,666 @@
+//! Post-release fling for pan/rotate/pitch: records gesture samples, estimates
+//! a release velocity from them, and decays it tick by tick — an exponential
+//! term for the fast phase, plus a constant deceleration floor so a slow tail
+//! stops in finite time instead of inching forever.
+//!
+//! Clock-free: every timestamp/dt is caller-supplied seconds (f64, monotonic,
+//! any origin) — this module never reads a clock itself.
+
+use std::collections::VecDeque;
+use std::f64::consts::{PI, TAU};
+
+use glam::DVec2;
+
+use crate::camera::Camera;
+
+/// One fling channel: its active velocity (`None` when idle) plus the
+/// trailing sample history used to estimate that velocity at release.
+struct Channel<T: Copy> {
+    samples: VecDeque<(f64, T)>,
+    velocity: Option<T>,
+}
+
+impl<T: Copy> Channel<T> {
+    fn new() -> Self {
+        Channel {
+            samples: VecDeque::new(),
+            velocity: None,
+        }
+    }
+
+    /// Appends a sample and drops everything older than `window` before it.
+    fn record(&mut self, value: T, t: f64, window: f64) {
+        self.samples.push_back((t, value));
+        self.trim(t, window);
+    }
+
+    /// Drops samples older than `t - window`.
+    fn trim(&mut self, t: f64, window: f64) {
+        while let Some(&(ts, _)) = self.samples.front() {
+            if ts < t - window {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.samples.clear();
+        self.velocity = None;
+    }
+}
+
+/// Straight-line velocity from a sample buffer's oldest and newest points:
+/// `(last - first) / elapsed`.
+/// `None` if fewer than two samples remain or elapsed time is non-positive —
+/// a stale buffer (no motion since the window opened) naturally lands here.
+fn endpoint_velocity<T>(samples: &VecDeque<(f64, T)>) -> Option<T>
+where
+    T: Copy + std::ops::Sub<Output = T> + std::ops::Div<f64, Output = T>,
+{
+    if samples.len() < 2 {
+        return None;
+    }
+    let (t0, p0) = *samples.front().unwrap();
+    let (t1, p1) = *samples.back().unwrap();
+    let elapsed = t1 - t0;
+    if elapsed <= 0.0 {
+        return None;
+    }
+    Some((p1 - p0) / elapsed)
+}
+
+/// Angular velocity from a bearing sample buffer.
+/// Wraps each consecutive step to `(-pi, pi]` before summing, so a gesture
+/// crossing the 0/2pi seam doesn't register as a huge spurious spike.
+/// `None` if fewer than two samples remain or elapsed time is non-positive.
+fn rotate_velocity(samples: &VecDeque<(f64, f64)>) -> Option<f64> {
+    if samples.len() < 2 {
+        return None;
+    }
+    let elapsed = samples.back().unwrap().0 - samples.front().unwrap().0;
+    if elapsed <= 0.0 {
+        return None;
+    }
+
+    let mut iter = samples.iter();
+    let mut prev = iter.next().unwrap().1;
+    let mut total = 0.0;
+    for &(_, bearing) in iter {
+        total += (bearing - prev + PI).rem_euclid(TAU) - PI;
+        prev = bearing;
+    }
+    Some(total / elapsed)
+}
+
+/// One tick of hybrid decay: an exponential factor for the fast phase, then a
+/// further `floor * dt` shaved off the resulting speed (direction unchanged),
+/// clamped at zero rather than allowed to overshoot into reversal.
+/// `dv/dt = -v/tau - floor`: fast flings glide on the exponential term; slow
+/// tails are terminated in finite time by the floor instead of inching.
+fn decay_toward_floor(v: DVec2, tau: f64, floor: f64, dt: f64) -> DVec2 {
+    let exp_decayed = v * (-dt / tau).exp();
+    let speed = exp_decayed.length();
+    let floor_step = floor * dt;
+    if speed <= floor_step {
+        DVec2::ZERO
+    } else {
+        exp_decayed * ((speed - floor_step) / speed)
+    }
+}
+
+/// Scalar counterpart of `decay_toward_floor`, for the signed rotate/pitch rates.
+fn decay_scalar_toward_floor(v: f64, tau: f64, floor: f64, dt: f64) -> f64 {
+    let exp_decayed = v * (-dt / tau).exp();
+    let speed = exp_decayed.abs();
+    let floor_step = floor * dt;
+    if speed <= floor_step {
+        0.0
+    } else {
+        exp_decayed * ((speed - floor_step) / speed)
+    }
+}
+
+/// Fling state for pan (world centre), rotate (bearing, about a fixed pivot)
+/// and pitch: sample recording during a gesture, release-velocity estimation,
+/// and per-tick hybrid exponential/floor decay.
+pub struct Inertia {
+    pan: Channel<DVec2>,
+    rotate: Channel<f64>,
+    /// Screen point rotate flings turn about, fixed for the gesture's duration.
+    rotate_pivot: Option<DVec2>,
+    pitch: Channel<f64>,
+}
+
+impl Inertia {
+    /// Trailing window, seconds, of recorded samples used to estimate release velocity.
+    const SAMPLE_WINDOW: f64 = 0.15;
+
+    /// Pan decay time constant, seconds.
+    const PAN_TAU: f64 = 0.5;
+    /// Pan release speed at or below which no fling starts, screen px/s.
+    /// Screen units so the gate feels the same at every zoom; converted through
+    /// `Camera::scale()` where used.
+    const PAN_START_THRESHOLD_PX_S: f64 = 120.0;
+    /// Pan speed at or below which an active fling stops, screen px/s.
+    const PAN_STOP_THRESHOLD_PX_S: f64 = 1.2;
+    /// Pan deceleration floor on top of the exponential term, screen px/s².
+    const PAN_DECEL_FLOOR_PX_S2: f64 = 300.0;
+
+    /// Rotate decay time constant, seconds.
+    const ROTATE_TAU: f64 = 0.3;
+    /// Rotate release angular speed at or below which no fling starts, rad/s.
+    const ROTATE_START_THRESHOLD: f64 = 0.2;
+    /// Rotate angular speed at or below which an active fling stops, rad/s.
+    const ROTATE_STOP_THRESHOLD: f64 = 0.01;
+    /// Rotate deceleration floor on top of the exponential term, rad/s².
+    const ROTATE_DECEL_FLOOR: f64 = 0.5;
+
+    /// Pitch decay time constant, seconds: small — a quick settle, not real momentum.
+    const PITCH_TAU: f64 = 0.2;
+    /// Pitch release angular speed at or below which no fling starts, rad/s.
+    const PITCH_START_THRESHOLD: f64 = 0.3;
+    /// Pitch angular speed at or below which an active fling stops, rad/s.
+    const PITCH_STOP_THRESHOLD: f64 = 0.02;
+    /// Pitch deceleration floor on top of the exponential term, rad/s².
+    const PITCH_DECEL_FLOOR: f64 = 1.0;
+
+    pub fn new() -> Self {
+        Inertia {
+            pan: Channel::new(),
+            rotate: Channel::new(),
+            rotate_pivot: None,
+            pitch: Channel::new(),
+        }
+    }
+
+    /// Records a pan sample (world centre) during a drag.
+    pub fn record_pan(&mut self, centre: DVec2, t: f64) {
+        self.pan.record(centre, t, Self::SAMPLE_WINDOW);
+    }
+
+    /// Records a rotate sample (bearing, radians) during a drag.
+    /// `pivot` is the gesture's fixed screen anchor; harmless to pass on every
+    /// call since it does not change for the gesture's duration.
+    pub fn record_rotate(&mut self, bearing: f64, pivot: DVec2, t: f64) {
+        self.rotate_pivot = Some(pivot);
+        self.rotate.record(bearing, t, Self::SAMPLE_WINDOW);
+    }
+
+    /// Records a pitch sample (radians) during a drag.
+    pub fn record_pitch(&mut self, pitch: f64, t: f64) {
+        self.pitch.record(pitch, t, Self::SAMPLE_WINDOW);
+    }
+
+    /// Estimates pan release velocity and starts that channel's fling if it
+    /// exceeds the start threshold. Takes `camera` to convert the screen-space
+    /// threshold into the world-unit velocity `record_pan` samples are in.
+    pub fn release_pan(&mut self, camera: &Camera, t: f64) {
+        self.pan.trim(t, Self::SAMPLE_WINDOW);
+        let v = endpoint_velocity(&self.pan.samples);
+        let start_threshold = Self::PAN_START_THRESHOLD_PX_S / camera.scale();
+        self.pan.velocity = v.filter(|v| v.length() > start_threshold);
+    }
+
+    /// Estimates rotate release velocity and starts that channel's fling if
+    /// it exceeds the start threshold.
+    pub fn release_rotate(&mut self, t: f64) {
+        self.rotate.trim(t, Self::SAMPLE_WINDOW);
+        let v = rotate_velocity(&self.rotate.samples);
+        self.rotate.velocity = v.filter(|v| v.abs() > Self::ROTATE_START_THRESHOLD);
+        if self.rotate.velocity.is_none() {
+            self.rotate_pivot = None;
+        }
+    }
+
+    /// Estimates pitch release velocity and starts that channel's fling if it
+    /// exceeds the start threshold.
+    pub fn release_pitch(&mut self, t: f64) {
+        self.pitch.trim(t, Self::SAMPLE_WINDOW);
+        let v = endpoint_velocity(&self.pitch.samples);
+        self.pitch.velocity = v.filter(|v| v.abs() > Self::PITCH_START_THRESHOLD);
+    }
+
+    /// Clears every channel's samples and stops any active fling.
+    pub fn cancel_all(&mut self) {
+        self.pan.cancel();
+        self.rotate.cancel();
+        self.rotate_pivot = None;
+        self.pitch.cancel();
+    }
+
+    /// Stops the pan fling only, leaving rotate/pitch untouched.
+    pub fn cancel_pan(&mut self) {
+        self.pan.cancel();
+    }
+
+    /// Advances every active channel by `dt` seconds and decays its velocity.
+    /// Returns `true` while any channel is still active.
+    pub fn tick(&mut self, camera: &mut Camera, dt: f64) -> bool {
+        let mut active = false;
+
+        if let Some(v) = self.pan.velocity {
+            camera.translate_centre(v * dt);
+            // Pan's screen-space thresholds convert through the live scale,
+            // not a snapshot from release — a mid-fling zoom stays consistent.
+            let scale = camera.scale();
+            let floor = Self::PAN_DECEL_FLOOR_PX_S2 / scale;
+            let stop_threshold = Self::PAN_STOP_THRESHOLD_PX_S / scale;
+            let decayed = decay_toward_floor(v, Self::PAN_TAU, floor, dt);
+            if decayed.length() <= stop_threshold {
+                self.pan.velocity = None;
+            } else {
+                self.pan.velocity = Some(decayed);
+                active = true;
+            }
+        }
+
+        if let (Some(omega), Some(pivot)) = (self.rotate.velocity, self.rotate_pivot) {
+            camera.rotate_at(pivot.x, pivot.y, omega * dt);
+            let decayed =
+                decay_scalar_toward_floor(omega, Self::ROTATE_TAU, Self::ROTATE_DECEL_FLOOR, dt);
+            if decayed.abs() <= Self::ROTATE_STOP_THRESHOLD {
+                self.rotate.velocity = None;
+                self.rotate_pivot = None;
+            } else {
+                self.rotate.velocity = Some(decayed);
+                active = true;
+            }
+        }
+
+        if let Some(v) = self.pitch.velocity {
+            camera.adjust_pitch(v * dt);
+            let decayed =
+                decay_scalar_toward_floor(v, Self::PITCH_TAU, Self::PITCH_DECEL_FLOOR, dt);
+            if decayed.abs() <= Self::PITCH_STOP_THRESHOLD {
+                self.pitch.velocity = None;
+            } else {
+                self.pitch.velocity = Some(decayed);
+                active = true;
+            }
+        }
+
+        active
+    }
+}
+
+impl Default for Inertia {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::camera::{Pose, Viewport};
+
+    fn camera() -> Camera {
+        Camera::new(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom: 10.0,
+                bearing: 0.0,
+                pitch: 20.0_f64.to_radians(),
+            },
+            Viewport::new(1000.0, 800.0),
+        )
+    }
+
+    #[test]
+    fn constant_velocity_samples_reproduce_that_velocity_on_release() {
+        let mut cam = camera();
+        let mut inertia = Inertia::new();
+        let velocity = DVec2::new(0.02, -0.01);
+        let start = DVec2::new(0.5, 0.5);
+
+        for i in 0..4 {
+            let t = i as f64 * 0.05;
+            inertia.record_pan(start + velocity * t, t);
+        }
+        inertia.release_pan(&cam, 0.15);
+
+        let before = cam.pose().centre;
+        let dt = 1e-6;
+        inertia.tick(&mut cam, dt);
+        let measured_velocity = (cam.pose().centre - before) / dt;
+
+        assert!(
+            (measured_velocity - velocity).length() < 1e-3,
+            "expected ~{velocity:?}, measured {measured_velocity:?}"
+        );
+    }
+
+    #[test]
+    fn samples_older_than_window_are_ignored() {
+        let mut cam = camera();
+        let mut inertia = Inertia::new();
+        // A large, stale jump well outside the window...
+        inertia.record_pan(DVec2::new(0.5, 0.5), 0.0);
+        // ...followed by samples with no net motion, all inside the window.
+        inertia.record_pan(DVec2::new(0.9, 0.9), 0.8);
+        inertia.record_pan(DVec2::new(0.9, 0.9), 0.85);
+        inertia.record_pan(DVec2::new(0.9, 0.9), 0.9);
+        inertia.release_pan(&cam, 0.9);
+
+        let before = cam.pose().centre;
+        let started = inertia.tick(&mut cam, 0.01);
+        assert!(
+            !started,
+            "stale jump outside the window should not start a fling"
+        );
+        assert_eq!(cam.pose().centre, before);
+    }
+
+    #[test]
+    fn stopped_motion_before_release_yields_no_fling() {
+        let mut cam = camera();
+        let mut inertia = Inertia::new();
+        // Motion happens, then stops — held long enough for the window to
+        // age the moving samples out before release.
+        inertia.record_pan(DVec2::new(0.5, 0.5), 0.0);
+        inertia.record_pan(DVec2::new(0.52, 0.5), 0.05);
+        inertia.record_pan(DVec2::new(0.52, 0.5), 0.25);
+        inertia.record_pan(DVec2::new(0.52, 0.5), 0.30);
+        inertia.release_pan(&cam, 0.30);
+
+        let before = cam.pose().centre;
+        let started = inertia.tick(&mut cam, 0.01);
+        assert!(
+            !started,
+            "buffer with no motion at release should not fling"
+        );
+        assert_eq!(cam.pose().centre, before);
+    }
+
+    #[test]
+    fn pan_speed_strictly_decreases_and_direction_holds_until_stop() {
+        let mut cam = camera();
+        let mut inertia = Inertia::new();
+        let velocity = DVec2::new(0.05, 0.02);
+        for i in 0..4 {
+            let t = i as f64 * 0.05;
+            inertia.record_pan(DVec2::new(0.5, 0.5) + velocity * t, t);
+        }
+        inertia.release_pan(&cam, 0.15);
+
+        let direction = velocity.normalize();
+        let mut prev_speed = f64::MAX;
+        let mut iterations = 0;
+        loop {
+            let before = cam.pose().centre;
+            let still_active = inertia.tick(&mut cam, 0.02);
+            let displacement = cam.pose().centre - before;
+            let speed = displacement.length() / 0.02;
+
+            if speed > 0.0 {
+                let cos = displacement.normalize().dot(direction);
+                assert!(cos > 0.999, "direction drifted: cos={cos}");
+            }
+            assert!(
+                speed <= prev_speed,
+                "speed increased: prev={prev_speed} now={speed}"
+            );
+            prev_speed = speed;
+
+            iterations += 1;
+            assert!(iterations < 10_000, "fling never stopped");
+            if !still_active {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn pan_channel_deactivates_at_stop_threshold_and_camera_settles() {
+        let mut cam = camera();
+        let mut inertia = Inertia::new();
+        let velocity = DVec2::new(0.05, 0.0);
+        for i in 0..4 {
+            let t = i as f64 * 0.05;
+            inertia.record_pan(DVec2::new(0.5, 0.5) + velocity * t, t);
+        }
+        inertia.release_pan(&cam, 0.15);
+
+        let mut iterations = 0;
+        while inertia.tick(&mut cam, 0.02) {
+            iterations += 1;
+            assert!(iterations < 10_000, "fling never stopped");
+        }
+
+        let settled = cam.pose().centre;
+        assert!(!inertia.tick(&mut cam, 0.02));
+        assert_eq!(
+            cam.pose().centre,
+            settled,
+            "camera moved after channel deactivated"
+        );
+    }
+
+    #[test]
+    fn time_to_stop_grows_logarithmically_with_release_speed() {
+        let ticks_to_stop = |velocity: DVec2| -> u32 {
+            let mut cam = camera();
+            let mut inertia = Inertia::new();
+            for i in 0..4 {
+                let t = i as f64 * 0.05;
+                inertia.record_pan(DVec2::new(0.5, 0.5) + velocity * t, t);
+            }
+            inertia.release_pan(&cam, 0.15);
+
+            let mut ticks = 0;
+            while inertia.tick(&mut cam, 0.01) {
+                ticks += 1;
+                assert!(ticks < 100_000, "fling never stopped");
+            }
+            ticks
+        };
+
+        let base = DVec2::new(0.02, 0.0);
+        let t1 = ticks_to_stop(base);
+        let t5 = ticks_to_stop(base * 5.0);
+
+        assert!(
+            t5 > t1,
+            "5x release speed should take longer to stop: t1={t1} t5={t5}"
+        );
+        assert!(
+            (t5 as f64) < 5.0 * (t1 as f64),
+            "5x release speed should take less than 5x as long: t1={t1} t5={t5}"
+        );
+    }
+
+    #[test]
+    fn bearing_wrap_crossing_does_not_spike_velocity() {
+        let mut inertia = Inertia::new();
+        let pivot = DVec2::new(300.0, 400.0);
+        // Steady forward rotation that crosses the 0/2pi seam.
+        let bearings = [TAU - 0.06, TAU - 0.03, 0.02, 0.05];
+        for (i, &b) in bearings.iter().enumerate() {
+            let t = i as f64 * 0.05;
+            inertia.record_rotate(b, pivot, t);
+        }
+        inertia.release_rotate(0.15);
+
+        let mut cam = camera();
+        let before = cam.pose().bearing;
+        inertia.tick(&mut cam, 0.01);
+        let after = cam.pose().bearing;
+        let mut step = after - before;
+        step = (step + PI).rem_euclid(TAU) - PI;
+        let measured_omega = step / 0.01;
+
+        // True rate is ~0.03 rad per 0.05s step -> ~0.6 rad/s. A naive
+        // (last-first)/elapsed reading of the raw wrapped values would give
+        // something on the order of -6 / 0.15 =~ -40 rad/s.
+        assert!(
+            measured_omega.abs() < 5.0,
+            "wrap crossing produced an implausible velocity: {measured_omega}"
+        );
+    }
+
+    #[test]
+    fn rotate_pivot_world_point_stays_fixed_through_fling() {
+        let mut inertia = Inertia::new();
+        let pivot = DVec2::new(250.0, 350.0);
+        // Slope comfortably clears the rotate start threshold so the fling
+        // actually starts (a value below it would make this test vacuous).
+        for i in 0..4 {
+            let t = i as f64 * 0.05;
+            inertia.record_rotate(0.3 + t, pivot, t);
+        }
+        inertia.release_rotate(0.15);
+
+        let mut cam = camera();
+        let anchor_world = cam.screen_to_world(pivot.x, pivot.y);
+
+        let mut iterations = 0;
+        while inertia.tick(&mut cam, 0.02) {
+            let world = cam.screen_to_world(pivot.x, pivot.y);
+            assert!(
+                (world - anchor_world).length() < 1e-7,
+                "pivot world point moved: {anchor_world:?} -> {world:?}"
+            );
+            iterations += 1;
+            assert!(iterations < 10_000, "fling never stopped");
+        }
+    }
+
+    #[test]
+    fn cancel_all_mid_fling_stops_ticking_and_leaves_camera_untouched() {
+        let mut cam = camera();
+        let mut inertia = Inertia::new();
+        let velocity = DVec2::new(0.05, 0.0);
+        for i in 0..4 {
+            let t = i as f64 * 0.05;
+            inertia.record_pan(DVec2::new(0.5, 0.5) + velocity * t, t);
+        }
+        inertia.release_pan(&cam, 0.15);
+
+        assert!(
+            inertia.tick(&mut cam, 0.02),
+            "fling should be active before cancel"
+        );
+
+        inertia.cancel_all();
+        let after_cancel = cam.pose().centre;
+        let active = inertia.tick(&mut cam, 0.02);
+
+        assert!(!active, "tick should report inactive after cancel_all");
+        assert_eq!(
+            cam.pose().centre,
+            after_cancel,
+            "camera moved after cancel_all"
+        );
+    }
+
+    #[test]
+    fn pan_fling_stops_within_a_floor_bounded_tick_count() {
+        let mut cam = camera();
+        let mut inertia = Inertia::new();
+        let velocity = DVec2::new(0.05, 0.0);
+        for i in 0..4 {
+            let t = i as f64 * 0.05;
+            inertia.record_pan(DVec2::new(0.5, 0.5) + velocity * t, t);
+        }
+        inertia.release_pan(&cam, 0.15);
+
+        let dt = 0.02;
+        let floor_world = Inertia::PAN_DECEL_FLOOR_PX_S2 / cam.scale();
+        // Worst case, as if the exponential term contributed nothing: the
+        // floor alone removes at least `floor_world * dt` of speed per tick,
+        // so this many ticks is enough regardless of tau.
+        let max_ticks = (velocity.length() / (floor_world * dt)).ceil() as u32 + 1;
+
+        let mut ticks = 0;
+        while inertia.tick(&mut cam, dt) {
+            ticks += 1;
+            assert!(
+                ticks <= max_ticks,
+                "fling outlasted the floor-only bound: ticks={ticks} max={max_ticks}"
+            );
+        }
+    }
+
+    #[test]
+    fn pan_fling_direction_does_not_flip_as_the_floor_clamps_to_zero() {
+        let mut cam = camera();
+        let mut inertia = Inertia::new();
+        let velocity = DVec2::new(0.05, 0.0);
+        for i in 0..4 {
+            let t = i as f64 * 0.05;
+            inertia.record_pan(DVec2::new(0.5, 0.5) + velocity * t, t);
+        }
+        inertia.release_pan(&cam, 0.15);
+
+        let direction = velocity.normalize();
+        let dt = 0.02;
+
+        // Keep only the tail of displacements — the ticks right before the
+        // floor clamps speed to zero, where an unclamped subtraction would
+        // overshoot into reversed motion.
+        let mut tail: VecDeque<DVec2> = VecDeque::new();
+        let mut iterations = 0;
+        loop {
+            let before = cam.pose().centre;
+            let still_active = inertia.tick(&mut cam, dt);
+            tail.push_back(cam.pose().centre - before);
+            if tail.len() > 5 {
+                tail.pop_front();
+            }
+
+            iterations += 1;
+            assert!(iterations < 1_000_000, "fling never stopped");
+            if !still_active {
+                break;
+            }
+        }
+
+        for displacement in tail {
+            if displacement.length() > 0.0 {
+                assert!(
+                    displacement.normalize().dot(direction) >= 0.0,
+                    "displacement reversed direction near stop: {displacement:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pan_start_gate_is_zoom_invariant() {
+        // Same screen-space release speed at very different zooms should gate
+        // identically: both start a fling, or neither does.
+        let comfortably_above = Inertia::PAN_START_THRESHOLD_PX_S * 2.0;
+        let comfortably_below = Inertia::PAN_START_THRESHOLD_PX_S * 0.5;
+
+        for speed_px_s in [comfortably_above, comfortably_below] {
+            let mut started_per_zoom = Vec::new();
+            for zoom in [4.0, 18.0] {
+                let mut cam = Camera::new(
+                    Pose {
+                        centre: DVec2::new(0.5, 0.5),
+                        zoom,
+                        bearing: 0.0,
+                        pitch: 0.0,
+                    },
+                    Viewport::new(1000.0, 800.0),
+                );
+                let velocity = DVec2::new(speed_px_s / cam.scale(), 0.0);
+
+                let mut inertia = Inertia::new();
+                for i in 0..4 {
+                    let t = i as f64 * 0.05;
+                    inertia.record_pan(DVec2::new(0.5, 0.5) + velocity * t, t);
+                }
+                inertia.release_pan(&cam, 0.15);
+
+                started_per_zoom.push(inertia.tick(&mut cam, 0.001));
+            }
+            assert_eq!(
+                started_per_zoom[0], started_per_zoom[1],
+                "release at {speed_px_s} px/s gated differently across zooms: {started_per_zoom:?}"
+            );
+        }
+    }
+}
