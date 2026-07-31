@@ -269,6 +269,70 @@ impl Camera {
         let d_adjusted = d_max * (d / d_max).tanh();
         self.pose.centre + off * (d_adjusted / d)
     }
+
+    /// Worst-case ground distance (world units) a corner ray may travel from
+    /// centre. Numerical guard, not a product cap: near/past-horizon rays would
+    /// otherwise unproject arbitrarily far. Derived from FOV + max pitch so it
+    /// tracks retunes of either.
+    fn ground_distance_cap(&self) -> f64 {
+        let half_fov = (Self::CAM_FOV_DEG / 2.0).to_radians();
+        let max_pitch = Self::MAX_PITCH_DEG.to_radians();
+        // Clamped under 90 deg: divide-by-zero guard on tan, not a tuning knob.
+        let grazing_angle = (half_fov + max_pitch).min(89.0_f64.to_radians());
+        let multiplier = grazing_angle.tan() / half_fov.tan();
+
+        let visible_height_pitch0 = self.viewport.size.y / self.scale();
+        multiplier * visible_height_pitch0
+    }
+
+    /// `screen_to_world` clamped to `cap` world units from `centre`; never
+    /// infinite/NaN, even for rays that miss the ground plane (at/past horizon).
+    fn screen_to_ground_capped(&self, cx: f64, cy: f64, centre: DVec2, cap: f64) -> DVec2 {
+        let x_clip = (2.0 * cx / self.viewport.size.x) - 1.0;
+        let y_clip = 1.0 - (2.0 * cy / self.viewport.size.y);
+
+        let inv_mat = self.matrix().inverse();
+        let proj_near = inv_mat.project_point3(dvec3(x_clip, y_clip, 0.0));
+        let proj_far = inv_mat.project_point3(dvec3(x_clip, y_clip, 1.0));
+
+        let t = proj_near.z / (proj_near.z - proj_far.z);
+        // The ray's own ground-plane direction, near -> far — the substitute
+        // direction when the ray doesn't hit the ground plane in front of itself.
+        let ground_dir =
+            DVec2::new(proj_far.x - proj_near.x, proj_far.y - proj_near.y).normalize_or_zero();
+
+        if !t.is_finite() || t <= 0.0 {
+            return centre + ground_dir * cap;
+        }
+
+        let hit = proj_near + (proj_far - proj_near) * t;
+        let point = DVec2::new(hit.x, hit.y);
+        let offset = point - centre;
+        let dist = offset.length();
+        if dist <= cap || dist < 1e-9 {
+            point
+        } else {
+            centre + (offset / dist) * cap
+        }
+    }
+
+    /// Ground-plane quad the viewport covers: the four screen corners unprojected
+    /// via `screen_to_ground_capped`. Order: NW, NE, SE, SW.
+    /// `pub(crate)`: consumed by the tiles resident-set computation.
+    pub(crate) fn visible_ground_quad(&self) -> [DVec2; 4] {
+        let (w, h) = (self.viewport.size.x, self.viewport.size.y);
+        // Screen centre always unprojects to `pose.centre` exactly: `matrix`'s
+        // bearing/pitch rotations pivot around it, so it needs no ray cast here.
+        let centre = self.pose.centre;
+        let cap = self.ground_distance_cap();
+
+        [
+            self.screen_to_ground_capped(0.0, 0.0, centre, cap),
+            self.screen_to_ground_capped(w, 0.0, centre, cap),
+            self.screen_to_ground_capped(w, h, centre, cap),
+            self.screen_to_ground_capped(0.0, h, centre, cap),
+        ]
+    }
 }
 
 #[cfg(test)]
@@ -590,6 +654,29 @@ mod tests {
             (d_adj_tiny - d_raw_tiny).abs() < 1e-6 * d_raw_tiny.max(1.0),
             "saturated pan should be near-identity for a tiny drag: d_adj={d_adj_tiny} d_raw={d_raw_tiny}"
         );
+    }
+
+    #[test]
+    fn ground_quad_stays_finite_at_max_pitch() {
+        let (w, h) = (1000.0, 800.0);
+        let mut cam = camera(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom: 15.0,
+                bearing: 0.0,
+                pitch: 0.0,
+            },
+            w,
+            h,
+        );
+        cam.pitch_by(-1e12); // saturate to MAX_PITCH_DEG via the public API
+
+        for p in cam.visible_ground_quad() {
+            assert!(
+                p.x.is_finite() && p.y.is_finite(),
+                "expected a finite guarded ground point, got {p:?}"
+            );
+        }
     }
 
     #[test]
