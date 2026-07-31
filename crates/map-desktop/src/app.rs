@@ -9,7 +9,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
-use winit::keyboard::{Key, ModifiersState};
+use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
 use map_core::camera::{Camera, Pose, Viewport};
@@ -21,28 +21,6 @@ const WINDOW_HEIGHT: f64 = 800.0;
 
 /// Initial zoom: matches the app's starting zoom, for direct comparison.
 const INITIAL_ZOOM: f64 = 14.5;
-
-/// Left-drag pan behaviour, cycled with the `M` key.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-enum PanMode {
-    /// Anchor captured with `screen_to_world`: unsaturated, follows the cursor exactly.
-    Raw,
-    /// Anchor captured with `screen_to_ground_pan`: saturated, capped drag speed.
-    #[default]
-    Saturated,
-    /// No anchor: constant-speed pan from the frame-to-frame pixel delta.
-    Delta,
-}
-
-impl PanMode {
-    fn next(self) -> Self {
-        match self {
-            PanMode::Raw => PanMode::Saturated,
-            PanMode::Saturated => PanMode::Delta,
-            PanMode::Delta => PanMode::Raw,
-        }
-    }
-}
 
 /// Right-drag behaviour: rotate unless Shift is held, then pitch.
 #[derive(Clone, Copy)]
@@ -64,9 +42,7 @@ pub struct App {
     window: Option<Arc<Window>>,
     engine: Option<Engine>,
     camera: Option<Camera>,
-    pan_mode: PanMode,
     // Logical px throughout: `Camera` works in logical px, winit events are physical.
-    drag_from: Option<DVec2>,
     drag_anchor: Option<DVec2>,
     cursor_pos: Option<DVec2>,
     pitch_from: Option<f64>,
@@ -166,16 +142,7 @@ impl ApplicationHandler for App {
 
                 if let Some(camera) = &mut self.camera {
                     if let Some(anchor) = self.drag_anchor {
-                        match self.pan_mode {
-                            PanMode::Delta => {
-                                let prev = self.drag_from.unwrap();
-                                camera.drag_by(logical.x - prev.x, logical.y - prev.y);
-                                self.drag_from = Some(logical);
-                            }
-                            PanMode::Raw | PanMode::Saturated => {
-                                camera.drag_to(logical.x, logical.y, anchor);
-                            }
-                        }
+                        camera.drag_to(logical.x, logical.y, anchor);
                         if let Some(window) = &self.window {
                             window.request_redraw();
                         }
@@ -217,30 +184,15 @@ impl ApplicationHandler for App {
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
             }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed
-                    && !event.repeat
-                    && event.logical_key == Key::Character("m".into()) =>
-            {
-                self.pan_mode = self.pan_mode.next();
-                log::info!("pan mode: {:?}", self.pan_mode);
-            }
             WindowEvent::MouseInput { state, button, .. } => {
                 if button == MouseButton::Left
                     && let Some(camera) = &mut self.camera
                 {
                     if state == ElementState::Pressed {
                         let cursor = self.cursor_pos.unwrap();
-                        self.drag_from = Some(cursor);
-                        self.drag_anchor = Some(match self.pan_mode {
-                            PanMode::Raw => camera.screen_to_world(cursor.x, cursor.y),
-                            PanMode::Saturated | PanMode::Delta => {
-                                camera.screen_to_ground_pan(cursor.x, cursor.y)
-                            }
-                        });
+                        self.drag_anchor = Some(camera.screen_to_ground_pan(cursor.x, cursor.y));
                     }
                     if state == ElementState::Released {
-                        self.drag_from = None;
                         self.drag_anchor = None;
                     }
                 }
