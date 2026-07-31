@@ -189,6 +189,11 @@ impl Engine {
         }
     }
 
+    /// World position (normalized Web Mercator) the checkerboard mesh is anchored at.
+    pub fn anchor(&self) -> DVec2 {
+        self.anchor
+    }
+
     /// Reconfigures the surface for a new physical-px size. A zero dimension (e.g. a
     /// minimized window) is ignored rather than passed to `configure`.
     pub fn resize(&mut self, width: u32, height: u32) {
