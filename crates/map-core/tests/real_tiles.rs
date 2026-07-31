@@ -3,9 +3,16 @@
 //! returns, doesn't fail) when it isn't — CI has no tiles.
 
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use map_core::tiles::{DiskTileSource, TileId, TileSource};
+
+mod common;
+use common::wait_for_all;
+
+/// Generous bound for the whole sample on the real worker pool: nowhere near
+/// the expected total decode time, just a backstop against a genuine hang.
+const SAMPLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `PATINA_TILE_DIR` if set, else the spike's bundled tile directory relative to
 /// this crate — the same default the desktop harness resolves.
@@ -59,8 +66,18 @@ fn decodes_a_sample_of_the_bundled_zoom_15_set() {
     let mut failed = Vec::new();
 
     let start = Instant::now();
+    // Issue every request up front — this is exactly the concurrency the real
+    // pool exists for — then wait for the whole batch, however completions
+    // happen to land across the worker threads.
     for tile in &sample {
-        match source.load(*tile) {
+        source.request(*tile);
+    }
+    let results = wait_for_all(&source, &sample, SAMPLE_TIMEOUT);
+    for tile in &sample {
+        match results
+            .get(tile)
+            .expect("every requested tile must deliver")
+        {
             Some(mesh) => {
                 decoded += 1;
                 fill_vertices += mesh.fill.vertices.len();

@@ -9,6 +9,7 @@ mod mesh;
 mod resident;
 mod style;
 mod tessellate;
+mod worker_pool;
 
 pub use id::{Rect, TILE_Z, TileId};
 pub use load::{DiskTileSource, TileSource};

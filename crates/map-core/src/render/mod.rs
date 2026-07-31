@@ -61,11 +61,12 @@ const CLEAR_COLOR: wgpu::Color = wgpu::Color {
 /// every backend's guaranteed minimum (Vulkan/DX12: >=128B, Metal: 4096B).
 const TILE_TRANSFORM_IMMEDIATE_BYTES: u32 = 64;
 
-/// Tiles loaded through the source per frame, nearest-first (the resident set's
-/// own order — see `tiles::resident_set`). Bounds synchronous disk-read +
-/// tessellation cost to a predictable per-frame amount rather than stalling on
-/// however many tiles just came into view at once.
-const LOAD_BUDGET_PER_FRAME: usize = 3;
+/// Concurrent in-flight tile requests allowed at once (see `TileCache`'s
+/// in-flight bookkeeping). Requests are reissued fresh from the current
+/// nearest-first missing list every frame — no persistent queue — so this cap
+/// is what actually bounds concurrent worker load, not a per-frame issuance
+/// count: with fewer than this many outstanding, `render` tops back up to it.
+const IN_FLIGHT_CAP: usize = 6;
 
 /// GPU-resident tile cap: at least the resident-set hard cap, so a full
 /// resident set is never partially evicted, with headroom so a tile that
@@ -457,18 +458,31 @@ impl Engine {
         self.tile_cache.begin_frame(&resident);
 
         if let Some(source) = &self.tile_source {
-            for id in self.tile_cache.missing(&resident, LOAD_BUDGET_PER_FRAME) {
-                match source.load(id) {
+            // Drain first: freeing up in-flight slots before issuing this
+            // frame's new requests is what lets `missing` immediately refill
+            // them, rather than waiting a frame behind every delivery.
+            for (id, mesh) in source.drain_completed() {
+                match mesh {
                     Some(tile_mesh) => {
                         let gpu_tile = GpuTile::upload(&self.device, &tile_mesh);
                         self.tile_cache.insert(id, gpu_tile);
                     }
                     // Tombstoning is what stops this tile re-entering `missing`
-                    // (and therefore re-attempting the load, and re-warning —
-                    // see `tiles::load`'s doc for the warn itself) every
-                    // subsequent frame it's still nearest-first.
+                    // (and therefore being re-requested) every subsequent
+                    // frame it's still nearest-first — see `tiles::load`'s doc
+                    // for the failure warn itself, now logged on the worker
+                    // thread that hit it rather than here.
                     None => self.tile_cache.mark_absent(id),
                 }
+            }
+
+            // Unbounded GPU upload above: decode/tessellate already happened
+            // off-thread, so all a delivery costs the render thread is one
+            // buffer upload — trivial even if every in-flight slot lands the
+            // same frame.
+            for id in self.tile_cache.missing(&resident, IN_FLIGHT_CAP) {
+                source.request(id);
+                self.tile_cache.mark_in_flight(id);
             }
         }
         // Evicted `GpuTile`s drop here, freeing their GPU buffers.

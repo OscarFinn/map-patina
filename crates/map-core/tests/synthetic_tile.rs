@@ -11,11 +11,29 @@
 //! the bundled directory isn't present on disk.
 
 use std::io::Write;
+use std::time::Duration;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use map_core::tiles::{DiskTileSource, TileId, TileSource, colors};
+use map_core::tiles::{DiskTileSource, TileId, TileMesh, TileSource, colors};
 use prost::Message;
+
+mod common;
+use common::wait_for_all;
+
+/// Generous bound for one synthetic tile on the real worker pool: nowhere
+/// near the expected decode time, just a backstop against a genuine hang.
+const TILE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Requests `tile` from `source` and blocks (bounded, real threads
+/// underneath) until it delivers — the only entry point `DiskTileSource`
+/// exposes now that loading happens off the render thread.
+fn load(source: &DiskTileSource, tile: TileId) -> Option<TileMesh> {
+    source.request(tile);
+    wait_for_all(source, &[tile], TILE_TIMEOUT)
+        .remove(&tile)
+        .expect("requested tile must deliver")
+}
 
 // --- minimal mirror of vector_tile.proto ---
 
@@ -204,9 +222,7 @@ fn fills_are_in_bounds_degenerate_free_and_per_class_coloured() {
     let bytes = build_synthetic_tile_bytes(extent);
     let source = source_with_tile("fills", tile, &bytes);
 
-    let mesh = source
-        .load(tile)
-        .expect("synthetic tile should decode and tessellate");
+    let mesh = load(&source, tile).expect("synthetic tile should decode and tessellate");
     let fill = mesh.fill;
 
     // Non-degenerate: background quad (4 verts / 6 idx) plus the water fill
@@ -266,9 +282,7 @@ fn line_vertices_sit_on_the_centreline_with_unit_perpendicular_normals() {
     let bytes = build_synthetic_tile_bytes(extent);
     let source = source_with_tile("lines", tile, &bytes);
 
-    let mesh = source
-        .load(tile)
-        .expect("synthetic tile should decode and tessellate");
+    let mesh = load(&source, tile).expect("synthetic tile should decode and tessellate");
     let line = mesh.line;
 
     assert!(!line.vertices.is_empty());
@@ -390,9 +404,7 @@ fn waterway_lines_are_classified_water_coloured_and_drawn_under_roads() {
     let bytes = build_synthetic_tile_with_waterway(extent);
     let source = source_with_tile("waterway", tile, &bytes);
 
-    let mesh = source
-        .load(tile)
-        .expect("synthetic tile should decode and tessellate");
+    let mesh = load(&source, tile).expect("synthetic tile should decode and tessellate");
     let line = mesh.line;
 
     let waterway = map_core::tiles::LineClass::Waterway;
@@ -461,7 +473,7 @@ fn unstyled_layer_is_dropped_leaving_only_the_background() {
     let tile = TileId::new(102, 200);
     let source = source_with_tile("unstyled", tile, &bytes);
 
-    let mesh = source.load(tile).unwrap();
+    let mesh = load(&source, tile).unwrap();
 
     // Exactly the background quad: 4 vertices, 6 indices (2 triangles); no lines.
     assert_eq!(mesh.fill.vertices.len(), 4);
@@ -474,5 +486,5 @@ fn unstyled_layer_is_dropped_leaving_only_the_background() {
 fn garbage_bytes_are_none_not_a_panic() {
     let tile = TileId::new(103, 200);
     let source = source_with_tile("garbage", tile, b"not a gzip stream");
-    assert!(source.load(tile).is_none());
+    assert!(load(&source, tile).is_none());
 }
