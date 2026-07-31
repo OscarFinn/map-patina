@@ -47,7 +47,10 @@ impl TileSource for DiskTileSource {
 }
 
 /// One log line per failed tile load/decode, so a bad tile is visible in the log
-/// rather than a silent void where it should have rendered.
+/// rather than a silent void where it should have rendered. Stays a single line
+/// per tile in practice (not a flood) because the render loop's tile cache
+/// tombstones a tile the first time `load` returns `None` for it and never
+/// calls `load` for that tile again — see `render::tile_cache`'s doc.
 fn log_load_failure(tile: TileId, path: &std::path::Path, error: impl std::fmt::Display) {
     log::warn!("tile {tile:?} at {path:?} failed to load: {error}");
 }

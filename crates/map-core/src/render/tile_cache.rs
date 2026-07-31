@@ -17,8 +17,28 @@ struct Entry<V> {
 /// Keyed by `TileId`. One frame is one `begin_frame` call: it advances the tick
 /// and refreshes every currently-cached, currently-resident entry's recency, so
 /// `evict_above_cap` afterwards has an accurate least-recently-resident ordering.
+///
+/// `absent` is a set of tombstones: tiles a load attempt already failed for.
+/// `missing` skips them permanently, so a tile past the edge of the bundled
+/// data doesn't re-consume the per-frame load budget (or re-attempt the load,
+/// or re-warn) every single frame it stays nearest-first in the resident set.
+/// No expiry policy for now — the bundled tile set is static within a session,
+/// so a tile that failed once will always fail again; a future network source
+/// wanting a retry-after-N-seconds policy can add that check inside
+/// `missing`/`mark_absent` without callers reshaping anything.
+///
+/// Unbounded growth isn't a practical concern: only tiles that actually entered
+/// a resident set during this session are ever attempted, and the resident set
+/// itself is coverage-quad-bounded and hard-capped per frame (see
+/// `tiles::resident_set`) — even a long session of continuous panning along the
+/// bundled data's edge accumulates at most a few thousand tombstoned `TileId`s
+/// (8 bytes each), nowhere near the full z15 tile universe. No active pruning:
+/// forgetting a tombstone only to immediately re-fail and re-warn for it would
+/// reintroduce exactly the thrash this exists to prevent, for a memory saving
+/// this small a session would never need.
 pub(crate) struct TileCache<V> {
     entries: HashMap<TileId, Entry<V>>,
+    absent: HashSet<TileId>,
     tick: u64,
 }
 
@@ -26,12 +46,26 @@ impl<V> TileCache<V> {
     pub fn new() -> Self {
         TileCache {
             entries: HashMap::new(),
+            absent: HashSet::new(),
             tick: 0,
         }
     }
 
     pub fn contains(&self, id: TileId) -> bool {
         self.entries.contains_key(&id)
+    }
+
+    /// Has a load attempt for `id` already failed this session (see the struct
+    /// doc on why that's permanent for now)?
+    pub fn is_absent(&self, id: TileId) -> bool {
+        self.absent.contains(&id)
+    }
+
+    /// Records `id` as a tombstone: a load attempt for it failed, and `missing`
+    /// should never offer it again. Idempotent — safe to call more than once
+    /// for the same tile.
+    pub fn mark_absent(&mut self, id: TileId) {
+        self.absent.insert(id);
     }
 
     pub fn get(&self, id: TileId) -> Option<&V> {
@@ -50,13 +84,17 @@ impl<V> TileCache<V> {
         }
     }
 
-    /// `resident` tiles not yet cached, in `resident`'s own order (nearest-first,
-    /// by the resident set's own contract), capped to `budget` entries.
+    /// `resident` tiles not yet cached and not tombstoned as failed, in
+    /// `resident`'s own order (nearest-first, by the resident set's own
+    /// contract), capped to `budget` entries. Skipping tombstones here — not
+    /// just deduplicating cached ones — is what keeps the budget flowing to
+    /// genuinely loadable tiles instead of being spent every frame on ones
+    /// already known to fail.
     pub fn missing(&self, resident: &[TileId], budget: usize) -> Vec<TileId> {
         resident
             .iter()
             .copied()
-            .filter(|id| !self.contains(*id))
+            .filter(|id| !self.contains(*id) && !self.is_absent(*id))
             .take(budget)
             .collect()
     }
@@ -186,6 +224,75 @@ mod tests {
         let evicted = cache.evict_above_cap(3, &resident);
         assert!(evicted.is_empty());
         assert_eq!(cache.len(), 6);
+    }
+
+    #[test]
+    fn a_tile_that_failed_to_load_stops_consuming_budget_on_later_frames() {
+        let mut cache: TileCache<u32> = TileCache::new();
+        let bad = tile(9, 9);
+        let resident = vec![bad];
+
+        cache.begin_frame(&resident);
+        assert_eq!(cache.missing(&resident, 3), vec![bad]);
+        cache.mark_absent(bad); // simulates `TileSource::load` returning `None`
+
+        // Same tile, still nearest-first every frame — it must never come back.
+        for _ in 0..5 {
+            cache.begin_frame(&resident);
+            assert!(
+                cache.missing(&resident, 3).is_empty(),
+                "a tombstoned tile must not keep consuming the load budget"
+            );
+        }
+    }
+
+    #[test]
+    fn loadable_tiles_behind_a_wall_of_failed_ones_load_within_the_budget_across_frames() {
+        let mut cache: TileCache<u32> = TileCache::new();
+        let (fail_a, fail_b) = (tile(0, 0), tile(1, 0));
+        let (good_c, good_d) = (tile(2, 0), tile(3, 0));
+        let resident = vec![fail_a, fail_b, good_c, good_d];
+        let budget = 2;
+
+        // Frame 1: the nearest two are the ones that fail; both get tombstoned.
+        cache.begin_frame(&resident);
+        let batch = cache.missing(&resident, budget);
+        assert_eq!(batch, vec![fail_a, fail_b]);
+        for id in batch {
+            cache.mark_absent(id);
+        }
+
+        // Frame 2: with the failed pair tombstoned, the budget now reaches the
+        // genuinely loadable tiles behind them, instead of being spent again on
+        // the same two failures.
+        cache.begin_frame(&resident);
+        let batch = cache.missing(&resident, budget);
+        assert_eq!(batch, vec![good_c, good_d]);
+    }
+
+    #[test]
+    fn a_tombstoned_tile_is_never_retried_even_after_many_frames() {
+        let mut cache: TileCache<u32> = TileCache::new();
+        let bad = tile(5, 5);
+
+        cache.begin_frame(&[bad]);
+        cache.mark_absent(bad);
+        assert!(cache.is_absent(bad));
+
+        for _ in 0..10 {
+            cache.begin_frame(&[bad]);
+            assert!(cache.is_absent(bad), "tombstone must not expire");
+            assert!(!cache.missing(&[bad], 10).contains(&bad));
+        }
+    }
+
+    #[test]
+    fn marking_absent_twice_is_a_no_op() {
+        let mut cache: TileCache<u32> = TileCache::new();
+        let bad = tile(6, 6);
+        cache.mark_absent(bad);
+        cache.mark_absent(bad);
+        assert!(cache.is_absent(bad));
     }
 
     #[test]

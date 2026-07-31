@@ -458,12 +458,17 @@ impl Engine {
 
         if let Some(source) = &self.tile_source {
             for id in self.tile_cache.missing(&resident, LOAD_BUDGET_PER_FRAME) {
-                if let Some(tile_mesh) = source.load(id) {
-                    let gpu_tile = GpuTile::upload(&self.device, &tile_mesh);
-                    self.tile_cache.insert(id, gpu_tile);
+                match source.load(id) {
+                    Some(tile_mesh) => {
+                        let gpu_tile = GpuTile::upload(&self.device, &tile_mesh);
+                        self.tile_cache.insert(id, gpu_tile);
+                    }
+                    // Tombstoning is what stops this tile re-entering `missing`
+                    // (and therefore re-attempting the load, and re-warning —
+                    // see `tiles::load`'s doc for the warn itself) every
+                    // subsequent frame it's still nearest-first.
+                    None => self.tile_cache.mark_absent(id),
                 }
-                // `None` is already logged at the source (see `tiles::load`'s doc) —
-                // a bad tile is simply left unloaded, not retried this frame.
             }
         }
         // Evicted `GpuTile`s drop here, freeing their GPU buffers.
