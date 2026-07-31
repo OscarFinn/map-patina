@@ -22,9 +22,9 @@ pub const CELL_SIZE_M: f64 = 100.0;
 /// Web Mercator sphere radius (WGS84 semi-major axis), metres.
 const EARTH_RADIUS_M: f64 = 6_378_137.0;
 
-/// Checkerboard tones: low-contrast, muted, neutral — no black/white.
-pub const COLOR_A: [f32; 3] = [0.80, 0.78, 0.74];
-pub const COLOR_B: [f32; 3] = [0.72, 0.74, 0.76];
+/// Checkerboard tones.
+pub const COLOR_A: [f32; 3] = [50.0 / 255.0, 160.0 / 255.0, 120.0 / 255.0];
+pub const COLOR_B: [f32; 3] = [125.0 / 225.0, 63.0 / 255.0, 43.0 / 255.0];
 
 /// Cells per side of the grid.
 pub fn cells_per_side() -> usize {
