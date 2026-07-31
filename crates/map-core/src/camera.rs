@@ -138,22 +138,22 @@ impl Camera {
         let s = self.scale();
         let (vx, vy) = (self.viewport.size.x, self.viewport.size.y);
 
-        // Pixel scale is baked in per-axis here, not left to the projection's aspect
-        // handling below, so `scale()` is exactly px-per-world-unit regardless of
-        // viewport size (the "512 * 2^zoom pixels per world unit" contract). Y
-        // negated: world Y increases south, wgpu clip space is Y-up.
-        let y_flip = DMat4::from_scale(dvec3(2.0 * s / vx, -2.0 * s / vy, 1.0));
+        // Isotropic world -> px scale ahead of the rotations; the per-axis viewport
+        // normalization happens after them, in the projection, so bearing/pitch
+        // never rotate across two differently-scaled axes (that squashes shapes).
+        // Y negated: world Y increases south, wgpu clip space is Y-up.
+        let y_flip = DMat4::from_scale(dvec3(s, -s, 1.0));
         let cam_translation =
             DMat4::from_translation(dvec3(-self.pose.centre.x, -self.pose.centre.y, 0.0));
 
         let cam_fov = Self::CAM_FOV_DEG.to_radians();
-        // Symmetric FOV (aspect = 1): `y_flip` above already carries the real
-        // viewport aspect ratio, so the projection must not apply it a second time.
-        let d = 1.0 / (cam_fov / 2.0).tan();
+        // Camera distance in px units that fits the viewport height exactly inside
+        // the FOV — keeps `scale()` viewport-size-independent.
+        let d = (vy / 2.0) / (cam_fov / 2.0).tan();
         let cam_pitch = DMat4::from_rotation_x(-self.pose.pitch);
         let cam_bearing = DMat4::from_rotation_z(-self.pose.bearing);
         let cam_z = DMat4::from_translation(dvec3(0.0, 0.0, -d));
-        let cam_perspective = perspective(cam_fov, 1.0, d / 10.0, d * 50.0);
+        let cam_perspective = perspective(cam_fov, vx / vy, d / 10.0, d * 50.0);
 
         cam_perspective * cam_z * cam_pitch * cam_bearing * y_flip * cam_translation
     }
@@ -228,7 +228,7 @@ impl Camera {
     }
 
     /// Inverse projection: screen px -> world point on the ground plane (z=0).
-    fn screen_to_world(&self, cx: f64, cy: f64) -> DVec2 {
+    pub fn screen_to_world(&self, cx: f64, cy: f64) -> DVec2 {
         let x_clip = (2.0 * cx / self.viewport.size.x) - 1.0;
         let y_clip = 1.0 - (2.0 * cy / self.viewport.size.y);
 
@@ -387,6 +387,55 @@ mod tests {
             assert!(
                 (world_before - world_after).length() < 1e-7,
                 "dtheta={dtheta}: anchor moved from {world_before:?} to {world_after:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rotation_preserves_shape_on_non_square_viewports() {
+        let (w, h) = (400.0, 800.0);
+        let eps = 1e-6;
+
+        for bearing_deg in [0.0_f64, 30.0, 45.0, 137.0, 250.0] {
+            let cam = camera(
+                Pose {
+                    centre: DVec2::new(0.5, 0.5),
+                    zoom: 10.0,
+                    bearing: bearing_deg.to_radians(),
+                    pitch: 0.0,
+                },
+                w,
+                h,
+            );
+            let origin = cam.world_to_screen(cam.pose().centre).unwrap();
+            let px = cam
+                .world_to_screen(cam.pose().centre + DVec2::new(eps, 0.0))
+                .unwrap()
+                - origin;
+            let py = cam
+                .world_to_screen(cam.pose().centre + DVec2::new(0.0, eps))
+                .unwrap()
+                - origin;
+
+            // Equal world offsets stay equal on screen — no axis squash under rotation.
+            assert!(
+                (px.length() - py.length()).abs() < px.length() * 1e-9,
+                "bearing={bearing_deg}: |px|={} |py|={}",
+                px.length(),
+                py.length()
+            );
+            // Orthogonal offsets stay orthogonal.
+            assert!(
+                px.dot(py).abs() < px.length() * py.length() * 1e-9,
+                "bearing={bearing_deg}: axes sheared, dot={}",
+                px.dot(py)
+            );
+            // And the px-per-world-unit contract holds at every bearing.
+            assert!(
+                (px.length() - eps * cam.scale()).abs() < eps * cam.scale() * 1e-9,
+                "bearing={bearing_deg}: |px|={} expected {}",
+                px.length(),
+                eps * cam.scale()
             );
         }
     }
