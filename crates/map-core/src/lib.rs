@@ -1,1 +1,3 @@
+//! map-core: the engine — camera, render, tiles, content, input.
 
+pub mod camera;

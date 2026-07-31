@@ -1,0 +1,556 @@
+//! Camera over a global Web Mercator world: f64 pose (centre/zoom/bearing/pitch),
+//! screen<->world projection, and the pan/zoom/rotate/pitch gesture math.
+//!
+//! World space: normalized Web Mercator, `[0, 1]` on both axes. Origin (0, 0) is
+//! lng -180, lat +85.051129 (Web Mercator's own north limit); X increases east, Y
+//! increases south. Screen space: origin top-left, Y down, logical px.
+
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
+
+use glam::dcamera::rh::proj::directx::perspective;
+use glam::{DMat4, DVec2, dvec3, dvec4};
+
+/// Web Mercator's own latitude limit (deg): where `tan(pi/4 + lat/2)` diverges.
+/// Both mercator conversions clamp to this range.
+const MAX_MERCATOR_LAT_DEG: f64 = 85.051_128_78;
+
+/// Longitude (deg) -> normalized world X in `[0, 1]`.
+pub fn lng_to_world_x(lng_deg: f64) -> f64 {
+    (lng_deg + 180.0) / 360.0
+}
+
+/// Normalized world X in `[0, 1]` -> longitude (deg).
+pub fn world_x_to_lng(x: f64) -> f64 {
+    x * 360.0 - 180.0
+}
+
+/// Latitude (deg) -> normalized world Y in `[0, 1]`.
+/// Clamps to `MAX_MERCATOR_LAT_DEG` before projecting.
+pub fn lat_to_world_y(lat_deg: f64) -> f64 {
+    let lat = lat_deg
+        .clamp(-MAX_MERCATOR_LAT_DEG, MAX_MERCATOR_LAT_DEG)
+        .to_radians();
+    0.5 - (FRAC_PI_4 + lat / 2.0).tan().ln() / (2.0 * PI)
+}
+
+/// Normalized world Y in `[0, 1]` -> latitude (deg).
+pub fn world_y_to_lat(y: f64) -> f64 {
+    let n = PI - y * 2.0 * PI;
+    (2.0 * n.exp().atan() - FRAC_PI_2).to_degrees()
+}
+
+/// Longitude/latitude (deg) -> normalized Web Mercator world coordinates.
+pub fn lng_lat_to_world(lng_deg: f64, lat_deg: f64) -> DVec2 {
+    DVec2::new(lng_to_world_x(lng_deg), lat_to_world_y(lat_deg))
+}
+
+/// Normalized Web Mercator world coordinates -> longitude/latitude (deg).
+pub fn world_to_lng_lat(world: DVec2) -> (f64, f64) {
+    (world_x_to_lng(world.x), world_y_to_lat(world.y))
+}
+
+/// Camera pose snapshot: mercator centre, zoom, bearing (radians), pitch (radians).
+/// Cheap to copy — this is the per-frame shape handed across the FFI boundary.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pose {
+    pub centre: DVec2,
+    pub zoom: f64,
+    pub bearing: f64,
+    pub pitch: f64,
+}
+
+/// Screen safe-area insets, logical px (e.g. notches, home indicator).
+/// Zeroed until the platform layer supplies real values.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Insets {
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
+    pub left: f64,
+}
+
+/// Render target shape: logical px size, safe-area insets, device pixel ratio.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Viewport {
+    pub size: DVec2,
+    pub insets: Insets,
+    pub dpr: f64,
+}
+
+impl Viewport {
+    /// Viewport of the given logical size, no insets, dpr 1.
+    pub fn new(width: f64, height: f64) -> Self {
+        Viewport {
+            size: DVec2::new(width, height),
+            insets: Insets::default(),
+            dpr: 1.0,
+        }
+    }
+}
+
+/// Camera over a global Web Mercator world: f64 pose + viewport, screen<->world
+/// projection, and pan/zoom/rotate/pitch gesture math.
+#[derive(Clone, Copy, Debug)]
+pub struct Camera {
+    pose: Pose,
+    viewport: Viewport,
+}
+
+impl Camera {
+    /// Full field of view (degrees) of `matrix`'s perspective projection.
+    const CAM_FOV_DEG: f64 = 30.0;
+    /// Pitch clamp (degrees), matching `pitch_by`'s clamp.
+    const MAX_PITCH_DEG: f64 = 70.0;
+    /// Pitch drag sensitivity: degrees of pitch per viewport-height of drag.
+    const PITCH_DRAG_DEG: f64 = 120.0;
+    /// Zoom lower bound: whole world at one 512px "tile" (zoom 0 in the MapLibre
+    /// convention this app is calibrated against).
+    const MIN_ZOOM: f64 = 0.0;
+    /// Zoom upper bound: a conventional map-SDK default: past this, retuning needs
+    /// real content to judge against, not a camera-only guess.
+    const MAX_ZOOM: f64 = 22.0;
+
+    pub fn new(pose: Pose, viewport: Viewport) -> Self {
+        Camera { pose, viewport }
+    }
+
+    /// Snapshot of the current pose.
+    pub fn pose(&self) -> Pose {
+        self.pose
+    }
+
+    /// Current viewport.
+    pub fn viewport(&self) -> Viewport {
+        self.viewport
+    }
+
+    pub fn set_viewport(&mut self, viewport: Viewport) {
+        self.viewport = viewport;
+    }
+
+    /// Pixels per world unit at this zoom: `512 * 2^zoom` (512px-tile convention).
+    pub fn scale(&self) -> f64 {
+        512.0 * 2f64.powf(self.pose.zoom)
+    }
+
+    /// World -> clip space. `pub(crate)`: consumed by the render pipeline.
+    pub(crate) fn matrix(&self) -> DMat4 {
+        let s = self.scale();
+        let (vx, vy) = (self.viewport.size.x, self.viewport.size.y);
+
+        // Pixel scale is baked in per-axis here, not left to the projection's aspect
+        // handling below, so `scale()` is exactly px-per-world-unit regardless of
+        // viewport size (the "512 * 2^zoom pixels per world unit" contract). Y
+        // negated: world Y increases south, wgpu clip space is Y-up.
+        let y_flip = DMat4::from_scale(dvec3(2.0 * s / vx, -2.0 * s / vy, 1.0));
+        let cam_translation =
+            DMat4::from_translation(dvec3(-self.pose.centre.x, -self.pose.centre.y, 0.0));
+
+        let cam_fov = Self::CAM_FOV_DEG.to_radians();
+        // Symmetric FOV (aspect = 1): `y_flip` above already carries the real
+        // viewport aspect ratio, so the projection must not apply it a second time.
+        let d = 1.0 / (cam_fov / 2.0).tan();
+        let cam_pitch = DMat4::from_rotation_x(-self.pose.pitch);
+        let cam_bearing = DMat4::from_rotation_z(-self.pose.bearing);
+        let cam_z = DMat4::from_translation(dvec3(0.0, 0.0, -d));
+        let cam_perspective = perspective(cam_fov, 1.0, d / 10.0, d * 50.0);
+
+        cam_perspective * cam_z * cam_pitch * cam_bearing * y_flip * cam_translation
+    }
+
+    /// Zoom in/out about a screen point: the world point under `(cx, cy)` is
+    /// unchanged by the op. `delta` is a scroll-wheel-scale unit (see `zoom_by`'s
+    /// `k`).
+    pub fn zoom_at(&mut self, cx: f64, cy: f64, delta: f64) {
+        let world_before = self.screen_to_world(cx, cy);
+        self.zoom_by(delta);
+        let world_after = self.screen_to_world(cx, cy);
+        self.pose.centre += world_before - world_after;
+    }
+
+    fn zoom_by(&mut self, delta: f64) {
+        let k = 0.1;
+        self.pose.zoom = (self.pose.zoom + delta * k).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+    }
+
+    /// Rotate (bearing) about a screen point: the world point under `(cx, cy)` is
+    /// unchanged by the op.
+    pub fn rotate_at(&mut self, cx: f64, cy: f64, dtheta: f64) {
+        let world_before = self.screen_to_world(cx, cy);
+        self.rotate_by(dtheta);
+        let world_after = self.screen_to_world(cx, cy);
+        self.pose.centre += world_before - world_after;
+    }
+
+    fn rotate_by(&mut self, dtheta: f64) {
+        self.pose.bearing = (self.pose.bearing + dtheta).rem_euclid(TAU);
+    }
+
+    /// Saturated pan: moves centre so the world point under `drag_anchor` tracks
+    /// `(cx, cy)`, via `screen_to_ground_pan`'s saturation curve.
+    pub fn drag_to(&mut self, cx: f64, cy: f64, drag_anchor: DVec2) {
+        let drag_point = self.screen_to_ground_pan(cx, cy);
+        self.pose.centre += drag_anchor - drag_point;
+    }
+
+    /// Constant-speed pan: pixel delta converted to world at the screen-centre
+    /// ground rate, so pitch never changes pan speed. Unsaturated.
+    pub fn drag_by(&mut self, dx: f64, dy: f64) {
+        let mid = self.viewport.size / 2.0;
+        let from = self.screen_to_world(mid.x, mid.y);
+        let to = self.screen_to_world(mid.x + dx, mid.y + dy);
+        self.pose.centre += from - to;
+    }
+
+    /// Pitch by a screen-space `dy` drag (drag up = pitch on); clamps to
+    /// `[0, MAX_PITCH_DEG]`.
+    pub fn pitch_by(&mut self, dy: f64) {
+        let min_pitch = 0.0_f64.to_radians();
+        let max_pitch = Self::MAX_PITCH_DEG.to_radians();
+        self.pose.pitch = (self.pose.pitch
+            + (-dy / self.viewport.size.y) * Self::PITCH_DRAG_DEG.to_radians())
+        .clamp(min_pitch, max_pitch);
+    }
+
+    /// Forward projection: world point (implicitly z=0, the ground plane) -> screen
+    /// px, or `None` if behind the camera (`w <= 0`, reachable at high pitch).
+    pub fn world_to_screen(&self, world: DVec2) -> Option<DVec2> {
+        let clip = self.matrix() * dvec4(world.x, world.y, 0.0, 1.0);
+        if clip.w <= 0.0 {
+            return None;
+        }
+        let ndc_x = clip.x / clip.w;
+        let ndc_y = clip.y / clip.w;
+
+        let sx = (ndc_x + 1.0) * 0.5 * self.viewport.size.x;
+        let sy = (1.0 - ndc_y) * 0.5 * self.viewport.size.y;
+        Some(DVec2::new(sx, sy))
+    }
+
+    /// Inverse projection: screen px -> world point on the ground plane (z=0).
+    fn screen_to_world(&self, cx: f64, cy: f64) -> DVec2 {
+        let x_clip = (2.0 * cx / self.viewport.size.x) - 1.0;
+        let y_clip = 1.0 - (2.0 * cy / self.viewport.size.y);
+
+        let inv_mat = self.matrix().inverse();
+        let proj_near = inv_mat.project_point3(dvec3(x_clip, y_clip, 0.0));
+        let proj_far = inv_mat.project_point3(dvec3(x_clip, y_clip, 1.0));
+
+        let t = proj_near.z / (proj_near.z - proj_far.z);
+        let hit = proj_near + (proj_far - proj_near) * t;
+        DVec2::new(hit.x, hit.y)
+    }
+
+    /// `screen_to_world` with the drag distance saturated by the p-family curve
+    /// `d / (1 + (d/d_max)^p)^(1/p)`: caps how far from centre a drag can reach,
+    /// bounding pan speed (raw grab-drag panned too fast). Pins a drag's anchor.
+    pub fn screen_to_ground_pan(&self, cx: f64, cy: f64) -> DVec2 {
+        let k = 1.5;
+        let p = 3.0;
+        // World units of vertical viewport extent at this zoom, scaled by `k` — see
+        // `scale`'s px-per-world-unit contract.
+        let d_max = k * (self.viewport.size.y / self.scale());
+
+        let hit = self.screen_to_world(cx, cy);
+        let off = hit - self.pose.centre;
+        let d = off.length();
+        if d < 1e-9 {
+            return hit;
+        }
+
+        let x = d / d_max;
+        let d_adjusted = d / (1.0 + x.powf(p)).powf(1.0 / p);
+        self.pose.centre + off * (d_adjusted / d)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn camera(pose: Pose, w: f64, h: f64) -> Camera {
+        Camera::new(pose, Viewport::new(w, h))
+    }
+
+    /// Drives pitch to an exact angle through `pitch_by` (no private-field access):
+    /// saturate down to 0 with a large positive `dy`, then invert `pitch_by`'s
+    /// formula for the `dy` that lands on `target_deg`.
+    fn set_pitch_deg(camera: &mut Camera, target_deg: f64) {
+        camera.pitch_by(1e12);
+        let target_rad = target_deg.to_radians();
+        let dy = -target_rad * camera.viewport().size.y / Camera::PITCH_DRAG_DEG.to_radians();
+        camera.pitch_by(dy);
+    }
+
+    #[test]
+    fn screen_round_trips_through_world_across_pose_sweep() {
+        let (w, h) = (1000.0, 800.0);
+        let screen_points = [
+            (w * 0.5, h * 0.5),
+            (w * 0.3, h * 0.35),
+            (w * 0.7, h * 0.4),
+            (w * 0.45, h * 0.65),
+        ];
+
+        // (centre, zoom, pitch_deg, bearing_deg) — a pan/zoom/pitch/bearing sweep.
+        let poses: [(DVec2, f64, f64, f64); 5] = [
+            (DVec2::new(0.5, 0.5), 8.0, 0.0, 0.0),
+            (DVec2::new(0.2, 0.8), 12.0, Camera::MAX_PITCH_DEG - 1.0, 0.0),
+            (DVec2::new(0.65, 0.3), 8.0, 30.0, 137.0),
+            (DVec2::new(0.05, 0.95), 18.0, 45.0, 250.0),
+            (DVec2::new(0.9, 0.1), Camera::MIN_ZOOM + 1.0, 60.0, 10.0),
+        ];
+
+        for (centre, zoom, pitch_deg, bearing_deg) in poses {
+            let mut cam = camera(
+                Pose {
+                    centre,
+                    zoom,
+                    bearing: 0.0,
+                    pitch: 0.0,
+                },
+                w,
+                h,
+            );
+            set_pitch_deg(&mut cam, pitch_deg);
+            cam.rotate_by(bearing_deg.to_radians());
+
+            for (cx, cy) in screen_points {
+                let world = cam.screen_to_world(cx, cy);
+                let screen = cam.world_to_screen(world).unwrap_or_else(|| {
+                    panic!(
+                        "pose zoom={zoom} pitch={pitch_deg} bearing={bearing_deg}: \
+                         expected Some for a point derived from screen_to_world({cx},{cy})"
+                    )
+                });
+                assert!(
+                    (screen.x - cx).abs() < 1e-6,
+                    "pose zoom={zoom} pitch={pitch_deg} bearing={bearing_deg}: \
+                     x round-trip failed, ({cx},{cy}) -> world {world:?} -> {screen:?}"
+                );
+                assert!(
+                    (screen.y - cy).abs() < 1e-6,
+                    "pose zoom={zoom} pitch={pitch_deg} bearing={bearing_deg}: \
+                     y round-trip failed, ({cx},{cy}) -> world {world:?} -> {screen:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zoom_about_point_keeps_anchor_fixed() {
+        let (w, h) = (1000.0, 800.0);
+        let base = camera(
+            Pose {
+                centre: DVec2::new(0.4, 0.55),
+                zoom: 10.0,
+                bearing: 0.3,
+                pitch: 0.0,
+            },
+            w,
+            h,
+        );
+        let (cx, cy) = (w * 0.3, h * 0.7);
+
+        for delta in [-8.0, -2.0, 0.5, 4.0, 15.0] {
+            let mut cam = base;
+            let world_before = cam.screen_to_world(cx, cy);
+            cam.zoom_at(cx, cy, delta);
+            let world_after = cam.screen_to_world(cx, cy);
+            assert!(
+                (world_before - world_after).length() < 1e-7,
+                "delta={delta}: anchor moved from {world_before:?} to {world_after:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rotate_about_point_keeps_anchor_fixed() {
+        let (w, h) = (1000.0, 800.0);
+        let base = camera(
+            Pose {
+                centre: DVec2::new(0.4, 0.55),
+                zoom: 10.0,
+                bearing: 0.0,
+                pitch: 20.0_f64.to_radians(),
+            },
+            w,
+            h,
+        );
+        let (cx, cy) = (w * 0.35, h * 0.6);
+
+        for dtheta in [-2.5, -0.3, 0.1, 1.0, 4.0] {
+            let mut cam = base;
+            let world_before = cam.screen_to_world(cx, cy);
+            cam.rotate_at(cx, cy, dtheta);
+            let world_after = cam.screen_to_world(cx, cy);
+            assert!(
+                (world_before - world_after).length() < 1e-7,
+                "dtheta={dtheta}: anchor moved from {world_before:?} to {world_after:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn north_is_up_at_bearing_zero() {
+        let (w, h) = (1000.0, 1000.0);
+        let cam = camera(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom: 8.0,
+                bearing: 0.0,
+                pitch: 0.0,
+            },
+            w,
+            h,
+        );
+
+        // World Y increases south: north of centre is *smaller* world Y.
+        let north = cam
+            .world_to_screen(DVec2::new(0.5, 0.5 - 1e-4))
+            .expect("north point in view");
+        let south = cam
+            .world_to_screen(DVec2::new(0.5, 0.5 + 1e-4))
+            .expect("south point in view");
+
+        // Screen space is Y-down: "up" is a smaller screen Y.
+        assert!(
+            north.y < south.y,
+            "north should render above south: north={north:?} south={south:?}"
+        );
+    }
+
+    #[test]
+    fn zoom_writes_outside_range_clamp_and_stay_monotonic() {
+        let (w, h) = (1000.0, 800.0);
+        let base = camera(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom: 10.0,
+                bearing: 0.0,
+                pitch: 0.0,
+            },
+            w,
+            h,
+        );
+        let (cx, cy) = (w / 2.0, h / 2.0);
+
+        let mut below = base;
+        below.zoom_at(cx, cy, -1e9);
+        assert_eq!(below.pose().zoom, Camera::MIN_ZOOM);
+
+        let mut above = base;
+        above.zoom_at(cx, cy, 1e9);
+        assert_eq!(above.pose().zoom, Camera::MAX_ZOOM);
+
+        let mut prev = None;
+        for delta in [-20.0, -5.0, -1.0, 0.0, 1.0, 5.0, 20.0] {
+            let mut cam = base;
+            cam.zoom_at(cx, cy, delta);
+            let zoom = cam.pose().zoom;
+            if let Some(prev_zoom) = prev {
+                assert!(
+                    zoom >= prev_zoom,
+                    "zoom not monotonic: prev={prev_zoom} now={zoom} for delta={delta}"
+                );
+            }
+            prev = Some(zoom);
+        }
+    }
+
+    #[test]
+    fn pitch_never_exceeds_max() {
+        let (w, h) = (1000.0, 800.0);
+        let base = camera(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom: 8.0,
+                bearing: 0.0,
+                pitch: 0.0,
+            },
+            w,
+            h,
+        );
+        let max_pitch = Camera::MAX_PITCH_DEG.to_radians();
+
+        for dy in [-1e12, -1e6, -1000.0, -1.0, 0.0, 500.0] {
+            let mut cam = base;
+            cam.pitch_by(dy);
+            let pitch = cam.pose().pitch;
+            assert!(
+                pitch <= max_pitch + 1e-9,
+                "pitch {pitch} exceeded max {max_pitch} for dy={dy}"
+            );
+            assert!(pitch >= 0.0, "pitch {pitch} went below 0 for dy={dy}");
+        }
+
+        let mut saturated = base;
+        saturated.pitch_by(-1e12);
+        assert!((saturated.pose().pitch - max_pitch).abs() < 1e-9);
+    }
+
+    #[test]
+    fn saturated_pan_bounds_magnitude_and_approaches_identity() {
+        let (w, h) = (1000.0, 800.0);
+        let cam = camera(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom: 14.0,
+                bearing: 0.2,
+                pitch: 20.0_f64.to_radians(),
+            },
+            w,
+            h,
+        );
+        let cy = h / 2.0;
+
+        let mut prev_d_adj = 0.0_f64;
+        for off_px in [1.0, 5.0, 20.0, 100.0, 400.0, 2000.0] {
+            let cx = w / 2.0 + off_px;
+            let raw = cam.screen_to_world(cx, cy);
+            let d_raw = (raw - cam.pose().centre).length();
+            let adjusted = cam.screen_to_ground_pan(cx, cy);
+            let d_adj = (adjusted - cam.pose().centre).length();
+
+            assert!(
+                d_adj <= d_raw + 1e-12,
+                "saturated pan exceeded input magnitude: d_adj={d_adj} d_raw={d_raw}"
+            );
+            assert!(
+                d_adj >= prev_d_adj - 1e-12,
+                "saturated pan not monotonic: prev={prev_d_adj} now={d_adj}"
+            );
+            prev_d_adj = d_adj;
+        }
+
+        // As the drag distance shrinks toward 0, the saturation curve should act as
+        // identity (d_adjusted / d -> 1).
+        let cx_tiny = w / 2.0 + 1e-3;
+        let raw_tiny = cam.screen_to_world(cx_tiny, cy);
+        let d_raw_tiny = (raw_tiny - cam.pose().centre).length();
+        let adjusted_tiny = cam.screen_to_ground_pan(cx_tiny, cy);
+        let d_adj_tiny = (adjusted_tiny - cam.pose().centre).length();
+        assert!(
+            (d_adj_tiny - d_raw_tiny).abs() < 1e-6 * d_raw_tiny.max(1.0),
+            "saturated pan should be near-identity for a tiny drag: d_adj={d_adj_tiny} d_raw={d_raw_tiny}"
+        );
+    }
+
+    #[test]
+    fn lng_lat_round_trips_through_world() {
+        let samples = [
+            (0.0, 0.0),
+            (-180.0, 0.0),
+            (179.999, -40.0),
+            (30.5, 84.9),
+            (-30.5, -84.9),
+            (100.0, 51.5),
+        ];
+        for (lng, lat) in samples {
+            let world = lng_lat_to_world(lng, lat);
+            let (lng2, lat2) = world_to_lng_lat(world);
+            assert!((lng2 - lng).abs() < 1e-9, "lng round trip: {lng} -> {lng2}");
+            assert!((lat2 - lat).abs() < 1e-9, "lat round trip: {lat} -> {lat2}");
+        }
+    }
+}
