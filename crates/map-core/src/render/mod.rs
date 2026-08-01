@@ -23,10 +23,15 @@
 //! work but means bookkeeping a bind group per GPU-resident tile (up to
 //! `GPU_TILE_CACHE_CAP`) for no benefit over one small immediate block.
 //!
-//! Fills-then-lines is applied across the whole resident set, not per tile:
-//! every resident tile's fill mesh is drawn before any tile's line mesh, so a
+//! Fills-then-lines is applied across the whole drawn set, not per tile:
+//! every drawn tile's fill mesh is drawn before any tile's line mesh, so a
 //! neighbour's ground fill never paints over this tile's roads at the shared
 //! edge. Painter's order throughout, no depth buffer.
+//!
+//! Drawn = resident-and-cached tiles, widened with the nearest cached
+//! ancestor of any resident tile that isn't cached yet (`widen_drawn_set`):
+//! a still-loading tile's region then falls back to its deepest cached
+//! ancestor's content via the ownership machinery below, instead of a hole.
 
 mod gpu_tile;
 mod mesh;
@@ -775,8 +780,13 @@ impl Engine {
             }
 
             // Uploads above are unbounded per frame: a delivery only costs the
-            // render thread one buffer upload.
-            for id in self.tile_cache.missing(&resident, IN_FLIGHT_CAP, now) {
+            // render thread one buffer upload. Coarse-first: a fresh region's
+            // few coarse roots request before its fine tiles, so it paints
+            // coarse coverage instead of a hole while the fine tiles stream in.
+            for id in self
+                .tile_cache
+                .missing(&coarse_first(&resident), IN_FLIGHT_CAP, now)
+            {
                 source.request(id);
                 self.tile_cache.mark_in_flight(id);
             }
@@ -785,13 +795,12 @@ impl Engine {
         self.tile_cache
             .evict_above_cap(GPU_TILE_CACHE_CAP, &resident);
 
-        // Drawn = resident and uploaded this frame: what the mask pre-pass and
-        // the band overlay both compute ownership over (see `owned_children`).
-        let drawn: HashSet<TileId> = resident
-            .iter()
-            .copied()
-            .filter(|&id| self.tile_cache.get(id).is_some())
-            .collect();
+        // Drawn = resident-and-cached, widened with fallback ancestors: what
+        // the mask pre-pass and the fill/line passes draw and compute
+        // ownership over (see `owned_children`, `widen_drawn_set`). The band
+        // overlay stays scoped to resident tiles only (see its loop below).
+        let drawn: HashSet<TileId> =
+            widen_drawn_set(&resident, |id| self.tile_cache.get(id).is_some());
         let stencil_refs = assign_stencil_refs(&drawn);
         // Coarse-to-fine, so overlapping mask quads (a coarser ancestor's
         // blanket write over a deeper drawn tile whose direct parent hasn't
@@ -887,12 +896,12 @@ impl Engine {
                         }
                     }
 
-                    // All resident fills before any resident line — see the module
+                    // All drawn fills before any drawn line — see the module
                     // doc on why this is done across tiles, not per tile.
                     pass.set_pipeline(&self.fill_pipeline);
-                    for &id in &resident {
+                    for &id in &drawn {
                         let Some(gpu_tile) = self.tile_cache.get(id) else {
-                            continue; // Not yet loaded this frame.
+                            continue; // drawn only ever holds cached ids; defensive.
                         };
                         let Some(fill) = &gpu_tile.fill else {
                             continue;
@@ -910,9 +919,9 @@ impl Engine {
 
                     pass.set_pipeline(&self.line_pipeline);
                     pass.set_bind_group(0, Some(&self.line_widths_bind_group), &[]);
-                    for &id in &resident {
+                    for &id in &drawn {
                         let Some(gpu_tile) = self.tile_cache.get(id) else {
-                            continue;
+                            continue; // drawn only ever holds cached ids; defensive.
                         };
                         let Some(line) = &gpu_tile.line else {
                             continue; // e.g. a tile with no roads/waterways.
@@ -1006,9 +1015,55 @@ fn owned_children(drawn: &HashSet<TileId>, id: TileId) -> impl Iterator<Item = T
         .filter(move |child| !drawn.contains(child))
 }
 
+/// Nearest cached ancestor of `id`, walking `parent()` toward the root;
+/// `None` if nothing up to z0 is cached. `is_cached` abstracts the actual
+/// cache lookup so this stays testable without a GPU device.
+fn nearest_cached_ancestor(id: TileId, is_cached: &impl Fn(TileId) -> bool) -> Option<TileId> {
+    let mut cur = id.parent();
+    while let Some(ancestor) = cur {
+        if is_cached(ancestor) {
+            return Some(ancestor);
+        }
+        cur = ancestor.parent();
+    }
+    None
+}
+
+/// This frame's drawn set: every `resident` tile that's cached, plus, for
+/// each resident tile not yet cached, its nearest cached ancestor (streaming
+/// fallback — see the module doc's ownership model). An ancestor shared by
+/// several still-loading tiles collapses to one entry.
+fn widen_drawn_set(resident: &[TileId], is_cached: impl Fn(TileId) -> bool) -> HashSet<TileId> {
+    let mut drawn: HashSet<TileId> = resident
+        .iter()
+        .copied()
+        .filter(|&id| is_cached(id))
+        .collect();
+    for &id in resident {
+        if !drawn.contains(&id)
+            && let Some(ancestor) = nearest_cached_ancestor(id, &is_cached)
+        {
+            drawn.insert(ancestor);
+        }
+    }
+    drawn
+}
+
+/// Reorders `resident` for issuance: coarsest z first, nearest-first within
+/// each level. Relies on `resident`'s incoming nearest-first order and a
+/// stable sort to preserve that order within each z, so a fresh region's few
+/// coarse roots request before its fine tiles.
+fn coarse_first(resident: &[TileId]) -> Vec<TileId> {
+    let mut ordered = resident.to_vec();
+    ordered.sort_by_key(|id| id.z);
+    ordered
+}
+
 /// Unique per-frame stencil ref (1..=n) for each tile in `drawn`; 0 stays
-/// reserved for unowned/background. `n` is `drawn.len()`, bounded by the
-/// resident-set cap, so it fits comfortably under 255 — asserted, not handled.
+/// reserved for unowned/background. `n` is `drawn.len()`: each resident tile
+/// contributes at most one entry (itself if cached, else its nearest cached
+/// ancestor, deduped), so this stays bounded by the resident-set cap
+/// regardless of ancestor widening — asserted, not handled.
 fn assign_stencil_refs(drawn: &HashSet<TileId>) -> HashMap<TileId, u8> {
     debug_assert!(
         drawn.len() < 255,
@@ -1137,5 +1192,98 @@ mod ownership_tests {
         let values: HashSet<u8> = refs.values().copied().collect();
         assert_eq!(values.len(), drawn.len(), "refs must be unique");
         assert!(values.iter().all(|&r| r >= 1), "0 is reserved");
+    }
+}
+
+#[cfg(test)]
+mod fallback_ancestor_tests {
+    use super::*;
+
+    #[test]
+    fn a_tile_with_no_cached_ancestor_anywhere_stays_undrawn() {
+        let loading = TileId::new(12, 4, 4);
+        let resident = vec![loading];
+
+        let drawn = widen_drawn_set(&resident, |_| false);
+
+        assert!(
+            drawn.is_empty(),
+            "no cached tile anywhere means nothing draws, same as before this fallback existed"
+        );
+    }
+
+    #[test]
+    fn a_cached_direct_parent_becomes_the_fallback() {
+        let loading = TileId::new(12, 4, 4);
+        let parent = loading.parent().unwrap();
+        let resident = vec![loading];
+
+        let drawn = widen_drawn_set(&resident, |id| id == parent);
+
+        assert_eq!(drawn, HashSet::from([parent]));
+    }
+
+    #[test]
+    fn an_uncached_parent_is_skipped_in_favour_of_a_cached_grandparent() {
+        let loading = TileId::new(12, 4, 4);
+        let parent = loading.parent().unwrap(); // not cached
+        let grandparent = parent.parent().unwrap(); // cached
+
+        let drawn = widen_drawn_set(&[loading], |id| id == grandparent);
+
+        assert_eq!(drawn, HashSet::from([grandparent]));
+    }
+
+    #[test]
+    fn an_ancestor_already_resident_and_cached_is_nothing_new() {
+        let parent = TileId::new(10, 2, 2);
+        let child = parent.children()[0]; // resident, still loading
+        let resident = vec![parent, child];
+
+        let drawn = widen_drawn_set(&resident, |id| id == parent);
+
+        assert_eq!(
+            drawn,
+            HashSet::from([parent]),
+            "one entry covers both the direct hit and the fallback"
+        );
+    }
+
+    #[test]
+    fn a_cached_resident_tile_needs_no_fallback() {
+        let loaded = TileId::new(12, 4, 4);
+
+        let drawn = widen_drawn_set(&[loaded], |id| id == loaded);
+
+        assert_eq!(drawn, HashSet::from([loaded]));
+    }
+
+    #[test]
+    fn coarse_first_orders_by_z_then_preserves_nearest_first_within_a_level() {
+        let z8 = TileId::new(8, 1, 1);
+        let z10a = TileId::new(10, 0, 0);
+        let z10b = TileId::new(10, 5, 5);
+        let z12a = TileId::new(12, 0, 0);
+        let z12b = TileId::new(12, 3, 3);
+        // Nearest-first within mixed z, as `resident_set` would emit.
+        let resident = vec![z12a, z10a, z8, z12b, z10b];
+
+        let ordered = coarse_first(&resident);
+
+        assert_eq!(ordered, vec![z8, z10a, z10b, z12a, z12b]);
+    }
+
+    #[test]
+    fn coarse_first_issuance_requests_every_coarser_tile_before_any_finer_one() {
+        let cache: TileCache<u32> = TileCache::new();
+        let z8 = TileId::new(8, 1, 1);
+        let z10a = TileId::new(10, 0, 0);
+        let z10b = TileId::new(10, 5, 5);
+        let z12a = TileId::new(12, 0, 0);
+        let resident = vec![z12a, z10a, z8, z10b]; // nearest-first, mixed z
+
+        let issued = cache.missing(&coarse_first(&resident), 10, Instant::now());
+
+        assert_eq!(issued, vec![z8, z10a, z10b, z12a]);
     }
 }

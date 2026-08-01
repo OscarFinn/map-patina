@@ -112,14 +112,20 @@ impl<V> TileCache<V> {
         self.entries.get(&id).map(|e| &e.value)
     }
 
-    /// Starts a new frame: bumps the recency clock and marks every `resident`
-    /// tile already in the cache as freshly used. Call once per frame, before
+    /// Starts a new frame: bumps the recency clock and refreshes every cached
+    /// `resident` tile — and each one's cached ancestors up to z0 — as freshly
+    /// used, so `evict_above_cap` sheds unrelated tiles before a fallback
+    /// ancestor. At most 15 parent hops per tile. Call once per frame, before
     /// `missing`/`insert`/`evict_above_cap`.
     pub fn begin_frame(&mut self, resident: &[TileId]) {
         self.tick += 1;
         for id in resident {
-            if let Some(entry) = self.entries.get_mut(id) {
-                entry.last_resident = self.tick;
+            let mut cur = Some(*id);
+            while let Some(t) = cur {
+                if let Some(entry) = self.entries.get_mut(&t) {
+                    entry.last_resident = self.tick;
+                }
+                cur = t.parent();
             }
         }
     }
@@ -222,6 +228,30 @@ mod tests {
 
         let batch = cache.missing(&resident, 10, Instant::now());
         assert_eq!(batch, vec![tile(1, 1), tile(3, 3)]);
+    }
+
+    #[test]
+    fn eviction_prefers_a_non_ancestor_over_a_cached_ancestor_of_a_resident_tile() {
+        let mut cache: TileCache<u32> = TileCache::new();
+        let resident_tile = TileId::new(15, 100, 100);
+        let ancestor = resident_tile.parent().unwrap(); // z14, cached from an earlier frame.
+        let unrelated = tile(50, 50); // z15, shares no ancestry with resident_tile.
+
+        cache.begin_frame(&[]);
+        cache.insert(ancestor, 1);
+        cache.insert(unrelated, 2);
+
+        // resident_tile becomes resident while still loading; its ancestor's
+        // recency is refreshed even though resident_tile itself isn't cached.
+        cache.begin_frame(&[resident_tile]);
+
+        let evicted = cache.evict_above_cap(1, &[resident_tile]);
+
+        assert_eq!(evicted, vec![2], "the unrelated tile must be evicted first");
+        assert!(
+            cache.contains(ancestor),
+            "the resident tile's cached ancestor must survive"
+        );
     }
 
     #[test]
