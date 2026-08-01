@@ -11,12 +11,20 @@ use crate::camera::Camera;
 use super::id::{Rect, TILE_Z, TileId};
 
 /// Hard cap on resident tile count: bounds worst-case per-frame tile load/draw
-/// work regardless of how far coverage reaches at high pitch.
+/// work regardless of how far coverage reaches at high pitch. Bounds the view
+/// cover only; the always-resident padding block (see `PADDING_Z`) rides on
+/// top, adding at most 9 more.
 pub(crate) const RESIDENT_SET_CAP: usize = 96;
+
+/// Zoom level of the always-resident padding block. Coarse enough that a
+/// cached tile here (16k x 16k world subdivisions) is a plausible fallback
+/// under any view, so the streaming-fallback ancestor chain is never empty.
+const PADDING_Z: u32 = 11;
 
 /// The tiles the camera should have resident this frame: a root cover at the
 /// coarsest zoom the view needs, refined per child where distance demands
-/// finer, then a nearest-to-camera-centre hard cap.
+/// finer, then a nearest-to-camera-centre hard cap, plus an always-resident
+/// coarse padding block.
 pub fn resident_set(camera: &Camera) -> Vec<TileId> {
     let quad = camera.visible_ground_quad();
     let quad_depth = quad
@@ -40,7 +48,33 @@ pub fn resident_set(camera: &Camera) -> Vec<TileId> {
             .unwrap()
     });
     tiles.truncate(RESIDENT_SET_CAP);
+
+    let mut present: HashSet<TileId> = tiles.iter().copied().collect();
+    for padding in padding_block(centre) {
+        if present.insert(padding) {
+            tiles.push(padding);
+        }
+    }
     tiles
+}
+
+/// The `PADDING_Z` tile containing `centre` plus its up to 8 neighbours (a
+/// 3x3 block). Neighbours past the grid edge are omitted, not wrapped.
+fn padding_block(centre: DVec2) -> Vec<TileId> {
+    let mid = TileId::containing(centre, PADDING_Z);
+    let last = (1i64 << PADDING_Z) - 1;
+
+    let mut block = Vec::with_capacity(9);
+    for dy in -1..=1i64 {
+        for dx in -1..=1i64 {
+            let x = mid.x as i64 + dx;
+            let y = mid.y as i64 + dy;
+            if (0..=last).contains(&x) && (0..=last).contains(&y) {
+                block.push(TileId::new(PADDING_Z, x as u32, y as u32));
+            }
+        }
+    }
+    block
 }
 
 /// Adds to `out` the children of `tile` (recursively) whose own area needs
@@ -225,14 +259,17 @@ mod tests {
     fn pitch_zero_cover_is_uniformly_finest_and_matches_plain_coverage() {
         let camera = camera_at(DVec2::new(0.5, 0.5), 14.5, 0.0, 0.0, 400.0, 800.0);
         let tiles = resident_set(&camera);
+        let cover: HashSet<TileId> = tiles.iter().copied().collect();
 
-        assert!(tiles.iter().all(|t| t.z == TILE_Z));
+        let padding: HashSet<TileId> = padding_block(camera.pose().centre).into_iter().collect();
+        assert!(cover.difference(&padding).all(|t| t.z == TILE_Z));
 
         // With no pitch there is nothing to band: the cover must be exactly
-        // the finest-level coverage of the view quad, nothing added.
+        // the finest-level coverage of the view quad plus the padding block,
+        // nothing else added.
         let plain = coverage_candidates(camera.visible_ground_quad(), TILE_Z);
-        let cover: HashSet<TileId> = tiles.iter().copied().collect();
-        assert_eq!(cover, plain);
+        let expected: HashSet<TileId> = plain.union(&padding).copied().collect();
+        assert_eq!(cover, expected);
         assert_eq!(tiles.len(), cover.len(), "no duplicates");
     }
 
@@ -258,9 +295,20 @@ mod tests {
         let cover: HashSet<TileId> = tiles.iter().copied().collect();
         assert_eq!(tiles.len(), cover.len(), "no duplicates");
 
-        let root_z = tiles.iter().map(|t| t.z).min().unwrap();
+        // The view-cover invariants below exclude the padding block: padding
+        // rides outside the cover by design (beyond-screen, unchained).
+        let padding: HashSet<TileId> = padding_block(camera.pose().centre).into_iter().collect();
+        let root_z = tiles
+            .iter()
+            .filter(|t| !padding.contains(t))
+            .map(|t| t.z)
+            .min()
+            .unwrap();
         let quad = camera.visible_ground_quad();
         for &tile in &tiles {
+            if padding.contains(&tile) {
+                continue;
+            }
             assert!(
                 rect_overlaps_quad(tile.rect(), &quad),
                 "{tile:?} does not overlap the view"
@@ -284,7 +332,13 @@ mod tests {
         let tiles = resident_set(&camera);
 
         assert!(!tiles.is_empty());
-        assert!(tiles.iter().all(|t| t.z == TILE_Z));
+        let padding: HashSet<TileId> = padding_block(camera.pose().centre).into_iter().collect();
+        assert!(
+            tiles
+                .iter()
+                .filter(|t| !padding.contains(t))
+                .all(|t| t.z == TILE_Z)
+        );
     }
 
     #[test]
@@ -321,7 +375,109 @@ mod tests {
         let tiles = resident_set(&camera);
 
         assert!(!tiles.is_empty());
-        assert!(tiles.len() <= RESIDENT_SET_CAP);
+        // The cap bounds the view cover; the padding block rides on top.
+        let padding_len = padding_block(camera.pose().centre).len();
+        assert!(tiles.len() <= RESIDENT_SET_CAP + padding_len);
         assert!(tiles.contains(&TileId::containing(camera.pose().centre, TILE_Z)));
+    }
+
+    #[test]
+    fn padding_block_is_always_resident_at_pitch_zero_and_max_pitch() {
+        let centre = DVec2::new(0.5, 0.5);
+        let mut pitched = camera_at(centre, 14.5, 0.0, 0.0, 400.0, 800.0);
+        max_pitch(&mut pitched);
+
+        for camera in [camera_at(centre, 14.5, 0.0, 0.0, 400.0, 800.0), pitched] {
+            let tiles: HashSet<TileId> = resident_set(&camera).into_iter().collect();
+            let expected: HashSet<TileId> =
+                padding_block(camera.pose().centre).into_iter().collect();
+            assert!(
+                expected.is_subset(&tiles),
+                "padding block missing from resident set at pitch {}",
+                camera.pose().pitch
+            );
+        }
+    }
+
+    #[test]
+    fn padding_block_is_the_clamped_3x3_neighbourhood_of_the_centre() {
+        let centre = DVec2::new(0.5, 0.5);
+        let mid = TileId::containing(centre, PADDING_Z);
+        let interior: HashSet<TileId> = padding_block(centre).into_iter().collect();
+        let expected: HashSet<TileId> = (-1..=1i64)
+            .flat_map(|dy| (-1..=1i64).map(move |dx| (dx, dy)))
+            .map(|(dx, dy)| {
+                TileId::new(
+                    PADDING_Z,
+                    (mid.x as i64 + dx) as u32,
+                    (mid.y as i64 + dy) as u32,
+                )
+            })
+            .collect();
+        assert_eq!(interior, expected);
+        assert_eq!(interior.len(), 9);
+
+        // Near the world origin the block clamps: fewer tiles, none wrapped
+        // to the opposite edge.
+        let corner = padding_block(DVec2::new(0.0, 0.0));
+        assert_eq!(corner.len(), 4);
+        assert!(corner.iter().all(|t| t.x <= 1 && t.y <= 1));
+    }
+
+    #[test]
+    fn padding_dedups_when_it_coincides_with_the_view_cover() {
+        // Zoom chosen so the coarse root lands exactly at PADDING_Z: the view
+        // cover and the padding block are drawn from the same grid around
+        // the same centre, so they are expected to overlap.
+        let camera = camera_at(DVec2::new(0.5, 0.5), 10.5, 0.0, 0.0, 400.0, 300.0);
+        let quad = camera.visible_ground_quad();
+        let quad_depth = quad
+            .iter()
+            .map(|&corner| camera.ground_point_depth(corner))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let z = zoom_for_depth(&camera, quad_depth);
+        assert_eq!(
+            z, PADDING_Z,
+            "test setup expects the cover root at PADDING_Z"
+        );
+
+        let plain = coverage_candidates(quad, PADDING_Z);
+        let padding: HashSet<TileId> = padding_block(camera.pose().centre).into_iter().collect();
+        assert!(
+            plain.intersection(&padding).next().is_some(),
+            "test setup expects the cover and padding block to overlap"
+        );
+
+        let tiles = resident_set(&camera);
+        let cover: HashSet<TileId> = tiles.iter().copied().collect();
+        assert_eq!(tiles.len(), cover.len(), "no duplicates");
+    }
+
+    #[test]
+    fn nearest_cached_ancestor_finds_a_padding_tile_when_nothing_else_is_cached() {
+        // Mirrors render::nearest_cached_ancestor's parent walk, reproduced
+        // locally: that fn is private to render/mod.rs, which is out of
+        // scope for this change.
+        fn nearest_cached_ancestor(
+            id: TileId,
+            is_cached: &impl Fn(TileId) -> bool,
+        ) -> Option<TileId> {
+            let mut cur = id.parent();
+            while let Some(ancestor) = cur {
+                if is_cached(ancestor) {
+                    return Some(ancestor);
+                }
+                cur = ancestor.parent();
+            }
+            None
+        }
+
+        let centre = DVec2::new(0.5, 0.5);
+        let fine = TileId::containing(centre, TILE_Z);
+        let mid = TileId::containing(centre, PADDING_Z);
+        assert!(padding_block(centre).contains(&mid));
+
+        let found = nearest_cached_ancestor(fine, &|id| id == mid);
+        assert_eq!(found, Some(mid));
     }
 }
