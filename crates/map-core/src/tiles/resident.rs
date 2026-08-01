@@ -77,16 +77,26 @@ fn required_z(camera: &Camera, tile: TileId) -> u32 {
 
 /// Band feel knob: added to effective zoom before flooring. 0.5 rounds to the
 /// nearest level; toward 1.0 the far field runs finer, toward 0.0 cheaper.
-const LOD_BIAS: f64 = 0.5;
+/// `pub(crate)`: the desktop LOD readout prints it alongside the effective
+/// zoom it's added to.
+pub(crate) const LOD_BIAS: f64 = 0.7;
 /// Depth floor as a fraction of centre depth: keeps the log finite for ground
 /// points at or behind the eye plane (they resolve to the finest zoom).
 const DEPTH_FLOOR_FRAC: f64 = 1e-3;
 
-/// Zoom level the world at `depth` deserves: camera zoom minus one level per
-/// depth doubling past the screen centre, clamped to the tile pyramid.
-fn zoom_for_depth(camera: &Camera, mut depth: f64) -> u32 {
-    depth = depth.max(DEPTH_FLOOR_FRAC * camera.centre_depth());
-    (camera.pose().zoom - (depth / camera.centre_depth()).log2() + LOD_BIAS)
+/// Fractional zoom the world at `depth` deserves, before the band bias and
+/// flooring: camera zoom minus one level per depth doubling past the screen
+/// centre. `pub(crate)`: shared with the desktop LOD readout so it reports the
+/// exact value `zoom_for_depth` bands on, not a reimplementation of it.
+pub(crate) fn effective_zoom(camera: &Camera, depth: f64) -> f64 {
+    let depth = depth.max(DEPTH_FLOOR_FRAC * camera.centre_depth());
+    camera.pose().zoom - (depth / camera.centre_depth()).log2()
+}
+
+/// Zoom level the world at `depth` deserves: `effective_zoom` plus the band
+/// bias, floored and clamped to the tile pyramid.
+fn zoom_for_depth(camera: &Camera, depth: f64) -> u32 {
+    (effective_zoom(camera, depth) + LOD_BIAS)
         .floor()
         .clamp(0.0, TILE_Z as f64) as u32
 }

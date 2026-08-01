@@ -17,4 +17,5 @@ pub use id::{Rect, TILE_Z, TileId};
 pub use load::{DiskTileSource, LoadOutcome, TileSource};
 pub use mesh::{FillMesh, FillVertex, LineMesh, LineVertex, TileMesh};
 pub use resident::resident_set;
+pub(crate) use resident::{LOD_BIAS, effective_zoom};
 pub use style::{LINE_DRAW_ORDER, LineClass, WidthStop, colors, width_px};

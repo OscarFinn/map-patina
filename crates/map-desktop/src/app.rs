@@ -292,11 +292,20 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 if !event.repeat
                     && event.state == ElementState::Pressed
-                    && event.physical_key == PhysicalKey::Code(KeyCode::KeyB)
                     && let Some(engine) = &mut self.engine
                 {
-                    engine.toggle_checkerboard();
-                    if let Some(window) = &self.window {
+                    let toggled = match event.physical_key {
+                        PhysicalKey::Code(KeyCode::KeyB) => {
+                            engine.toggle_checkerboard();
+                            true
+                        }
+                        PhysicalKey::Code(KeyCode::KeyL) => {
+                            engine.toggle_band_overlay();
+                            true
+                        }
+                        _ => false,
+                    };
+                    if toggled && let Some(window) = &self.window {
                         window.request_redraw();
                     }
                 }
