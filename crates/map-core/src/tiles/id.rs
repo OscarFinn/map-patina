@@ -19,6 +19,22 @@ impl TileId {
         TileId { z, x, y }
     }
 
+    /// The tile one level coarser whose area contains this one; `None` at z0.
+    pub fn parent(&self) -> Option<TileId> {
+        (self.z > 0).then(|| TileId::new(self.z - 1, self.x >> 1, self.y >> 1))
+    }
+
+    /// The four tiles one level finer that exactly tile this one's area.
+    pub fn children(&self) -> [TileId; 4] {
+        let (z, x, y) = (self.z + 1, self.x << 1, self.y << 1);
+        [
+            TileId::new(z, x, y),
+            TileId::new(z, x + 1, y),
+            TileId::new(z, x, y + 1),
+            TileId::new(z, x + 1, y + 1),
+        ]
+    }
+
     /// The tile containing normalized-mercator world point `world`.
     /// Out-of-`[0, 1)` inputs clamp to the grid edge rather than wrapping.
     pub fn containing(world: DVec2, z: u32) -> Self {
@@ -123,6 +139,40 @@ mod tests {
                 TileId::new(1, 1, 1)
             ])
         );
+    }
+
+    #[test]
+    fn every_child_round_trips_to_its_parent() {
+        let tile = TileId::new(13, 4093, 2724);
+        for child in tile.children() {
+            assert_eq!(child.z, tile.z + 1);
+            assert_eq!(child.parent(), Some(tile));
+        }
+    }
+
+    #[test]
+    fn children_rects_tile_the_parent_exactly() {
+        let tile = TileId::new(14, 8186, 5448);
+        let rect = tile.rect();
+        let mid = (rect.min + rect.max) * 0.5;
+        let [nw, ne, sw, se] = tile.children().map(|c| c.rect());
+
+        // Powers-of-two coordinates are exact in f64: no epsilon, any
+        // mismatch is a logic bug (a gap or overlap at a tile seam).
+        assert_eq!(nw.min, rect.min);
+        assert_eq!(se.max, rect.max);
+        assert_eq!(nw.max, mid);
+        assert_eq!(se.min, mid);
+        assert_eq!(ne.min, DVec2::new(mid.x, rect.min.y));
+        assert_eq!(ne.max, DVec2::new(rect.max.x, mid.y));
+        assert_eq!(sw.min, DVec2::new(rect.min.x, mid.y));
+        assert_eq!(sw.max, DVec2::new(mid.x, rect.max.y));
+    }
+
+    #[test]
+    fn the_root_tile_has_no_parent() {
+        assert_eq!(TileId::new(0, 0, 0).parent(), None);
+        assert!(TileId::new(1, 0, 0).parent().is_some());
     }
 
     #[test]
