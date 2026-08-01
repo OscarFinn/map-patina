@@ -32,7 +32,7 @@ mod gpu_tile;
 mod mesh;
 mod tile_cache;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use glam::{DMat4, DVec2, Mat4, dvec3};
@@ -40,10 +40,13 @@ use wgpu::VertexFormat::{Float32x2, Float32x3, Uint32};
 use wgpu::util::DeviceExt;
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor,
-    BindGroupLayoutEntry, Buffer, ColorTargetState, CurrentSurfaceTexture as Cst, Device,
-    DeviceDescriptor, FragmentState, Instance, PipelineLayoutDescriptor, PowerPreference, Queue,
+    BindGroupLayoutEntry, Buffer, ColorTargetState, CompareFunction, CurrentSurfaceTexture as Cst,
+    DepthStencilState, Device, DeviceDescriptor, Extent3d, FragmentState, Instance,
+    PipelineLayoutDescriptor, PowerPreference, Queue, RenderPassDepthStencilAttachment,
     RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, ShaderModuleDescriptor,
-    ShaderSource, Surface, SurfaceConfiguration, SurfaceTarget, VertexState,
+    ShaderSource, StencilFaceState, StencilOperation, StencilState, Surface, SurfaceConfiguration,
+    SurfaceTarget, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
+    VertexState,
 };
 
 use crate::camera::{Camera, world_y_to_lat};
@@ -80,28 +83,107 @@ const IN_FLIGHT_CAP: usize = 6;
 /// scrolls just off-screen isn't immediately re-fetched if it scrolls back.
 const GPU_TILE_CACHE_CAP: usize = 128;
 
+/// Tile-ownership stencil attachment's format: 8-bit stencil, no depth. Every
+/// pipeline drawn in the tile pass carries a `depth_stencil` state against
+/// this same format — wgpu requires attachment-compatible pipelines within one
+/// render pass (same depth/stencil format, color formats, sample count).
+const STENCIL_FORMAT: TextureFormat = TextureFormat::Stencil8;
+
+/// Depth/stencil state for pipelines that never consult tile ownership
+/// (checkerboard, band overlay): always draws, never writes the stencil.
+fn stencil_ignorant() -> DepthStencilState {
+    DepthStencilState::stencil(STENCIL_FORMAT, StencilState::default())
+}
+
+/// Depth/stencil state for tile content (fill/line): draws only where the
+/// stencil already holds this draw's tile ref, set via `set_stencil_reference`
+/// before each tile's draws (see the module doc's fills-then-lines ordering).
+/// Never writes — ownership is decided entirely by the mask pre-pass.
+fn stencil_owned_only() -> DepthStencilState {
+    let face = StencilFaceState {
+        compare: CompareFunction::Equal,
+        fail_op: StencilOperation::Keep,
+        depth_fail_op: StencilOperation::Keep,
+        pass_op: StencilOperation::Keep,
+    };
+    DepthStencilState::stencil(
+        STENCIL_FORMAT,
+        StencilState {
+            front: face,
+            back: face,
+            read_mask: 0xFF,
+            write_mask: 0,
+        },
+    )
+}
+
+/// Depth/stencil state for the mask pre-pass: always draws, replacing the
+/// stencil with this draw's tile ref. Mask draws run coarse-to-fine (see
+/// `owned_children`'s caller), so a later, finer write always wins where
+/// quads from different tiles overlap.
+fn stencil_mask_write() -> DepthStencilState {
+    let face = StencilFaceState {
+        compare: CompareFunction::Always,
+        fail_op: StencilOperation::Keep,
+        depth_fail_op: StencilOperation::Keep,
+        pass_op: StencilOperation::Replace,
+    };
+    DepthStencilState::stencil(
+        STENCIL_FORMAT,
+        StencilState {
+            front: face,
+            back: face,
+            read_mask: 0,
+            write_mask: 0xFF,
+        },
+    )
+}
+
+/// Creates the tile-ownership stencil attachment at `width`x`height` physical
+/// px, cleared implicitly by the render pass's `LoadOp::Clear` each frame —
+/// this just (re)allocates the texture, e.g. on init and on resize.
+fn create_stencil_view(device: &Device, width: u32, height: u32) -> TextureView {
+    let texture = device.create_texture(&TextureDescriptor {
+        label: Some("Tile Ownership Stencil"),
+        size: Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: STENCIL_FORMAT,
+        usage: TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    texture.create_view(&Default::default())
+}
+
 /// One uniform slot per `tiles::LineClass` variant (currently 11, including
 /// `Waterway`) — must track that enum's variant count; `LINE_DRAW_ORDER` lists
 /// every variant exactly once, so its length is the authoritative source.
 const WIDTH_CLASS_COUNT: usize = tiles::LINE_DRAW_ORDER.len();
 
-/// Band-overlay vertex: mesh-local position only — colour rides the immediate
-/// block instead, since it varies per tile (see `BandOverlayImmediate`).
+/// Unit-quad vertex: mesh-local position only. Shared by the band overlay
+/// (colour rides its immediate block, see `BandOverlayImmediate`) and the
+/// stencil mask pre-pass (no colour at all) — both place it via
+/// `band_overlay_transform`, so one buffer pair serves both.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct BandOverlayVertex {
+struct UnitQuadVertex {
     pos: [f32; 2],
 }
 
 /// Unit square: each draw scales+places it onto one tile's world rect via
 /// `band_overlay_transform`.
-const BAND_OVERLAY_UNIT_QUAD_VERTICES: [BandOverlayVertex; 4] = [
-    BandOverlayVertex { pos: [0.0, 0.0] },
-    BandOverlayVertex { pos: [1.0, 0.0] },
-    BandOverlayVertex { pos: [1.0, 1.0] },
-    BandOverlayVertex { pos: [0.0, 1.0] },
+const UNIT_QUAD_VERTICES: [UnitQuadVertex; 4] = [
+    UnitQuadVertex { pos: [0.0, 0.0] },
+    UnitQuadVertex { pos: [1.0, 0.0] },
+    UnitQuadVertex { pos: [1.0, 1.0] },
+    UnitQuadVertex { pos: [0.0, 1.0] },
 ];
-const BAND_OVERLAY_UNIT_QUAD_INDICES: [u32; 6] = [0, 1, 2, 0, 2, 3];
+const UNIT_QUAD_INDICES: [u32; 6] = [0, 1, 2, 0, 2, 3];
 
 /// Immediate data the band-overlay pipeline sets fresh per tile: placement
 /// transform plus this draw's tint. Layout must match `band_overlay.wgsl`'s
@@ -156,6 +238,9 @@ pub struct Engine {
     queue: Queue,
     config: SurfaceConfiguration,
 
+    /// Tile-ownership stencil attachment, screen-sized; recreated in `resize`.
+    stencil_view: TextureView,
+
     checkerboard_pipeline: RenderPipeline,
     checkerboard_vertex_buffer: Buffer,
     checkerboard_index_buffer: Buffer,
@@ -167,9 +252,14 @@ pub struct Engine {
     checkerboard_enabled: bool,
     anchor: DVec2,
 
+    /// Unit-quad buffers shared by the band overlay and the stencil mask
+    /// pre-pass (see `UnitQuadVertex`).
+    unit_quad_vertex_buffer: Buffer,
+    unit_quad_index_buffer: Buffer,
+
+    mask_pipeline: RenderPipeline,
+
     band_overlay_pipeline: RenderPipeline,
-    band_overlay_vertex_buffer: Buffer,
-    band_overlay_index_buffer: Buffer,
     /// LOD-band debug overlay, off by default.
     band_overlay_enabled: bool,
     /// Throttles the LOD readout log line to once per `BAND_LOG_INTERVAL`; `None`
@@ -234,6 +324,8 @@ impl Engine {
         // iOS rendered at 60Hz with 1, 120Hz with 2.
         config.desired_maximum_frame_latency = 2;
         surface.configure(&device, &config);
+
+        let stencil_view = create_stencil_view(&device, config.width, config.height);
 
         let checkerboard_shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Checkerboard Shader"),
@@ -326,7 +418,7 @@ impl Engine {
             }),
             primitive: wgpu::PrimitiveState::default(),
             multisample: wgpu::MultisampleState::default(),
-            depth_stencil: None,
+            depth_stencil: Some(stencil_ignorant()),
             cache: None,
             multiview_mask: None,
         });
@@ -375,7 +467,7 @@ impl Engine {
             }),
             primitive: wgpu::PrimitiveState::default(),
             multisample: wgpu::MultisampleState::default(),
-            depth_stencil: None,
+            depth_stencil: Some(stencil_owned_only()),
             cache: None,
             multiview_mask: None,
         });
@@ -461,23 +553,67 @@ impl Engine {
             }),
             primitive: wgpu::PrimitiveState::default(),
             multisample: wgpu::MultisampleState::default(),
-            depth_stencil: None,
+            depth_stencil: Some(stencil_owned_only()),
             cache: None,
             multiview_mask: None,
         });
 
-        let band_overlay_vertex_buffer =
+        let unit_quad_vertex_buffer =
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Band Overlay Vertex Buffer"),
-                contents: bytemuck::cast_slice(&BAND_OVERLAY_UNIT_QUAD_VERTICES),
+                label: Some("Unit Quad Vertex Buffer"),
+                contents: bytemuck::cast_slice(&UNIT_QUAD_VERTICES),
                 usage: wgpu::BufferUsages::VERTEX,
             });
-        let band_overlay_index_buffer =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Band Overlay Index Buffer"),
-                contents: bytemuck::cast_slice(&BAND_OVERLAY_UNIT_QUAD_INDICES),
-                usage: wgpu::BufferUsages::INDEX,
-            });
+        let unit_quad_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Unit Quad Index Buffer"),
+            contents: bytemuck::cast_slice(&UNIT_QUAD_INDICES),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+
+        let mask_shader = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("Tile Ownership Mask Shader"),
+            source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("tile_mask.wgsl"))),
+        });
+        let mask_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("Tile Ownership Mask Pipeline"),
+            layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
+                label: Some("Tile Ownership Mask Pipeline Layout"),
+                bind_group_layouts: &[],
+                immediate_size: TILE_TRANSFORM_IMMEDIATE_BYTES,
+            })),
+            vertex: VertexState {
+                module: &mask_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: size_of::<UnitQuadVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[wgpu::VertexAttribute {
+                        format: Float32x2,
+                        offset: 0,
+                        shader_location: 0,
+                    }],
+                })],
+                compilation_options: Default::default(),
+            },
+            // A fragment stage with all colour writes off: the pass has a
+            // colour attachment, and pipeline/pass attachment lists must
+            // match even for stencil-only draws.
+            fragment: Some(FragmentState {
+                module: &mask_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(ColorTargetState {
+                    format: config.format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::empty(),
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            multisample: wgpu::MultisampleState::default(),
+            depth_stencil: Some(stencil_mask_write()),
+            cache: None,
+            multiview_mask: None,
+        });
 
         let band_overlay_shader = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Band Overlay Shader"),
@@ -496,7 +632,7 @@ impl Engine {
                 module: &band_overlay_shader,
                 entry_point: Some("vs_main"),
                 buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: size_of::<BandOverlayVertex>() as u64,
+                    array_stride: size_of::<UnitQuadVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &[wgpu::VertexAttribute {
                         format: Float32x2,
@@ -518,7 +654,7 @@ impl Engine {
             }),
             primitive: wgpu::PrimitiveState::default(),
             multisample: wgpu::MultisampleState::default(),
-            depth_stencil: None,
+            depth_stencil: Some(stencil_ignorant()),
             cache: None,
             multiview_mask: None,
         });
@@ -529,6 +665,8 @@ impl Engine {
             queue,
             config,
 
+            stencil_view,
+
             checkerboard_pipeline,
             checkerboard_vertex_buffer,
             checkerboard_index_buffer,
@@ -538,9 +676,12 @@ impl Engine {
             checkerboard_enabled: false,
             anchor: mesh::anchor_world(),
 
+            unit_quad_vertex_buffer,
+            unit_quad_index_buffer,
+
+            mask_pipeline,
+
             band_overlay_pipeline,
-            band_overlay_vertex_buffer,
-            band_overlay_index_buffer,
             band_overlay_enabled: false,
             last_band_log: None,
 
@@ -605,6 +746,7 @@ impl Engine {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
+        self.stencil_view = create_stencil_view(&self.device, width, height);
     }
 
     /// Draws one frame with `camera`'s current pose. Returns `true` if the caller
@@ -642,6 +784,20 @@ impl Engine {
         // Evicted `GpuTile`s drop here, freeing their GPU buffers.
         self.tile_cache
             .evict_above_cap(GPU_TILE_CACHE_CAP, &resident);
+
+        // Drawn = resident and uploaded this frame: what the mask pre-pass and
+        // the band overlay both compute ownership over (see `owned_children`).
+        let drawn: HashSet<TileId> = resident
+            .iter()
+            .copied()
+            .filter(|&id| self.tile_cache.get(id).is_some())
+            .collect();
+        let stencil_refs = assign_stencil_refs(&drawn);
+        // Coarse-to-fine, so overlapping mask quads (a coarser ancestor's
+        // blanket write over a deeper drawn tile whose direct parent hasn't
+        // loaded yet) resolve to the finer, later write.
+        let mut mask_order: Vec<TileId> = drawn.iter().copied().collect();
+        mask_order.sort_by_key(|id| id.z);
 
         let checkerboard_transform = (camera.matrix()
             * DMat4::from_translation(dvec3(self.anchor.x, self.anchor.y, 0.0)))
@@ -690,6 +846,14 @@ impl Engine {
                                 store: wgpu::StoreOp::Store,
                             },
                         })],
+                        depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                            view: &self.stencil_view,
+                            depth_ops: None,
+                            stencil_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(0),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                        }),
                         ..Default::default()
                     });
 
@@ -704,6 +868,25 @@ impl Engine {
                         pass.draw_indexed(0..self.checkerboard_index_count, 0, 0..1);
                     }
 
+                    // Mask pre-pass: claims each drawn tile's owned area in the
+                    // stencil buffer before any content reads it (see
+                    // `owned_children` and the module doc's ownership model).
+                    pass.set_pipeline(&self.mask_pipeline);
+                    pass.set_vertex_buffer(0, self.unit_quad_vertex_buffer.slice(..));
+                    pass.set_index_buffer(
+                        self.unit_quad_index_buffer.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    for &id in &mask_order {
+                        let stencil_ref = stencil_refs[&id];
+                        pass.set_stencil_reference(stencil_ref as u32);
+                        for child in owned_children(&drawn, id) {
+                            let transform = band_overlay_transform(camera, child);
+                            pass.set_immediates(0, bytemuck::bytes_of(&transform));
+                            pass.draw_indexed(0..UNIT_QUAD_INDICES.len() as u32, 0, 0..1);
+                        }
+                    }
+
                     // All resident fills before any resident line — see the module
                     // doc on why this is done across tiles, not per tile.
                     pass.set_pipeline(&self.fill_pipeline);
@@ -714,6 +897,7 @@ impl Engine {
                         let Some(fill) = &gpu_tile.fill else {
                             continue;
                         };
+                        pass.set_stencil_reference(stencil_refs[&id] as u32);
                         let transform = tile_transform(camera, id);
                         pass.set_immediates(0, bytemuck::bytes_of(&transform));
                         pass.set_vertex_buffer(0, fill.vertex_buffer.slice(..));
@@ -733,6 +917,7 @@ impl Engine {
                         let Some(line) = &gpu_tile.line else {
                             continue; // e.g. a tile with no roads/waterways.
                         };
+                        pass.set_stencil_reference(stencil_refs[&id] as u32);
                         let transform = tile_transform(camera, id);
                         pass.set_immediates(0, bytemuck::bytes_of(&transform));
                         pass.set_vertex_buffer(0, line.vertex_buffer.slice(..));
@@ -749,15 +934,10 @@ impl Engine {
                         // Ownership per child-quadrant: a tile tints only the
                         // quadrants no drawn child covers, so each region shows
                         // exactly its finest drawn tile's colour.
-                        let drawn: HashSet<TileId> = resident
-                            .iter()
-                            .copied()
-                            .filter(|&id| self.tile_cache.get(id).is_some())
-                            .collect();
                         pass.set_pipeline(&self.band_overlay_pipeline);
-                        pass.set_vertex_buffer(0, self.band_overlay_vertex_buffer.slice(..));
+                        pass.set_vertex_buffer(0, self.unit_quad_vertex_buffer.slice(..));
                         pass.set_index_buffer(
-                            self.band_overlay_index_buffer.slice(..),
+                            self.unit_quad_index_buffer.slice(..),
                             wgpu::IndexFormat::Uint32,
                         );
                         for &id in &resident {
@@ -767,20 +947,13 @@ impl Engine {
                             let Some(color) = band_tint(id.z) else {
                                 continue; // Base level: stays unobscured.
                             };
-                            for child in id.children() {
-                                if drawn.contains(&child) {
-                                    continue; // The child owns that quadrant.
-                                }
+                            for child in owned_children(&drawn, id) {
                                 let immediate = BandOverlayImmediate {
                                     transform: band_overlay_transform(camera, child),
                                     color,
                                 };
                                 pass.set_immediates(0, bytemuck::bytes_of(&immediate));
-                                pass.draw_indexed(
-                                    0..BAND_OVERLAY_UNIT_QUAD_INDICES.len() as u32,
-                                    0,
-                                    0..1,
-                                );
+                                pass.draw_indexed(0..UNIT_QUAD_INDICES.len() as u32, 0, 0..1);
                             }
                         }
                     }
@@ -820,6 +993,33 @@ fn band_overlay_transform(camera: &Camera, id: TileId) -> Mat4 {
     let placement = DMat4::from_translation(dvec3(rect.min.x, rect.min.y, 0.0))
         * DMat4::from_scale(dvec3(span, span, 1.0));
     (camera.matrix() * placement).as_mat4()
+}
+
+/// Child ids of `id` that `id` owns this frame: each child absent from
+/// `drawn`. Shared by the mask pre-pass and the band overlay so the two
+/// can't diverge — see the module doc's ownership model. At `tiles::TILE_Z`
+/// children never appear in `drawn` (the grid stops there), so all four are
+/// always owned; no special case needed.
+fn owned_children(drawn: &HashSet<TileId>, id: TileId) -> impl Iterator<Item = TileId> + '_ {
+    id.children()
+        .into_iter()
+        .filter(move |child| !drawn.contains(child))
+}
+
+/// Unique per-frame stencil ref (1..=n) for each tile in `drawn`; 0 stays
+/// reserved for unowned/background. `n` is `drawn.len()`, bounded by the
+/// resident-set cap, so it fits comfortably under 255 — asserted, not handled.
+fn assign_stencil_refs(drawn: &HashSet<TileId>) -> HashMap<TileId, u8> {
+    debug_assert!(
+        drawn.len() < 255,
+        "stencil refs are 8-bit (1..=254 drawn tiles supported); got {}",
+        drawn.len()
+    );
+    drawn
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| (id, (i + 1) as u8))
+        .collect()
 }
 
 /// One `log::info!` line's worth of LOD readout: per-band resident tile
@@ -876,5 +1076,66 @@ mod band_tint_tests {
             band_tint(tiles::TILE_Z).is_none(),
             "base level must draw no quad"
         );
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+
+    #[test]
+    fn a_tile_with_no_drawn_children_owns_all_four() {
+        let id = TileId::new(10, 5, 5);
+        let drawn = HashSet::new();
+
+        let owned: HashSet<TileId> = owned_children(&drawn, id).collect();
+
+        assert_eq!(owned, id.children().into_iter().collect());
+    }
+
+    #[test]
+    fn a_tile_with_one_drawn_child_owns_exactly_the_other_three() {
+        let id = TileId::new(10, 5, 5);
+        let children = id.children();
+        let drawn: HashSet<TileId> = [children[0]].into_iter().collect();
+
+        let owned: HashSet<TileId> = owned_children(&drawn, id).collect();
+
+        let expected: HashSet<TileId> = children[1..].iter().copied().collect();
+        assert_eq!(owned, expected);
+    }
+
+    #[test]
+    fn a_tile_with_all_children_drawn_owns_nothing() {
+        let id = TileId::new(10, 5, 5);
+        let drawn: HashSet<TileId> = id.children().into_iter().collect();
+
+        assert!(owned_children(&drawn, id).next().is_none());
+    }
+
+    #[test]
+    fn a_tile_z_tile_owns_all_four_since_children_never_draw() {
+        let id = TileId::new(tiles::TILE_Z, 100, 100);
+        // z16 tiles never appear in a drawn set — the grid stops at TILE_Z —
+        // so this is the same "nothing drawn" path leaves always take.
+        let drawn = HashSet::new();
+
+        let owned: HashSet<TileId> = owned_children(&drawn, id).collect();
+
+        assert_eq!(owned, id.children().into_iter().collect());
+    }
+
+    #[test]
+    fn ref_assignment_is_unique_and_in_range_at_the_resident_cap() {
+        let drawn: HashSet<TileId> = (0..tiles::RESIDENT_SET_CAP as u32)
+            .map(|x| TileId::new(tiles::TILE_Z, x, 0))
+            .collect();
+
+        let refs = assign_stencil_refs(&drawn);
+
+        assert_eq!(refs.len(), drawn.len());
+        let values: HashSet<u8> = refs.values().copied().collect();
+        assert_eq!(values.len(), drawn.len(), "refs must be unique");
+        assert!(values.iter().all(|&r| r >= 1), "0 is reserved");
     }
 }
