@@ -141,14 +141,12 @@ impl Camera {
     }
 
     /// View-axis distance from the camera to the centre ground point, world units.
-    #[allow(dead_code)]
     pub(crate) fn centre_depth(&self) -> f64 {
         self.cam_distance() / self.scale()
     }
 
     /// View-axis depth of a world-space ground-plane point, world units.
     /// Linear over the ground plane, so a rect's minimum is at one of its corners.
-    #[allow(dead_code)]
     pub(crate) fn ground_point_depth(&self, ground_point: DVec2) -> f64 {
         let point_px =
             ((ground_point - self.pose.centre) * DVec2::new(1.0, -1.0) * self.scale()).extend(0.0);
@@ -160,7 +158,6 @@ impl Camera {
 
     /// Unit view direction in the y-flipped px frame: `matrix()`'s rotation
     /// chain inverted (reversed order, negated angles).
-    #[allow(dead_code)]
     fn forward_vector(&self) -> DVec3 {
         let down_vector = DVec3::new(0.0, 0.0, -1.0);
         let cam_pitch = DMat3::from_rotation_x(self.pose.pitch);

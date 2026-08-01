@@ -53,24 +53,6 @@ impl TileId {
             max: DVec2::new((self.x + 1) as f64 / n, (self.y + 1) as f64 / n),
         }
     }
-
-    /// The tiles sharing an edge or corner with this one (up to 8; fewer at the
-    /// grid edge, where out-of-range neighbours are simply omitted).
-    pub fn ring(&self) -> impl Iterator<Item = TileId> {
-        let z = self.z;
-        let n = 1i64 << z;
-        let (x, y) = (self.x as i64, self.y as i64);
-        (-1..=1).flat_map(move |dy| {
-            (-1..=1).filter_map(move |dx| {
-                if dx == 0 && dy == 0 {
-                    return None;
-                }
-                let (nx, ny) = (x + dx, y + dy);
-                (nx >= 0 && ny >= 0 && nx < n && ny < n)
-                    .then(|| TileId::new(z, nx as u32, ny as u32))
-            })
-        })
-    }
 }
 
 /// Axis-aligned world rect: `min` is the north-west corner, `max` the south-east.
@@ -95,12 +77,10 @@ impl Rect {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use super::*;
 
     #[test]
-    fn rect_round_trips_and_neighbours_are_adjacent() {
+    fn rect_round_trips_and_neighbouring_rects_align() {
         // Deliberately not TILE_Z: these behaviours must hold on any grid.
         let tile = TileId::new(12, 2046, 1362);
         let rect = tile.rect();
@@ -117,28 +97,6 @@ mod tests {
         let east = TileId::new(tile.z, tile.x + 1, tile.y);
         assert!((east.rect().min.x - rect.max.x).abs() < 1e-12);
         assert_eq!(east.rect().min.y, rect.min.y);
-
-        let neighbours: HashSet<TileId> = tile.ring().collect();
-        assert_eq!(neighbours.len(), 8);
-        assert!(neighbours.contains(&east));
-        assert!(neighbours.contains(&TileId::new(tile.z, tile.x, tile.y + 1)));
-        assert!(neighbours.contains(&TileId::new(tile.z, tile.x - 1, tile.y - 1)));
-        assert!(!neighbours.contains(&tile));
-    }
-
-    #[test]
-    fn ring_at_grid_corner_omits_out_of_range_neighbours() {
-        // z1 is a 2x2 grid: the corner's 3 in-range neighbours are the whole rest.
-        let corner = TileId::new(1, 0, 0);
-        let neighbours: HashSet<TileId> = corner.ring().collect();
-        assert_eq!(
-            neighbours,
-            HashSet::from([
-                TileId::new(1, 1, 0),
-                TileId::new(1, 0, 1),
-                TileId::new(1, 1, 1)
-            ])
-        );
     }
 
     #[test]

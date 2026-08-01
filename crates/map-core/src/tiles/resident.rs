@@ -1,5 +1,5 @@
-//! Resident-tile computation: which tiles the camera's current view should have
-//! loaded this frame.
+//! Resident-tile computation: which tiles, across zoom levels, the camera's
+//! current view should have loaded this frame.
 
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
@@ -14,19 +14,26 @@ use super::id::{Rect, TILE_Z, TileId};
 /// work regardless of how far coverage reaches at high pitch.
 pub(crate) const RESIDENT_SET_CAP: usize = 96;
 
-/// Rings of neighbour padding applied around every tile the coverage quad
-/// actually overlaps, so a tile a fraction of a pixel outside the guarded quad
-/// is already resident rather than popping in a frame later.
-const DILATION_RINGS: u32 = 1;
-
-/// The tiles the camera should have resident this frame: coverage-quad
-/// membership, dilation padding, then a nearest-to-camera-centre hard cap.
+/// The tiles the camera should have resident this frame: a root cover at the
+/// coarsest zoom the view needs, refined per child where distance demands
+/// finer, then a nearest-to-camera-centre hard cap.
 pub fn resident_set(camera: &Camera) -> Vec<TileId> {
-    let candidates = coverage_candidates(camera);
-    let padded = dilate(&candidates, DILATION_RINGS);
+    let quad = camera.visible_ground_quad();
+    let quad_depth = quad
+        .iter()
+        .map(|&corner| camera.ground_point_depth(corner))
+        .fold(f64::NEG_INFINITY, f64::max);
+
+    let z = zoom_for_depth(camera, quad_depth);
+
+    let candidates = coverage_candidates(quad, z);
+
+    let mut tiles: Vec<TileId> = candidates.iter().copied().collect();
+    for &root in &candidates {
+        additive_descent(camera, quad, root, &mut tiles);
+    }
 
     let centre = camera.pose().centre;
-    let mut tiles: Vec<TileId> = padded.into_iter().collect();
     tiles.sort_by(|a, b| {
         dist2_to_centre(*a, centre)
             .partial_cmp(&dist2_to_centre(*b, centre))
@@ -36,17 +43,65 @@ pub fn resident_set(camera: &Camera) -> Vec<TileId> {
     tiles
 }
 
-/// Every tile whose world rect overlaps the coverage quad. The quad's AABB only
-/// bounds which tiles get tested; membership is the rect-vs-quad overlap test.
-fn coverage_candidates(camera: &Camera) -> HashSet<TileId> {
-    let quad = camera.visible_ground_quad();
+/// Adds to `out` the children of `tile` (recursively) whose own area needs
+/// finer detail than `tile` provides. Additive: `tile` stays covered as drawn;
+/// a child enters only on its own account, so fine tiles appear exactly where
+/// distance demands them and nowhere else.
+fn additive_descent(camera: &Camera, quad: [DVec2; 4], tile: TileId, out: &mut Vec<TileId>) {
+    for child in tile.children() {
+        if !rect_overlaps_quad(child.rect(), &quad) {
+            continue;
+        }
+        let child_required_z = required_z(camera, child);
+        if child_required_z > tile.z {
+            out.push(child);
+        }
+        if child_required_z > child.z {
+            additive_descent(camera, quad, child, out);
+        }
+    }
+}
+
+/// The finest zoom any part of `tile`'s area needs: decided by its nearest
+/// corner (depth is linear over the ground plane, so the rect's minimum depth
+/// is at a corner).
+fn required_z(camera: &Camera, tile: TileId) -> u32 {
+    let corners = tile.rect().corners();
+    let depth = corners
+        .iter()
+        .map(|&corner| camera.ground_point_depth(corner))
+        .fold(f64::INFINITY, f64::min);
+
+    zoom_for_depth(camera, depth)
+}
+
+/// Band feel knob: added to effective zoom before flooring. 0.5 rounds to the
+/// nearest level; toward 1.0 the far field runs finer, toward 0.0 cheaper.
+const LOD_BIAS: f64 = 0.5;
+/// Depth floor as a fraction of centre depth: keeps the log finite for ground
+/// points at or behind the eye plane (they resolve to the finest zoom).
+const DEPTH_FLOOR_FRAC: f64 = 1e-3;
+
+/// Zoom level the world at `depth` deserves: camera zoom minus one level per
+/// depth doubling past the screen centre, clamped to the tile pyramid.
+fn zoom_for_depth(camera: &Camera, mut depth: f64) -> u32 {
+    depth = depth.max(DEPTH_FLOOR_FRAC * camera.centre_depth());
+    (camera.pose().zoom - (depth / camera.centre_depth()).log2() + LOD_BIAS)
+        .floor()
+        .clamp(0.0, TILE_Z as f64) as u32
+}
+
+/// Every `z`-level tile whose world rect overlaps the coverage quad. The
+/// quad's AABB only bounds which tiles get tested; membership is the
+/// rect-vs-quad overlap test.
+fn coverage_candidates(quad: [DVec2; 4], z: u32) -> HashSet<TileId> {
     let aabb = quad_aabb(&quad);
-    let (x_range, y_range) = tile_index_range(aabb);
+    let (x_range, y_range) = tile_index_range(aabb, z);
 
     let mut set = HashSet::new();
     for y in y_range {
         for x in x_range.clone() {
-            let tile = TileId::new(TILE_Z, x, y);
+            let tile = TileId::new(z, x, y);
             if rect_overlaps_quad(tile.rect(), &quad) {
                 set.insert(tile);
             }
@@ -66,14 +121,10 @@ fn quad_aabb(quad: &[DVec2; 4]) -> Rect {
     Rect { min, max }
 }
 
-/// `2^TILE_Z` as an `f64`, for scaling normalized world coordinates to tile
-/// indices.
-const TILE_GRID_SIZE_F: f64 = (1u32 << TILE_Z) as f64;
-
-/// Tile x/y index range at `TILE_Z` covering `aabb`, clamped to the valid grid.
-fn tile_index_range(aabb: Rect) -> (RangeInclusive<u32>, RangeInclusive<u32>) {
-    let n = TILE_GRID_SIZE_F;
-    let last = (1u32 << TILE_Z) - 1;
+/// Tile x/y index range at `z` covering `aabb`, clamped to the valid grid.
+fn tile_index_range(aabb: Rect, z: u32) -> (RangeInclusive<u32>, RangeInclusive<u32>) {
+    let n = (1u32 << z) as f64;
+    let last = (1u32 << z) - 1;
     let clamp_index = |v: f64| (v * n).floor().clamp(0.0, last as f64) as u32;
 
     let x_range = clamp_index(aabb.min.x)..=clamp_index(aabb.max.x);
@@ -119,17 +170,6 @@ fn project(points: &[DVec2], axis: DVec2) -> (f64, f64) {
         })
 }
 
-/// Expands `set` by `rings` rounds of Moore-neighbourhood padding.
-fn dilate(set: &HashSet<TileId>, rings: u32) -> HashSet<TileId> {
-    let mut current = set.clone();
-    for _ in 0..rings {
-        let mut next = current.clone();
-        next.extend(current.iter().flat_map(|t| t.ring()));
-        current = next;
-    }
-    current
-}
-
 /// Squared world distance from `tile`'s rect centre to `centre` — cheap
 /// ordering key for the nearest-first hard cap.
 fn dist2_to_centre(tile: TileId, centre: DVec2) -> f64 {
@@ -140,6 +180,8 @@ fn dist2_to_centre(tile: TileId, centre: DVec2) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use glam::DVec2;
 
     use crate::camera::{Camera, Pose, Viewport};
@@ -165,24 +207,82 @@ mod tests {
         )
     }
 
+    fn max_pitch(camera: &mut Camera) {
+        camera.pitch_by(-1e12); // saturate to MAX_PITCH_DEG via the public API
+    }
+
     #[test]
-    fn coverage_at_pitch_zero_contains_centre_tile_and_is_tight() {
-        let camera = camera_at(DVec2::new(0.5, 0.5), 15.0, 0.0, 0.0, 1600.0, 900.0);
-        let centre_tile = TileId::containing(camera.pose().centre, TILE_Z);
+    fn pitch_zero_cover_is_uniformly_finest_and_matches_plain_coverage() {
+        let camera = camera_at(DVec2::new(0.5, 0.5), 14.5, 0.0, 0.0, 400.0, 800.0);
         let tiles = resident_set(&camera);
 
-        assert!(tiles.contains(&centre_tile));
-        assert!(
-            tiles.len() < 40,
-            "expected a tight neighbourhood at pitch 0, got {} tiles",
-            tiles.len()
-        );
+        assert!(tiles.iter().all(|t| t.z == TILE_Z));
+
+        // With no pitch there is nothing to band: the cover must be exactly
+        // the finest-level coverage of the view quad, nothing added.
+        let plain = coverage_candidates(camera.visible_ground_quad(), TILE_Z);
+        let cover: HashSet<TileId> = tiles.iter().copied().collect();
+        assert_eq!(cover, plain);
+        assert_eq!(tiles.len(), cover.len(), "no duplicates");
+    }
+
+    #[test]
+    fn max_pitch_cover_spans_the_expected_bands() {
+        let mut camera = camera_at(DVec2::new(0.5, 0.5), 14.5, 0.0, 0.0, 400.0, 800.0);
+        max_pitch(&mut camera);
+        let tiles = resident_set(&camera);
+
+        let zs: HashSet<u32> = tiles.iter().map(|t| t.z).collect();
+        for z in [13, 14, 15] {
+            assert!(zs.contains(&z), "band z{z} missing: bands present {zs:?}");
+        }
+        assert!(zs.iter().all(|&z| z <= TILE_Z));
+    }
+
+    #[test]
+    fn every_fine_tile_is_individually_justified_and_inside_the_cover() {
+        let mut camera = camera_at(DVec2::new(0.5, 0.5), 14.5, 0.0, 30.0, 400.0, 800.0);
+        max_pitch(&mut camera);
+        let tiles = resident_set(&camera);
+
+        let cover: HashSet<TileId> = tiles.iter().copied().collect();
+        assert_eq!(tiles.len(), cover.len(), "no duplicates");
+
+        let root_z = tiles.iter().map(|t| t.z).min().unwrap();
+        let quad = camera.visible_ground_quad();
+        for &tile in &tiles {
+            assert!(
+                rect_overlaps_quad(tile.rect(), &quad),
+                "{tile:?} does not overlap the view"
+            );
+            if tile.z > root_z {
+                // Emitted on its own account: its area needs at least its
+                // own level, and its parent is in the cover beneath it.
+                assert!(required_z(&camera, tile) >= tile.z, "{tile:?} unjustified");
+                assert!(
+                    cover.contains(&tile.parent().unwrap()),
+                    "{tile:?} has no parent in the cover"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overzoomed_camera_stays_uniformly_at_the_data_ceiling() {
+        let mut camera = camera_at(DVec2::new(0.5, 0.5), 18.0, 0.0, 0.0, 400.0, 800.0);
+        max_pitch(&mut camera);
+        let tiles = resident_set(&camera);
+
+        assert!(!tiles.is_empty());
+        assert!(tiles.iter().all(|t| t.z == TILE_Z));
     }
 
     #[test]
     fn bearing_rotation_does_not_balloon_resident_count_like_an_aabb_would() {
         let centre = DVec2::new(0.5, 0.5);
-        let (w, h) = (1600.0, 900.0);
+        // Large viewport so counts are big enough that the ratio measures
+        // membership shape rather than per-tile quantisation noise.
+        let (w, h) = (3200.0, 1800.0);
         let zoom = 15.0;
 
         let count0 = resident_set(&camera_at(centre, zoom, 0.0, 0.0, w, h)).len();
@@ -204,45 +304,14 @@ mod tests {
     }
 
     #[test]
-    fn coverage_at_max_pitch_is_within_cap_and_contains_centre_tile() {
-        let mut camera = camera_at(DVec2::new(0.5, 0.5), 15.0, 0.0, 0.0, 1600.0, 900.0);
-        camera.pitch_by(-1e12); // saturate to MAX_PITCH_DEG via the public API
-
-        let centre_tile = TileId::containing(camera.pose().centre, TILE_Z);
+    fn cover_respects_the_cap_and_keeps_the_centre_tile() {
+        // A very wide viewport at max pitch is the worst case the cap guards.
+        let mut camera = camera_at(DVec2::new(0.5, 0.5), 14.5, 0.0, 0.0, 4000.0, 800.0);
+        max_pitch(&mut camera);
         let tiles = resident_set(&camera);
 
         assert!(!tiles.is_empty());
         assert!(tiles.len() <= RESIDENT_SET_CAP);
-        assert!(tiles.contains(&centre_tile));
-    }
-
-    #[test]
-    fn dilation_padding_grows_the_candidate_set() {
-        let camera = camera_at(DVec2::new(0.5, 0.5), 15.0, 0.0, 0.0, 1600.0, 900.0);
-        let candidates = coverage_candidates(&camera);
-        let padded = dilate(&candidates, DILATION_RINGS);
-
-        assert!(padded.len() > candidates.len());
-        assert!(candidates.iter().all(|t| padded.contains(t)));
-    }
-
-    #[test]
-    fn nearest_first_truncation_keeps_centre_tile_when_cap_bites() {
-        let mut camera = camera_at(DVec2::new(0.5, 0.5), 15.0, 0.0, 0.0, 1600.0, 900.0);
-        camera.pitch_by(-1e12); // saturate pitch: pushes coverage well past the cap
-
-        let candidates = coverage_candidates(&camera);
-        let padded = dilate(&candidates, DILATION_RINGS);
-        assert!(
-            padded.len() > RESIDENT_SET_CAP,
-            "test needs the cap to actually bite: padded set is only {} tiles",
-            padded.len()
-        );
-
-        let centre_tile = TileId::containing(camera.pose().centre, TILE_Z);
-        let tiles = resident_set(&camera);
-
-        assert_eq!(tiles.len(), RESIDENT_SET_CAP);
-        assert!(tiles.contains(&centre_tile));
+        assert!(tiles.contains(&TileId::containing(camera.pose().centre, TILE_Z)));
     }
 }
