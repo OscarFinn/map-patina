@@ -24,7 +24,7 @@ fn fetches_a_real_tile_and_logs_the_tileset_maxzoom() {
 
     let source = HttpTileSource::new(cache_dir, key);
     // Central London at z15 — inside the bundled sample zone's coverage.
-    let tile = TileId::new(16372, 10898);
+    let tile = TileId::new(15, 16372, 10898);
     source.request(tile);
 
     let results = wait_for_all(&source, &[tile], FETCH_TIMEOUT);

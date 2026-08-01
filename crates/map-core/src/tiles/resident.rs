@@ -46,7 +46,7 @@ fn coverage_candidates(camera: &Camera) -> HashSet<TileId> {
     let mut set = HashSet::new();
     for y in y_range {
         for x in x_range.clone() {
-            let tile = TileId::new(x, y);
+            let tile = TileId::new(TILE_Z, x, y);
             if rect_overlaps_quad(tile.rect(), &quad) {
                 set.insert(tile);
             }
@@ -168,7 +168,7 @@ mod tests {
     #[test]
     fn coverage_at_pitch_zero_contains_centre_tile_and_is_tight() {
         let camera = camera_at(DVec2::new(0.5, 0.5), 15.0, 0.0, 0.0, 1600.0, 900.0);
-        let centre_tile = TileId::containing(camera.pose().centre);
+        let centre_tile = TileId::containing(camera.pose().centre, TILE_Z);
         let tiles = resident_set(&camera);
 
         assert!(tiles.contains(&centre_tile));
@@ -208,7 +208,7 @@ mod tests {
         let mut camera = camera_at(DVec2::new(0.5, 0.5), 15.0, 0.0, 0.0, 1600.0, 900.0);
         camera.pitch_by(-1e12); // saturate to MAX_PITCH_DEG via the public API
 
-        let centre_tile = TileId::containing(camera.pose().centre);
+        let centre_tile = TileId::containing(camera.pose().centre, TILE_Z);
         let tiles = resident_set(&camera);
 
         assert!(!tiles.is_empty());
@@ -239,7 +239,7 @@ mod tests {
             padded.len()
         );
 
-        let centre_tile = TileId::containing(camera.pose().centre);
+        let centre_tile = TileId::containing(camera.pose().centre, TILE_Z);
         let tiles = resident_set(&camera);
 
         assert_eq!(tiles.len(), RESIDENT_SET_CAP);

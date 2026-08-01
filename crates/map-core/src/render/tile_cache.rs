@@ -198,7 +198,7 @@ mod tests {
     use super::*;
 
     fn tile(x: u32, y: u32) -> TileId {
-        TileId::new(x, y)
+        TileId::new(15, x, y)
     }
 
     #[test]
@@ -656,5 +656,24 @@ mod tests {
             }
         }
         assert!(cache.contains(id), "late delivery must still be inserted");
+    }
+
+    #[test]
+    fn same_xy_at_different_zooms_are_distinct_tiles() {
+        let mut cache: TileCache<u32> = TileCache::new();
+        let (fine, coarse) = (TileId::new(15, 5, 5), TileId::new(14, 5, 5));
+        let resident = vec![fine, coarse];
+        cache.begin_frame(&resident);
+
+        cache.mark_absent(fine);
+        assert!(cache.is_absent(fine));
+        assert!(!cache.is_absent(coarse), "tombstone must not leak across z");
+
+        cache.insert(coarse, 7);
+        assert!(cache.contains(coarse));
+        assert!(!cache.contains(fine), "entry must not leak across z");
+
+        // Both accounted for: nothing left to request.
+        assert!(cache.missing(&resident, 10, Instant::now()).is_empty());
     }
 }

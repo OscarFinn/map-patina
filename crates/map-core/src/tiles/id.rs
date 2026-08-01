@@ -1,39 +1,37 @@
-//! Slippy tile ids at the renderer's single fixed zoom, and the world-rect
-//! conversion tile enumeration/placement is built on.
+//! Slippy tile ids across zoom levels, and the world-rect conversion tile
+//! enumeration/placement is built on.
 
 use glam::DVec2;
 
-/// The renderer's single fixed zoom level: no LOD, no multi-z tiles.
+/// Base (finest) tile zoom: the only level selection requests until LOD lands.
 pub const TILE_Z: u32 = 15;
 
-/// Tiles per axis at `TILE_Z`.
-const TILE_GRID_SIZE: u32 = 1 << TILE_Z;
-
-/// Slippy-map tile id `(x, y)` at the fixed `TILE_Z` (z implicit).
+/// Slippy-map tile id: zoom level plus x/y on that zoom's grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TileId {
+    pub z: u32,
     pub x: u32,
     pub y: u32,
 }
 
 impl TileId {
-    pub fn new(x: u32, y: u32) -> Self {
-        TileId { x, y }
+    pub fn new(z: u32, x: u32, y: u32) -> Self {
+        TileId { z, x, y }
     }
 
     /// The tile containing normalized-mercator world point `world`.
     /// Out-of-`[0, 1)` inputs clamp to the grid edge rather than wrapping.
-    pub fn containing(world: DVec2) -> Self {
-        let n = TILE_GRID_SIZE as f64;
-        let last = (TILE_GRID_SIZE - 1) as f64;
+    pub fn containing(world: DVec2, z: u32) -> Self {
+        let n = (1u32 << z) as f64;
+        let last = n - 1.0;
         let x = (world.x * n).floor().clamp(0.0, last) as u32;
         let y = (world.y * n).floor().clamp(0.0, last) as u32;
-        TileId { x, y }
+        TileId { z, x, y }
     }
 
     /// World-space rect this tile occupies: `[x/n, (x+1)/n] x [y/n, (y+1)/n]`.
     pub fn rect(&self) -> Rect {
-        let n = TILE_GRID_SIZE as f64;
+        let n = (1u32 << self.z) as f64;
         Rect {
             min: DVec2::new(self.x as f64 / n, self.y as f64 / n),
             max: DVec2::new((self.x + 1) as f64 / n, (self.y + 1) as f64 / n),
@@ -43,7 +41,8 @@ impl TileId {
     /// The tiles sharing an edge or corner with this one (up to 8; fewer at the
     /// grid edge, where out-of-range neighbours are simply omitted).
     pub fn ring(&self) -> impl Iterator<Item = TileId> {
-        let n = TILE_GRID_SIZE as i64;
+        let z = self.z;
+        let n = 1i64 << z;
         let (x, y) = (self.x as i64, self.y as i64);
         (-1..=1).flat_map(move |dy| {
             (-1..=1).filter_map(move |dx| {
@@ -51,7 +50,8 @@ impl TileId {
                     return None;
                 }
                 let (nx, ny) = (x + dx, y + dy);
-                (nx >= 0 && ny >= 0 && nx < n && ny < n).then(|| TileId::new(nx as u32, ny as u32))
+                (nx >= 0 && ny >= 0 && nx < n && ny < n)
+                    .then(|| TileId::new(z, nx as u32, ny as u32))
             })
         })
     }
@@ -85,37 +85,60 @@ mod tests {
 
     #[test]
     fn rect_round_trips_and_neighbours_are_adjacent() {
-        let tile = TileId::new(16372, 10896);
+        // Deliberately not TILE_Z: these behaviours must hold on any grid.
+        let tile = TileId::new(12, 2046, 1362);
         let rect = tile.rect();
 
         // A point in the middle of the rect maps back to the same tile.
         let mid = (rect.min + rect.max) * 0.5;
-        assert_eq!(TileId::containing(mid), tile);
+        assert_eq!(TileId::containing(mid, 12), tile);
 
         // A point just inside the rect's near corner also round-trips.
         let just_inside = rect.min + DVec2::splat(1e-9);
-        assert_eq!(TileId::containing(just_inside), tile);
+        assert_eq!(TileId::containing(just_inside, 12), tile);
 
         // The east neighbour's rect starts exactly where this tile's rect ends.
-        let east = TileId::new(tile.x + 1, tile.y);
+        let east = TileId::new(tile.z, tile.x + 1, tile.y);
         assert!((east.rect().min.x - rect.max.x).abs() < 1e-12);
         assert_eq!(east.rect().min.y, rect.min.y);
 
         let neighbours: HashSet<TileId> = tile.ring().collect();
         assert_eq!(neighbours.len(), 8);
         assert!(neighbours.contains(&east));
-        assert!(neighbours.contains(&TileId::new(tile.x, tile.y + 1)));
-        assert!(neighbours.contains(&TileId::new(tile.x - 1, tile.y - 1)));
+        assert!(neighbours.contains(&TileId::new(tile.z, tile.x, tile.y + 1)));
+        assert!(neighbours.contains(&TileId::new(tile.z, tile.x - 1, tile.y - 1)));
         assert!(!neighbours.contains(&tile));
     }
 
     #[test]
     fn ring_at_grid_corner_omits_out_of_range_neighbours() {
-        let corner = TileId::new(0, 0);
+        // z1 is a 2x2 grid: the corner's 3 in-range neighbours are the whole rest.
+        let corner = TileId::new(1, 0, 0);
         let neighbours: HashSet<TileId> = corner.ring().collect();
         assert_eq!(
             neighbours,
-            HashSet::from([TileId::new(1, 0), TileId::new(0, 1), TileId::new(1, 1)])
+            HashSet::from([
+                TileId::new(1, 1, 0),
+                TileId::new(1, 0, 1),
+                TileId::new(1, 1, 1)
+            ])
         );
+    }
+
+    #[test]
+    fn containing_at_coarser_zoom_halves_the_indices_per_level() {
+        let p = DVec2::new(0.4996, 0.33253);
+
+        let fine = TileId::containing(p, 15);
+        let coarse = TileId::containing(p, 14);
+
+        assert_eq!(coarse.z, 14);
+        assert_eq!(coarse.x, fine.x >> 1);
+        assert_eq!(coarse.y, fine.y >> 1);
+
+        // Same relationship compounds across multiple levels.
+        let coarser = TileId::containing(p, 12);
+        assert_eq!(coarser.x, fine.x >> 3);
+        assert_eq!(coarser.y, fine.y >> 3);
     }
 }

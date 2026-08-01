@@ -1,6 +1,6 @@
-//! Tile ids and world-rect conversion at the renderer's single fixed zoom, the
-//! camera's visible-coverage resident-tile computation, and turning one tile's
-//! raw MVT bytes into a styled, tessellated `TileMesh`.
+//! Tile ids and world-rect conversion across zoom levels, the camera's
+//! visible-coverage resident-tile computation, and turning one tile's raw MVT
+//! bytes into a styled, tessellated `TileMesh`.
 
 mod decode;
 mod http_source;

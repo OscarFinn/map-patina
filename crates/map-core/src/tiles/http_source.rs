@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use super::id::{TILE_Z, TileId};
+use super::id::TileId;
 use super::load::{LoadOutcome, TileSource, decode_and_tessellate};
 use super::worker_pool::WorkerPool;
 
@@ -74,8 +74,8 @@ const TILESET_URL_BASE: &str = "https://api.maptiler.com/tiles/v3";
 
 fn tile_url(tile: TileId, key: &str) -> String {
     format!(
-        "{TILESET_URL_BASE}/{TILE_Z}/{}/{}.pbf?key={key}",
-        tile.x, tile.y
+        "{TILESET_URL_BASE}/{}/{}/{}.pbf?key={key}",
+        tile.z, tile.x, tile.y
     )
 }
 
@@ -145,7 +145,7 @@ const CACHE_CAP_BYTES: u64 = 64 * 1024 * 1024;
 /// oldest mtime first. `evict_lock` serialises eviction so concurrent worker
 /// threads never race scanning/deleting the same directory.
 struct DiskCache {
-    tile_dir: PathBuf,
+    tiles_dir: PathBuf,
     evict_lock: Mutex<()>,
 }
 
@@ -154,10 +154,9 @@ impl DiskCache {
     /// down to `CACHE_CAP_BYTES` if construction finds it already over cap.
     fn new(cache_dir: &Path) -> Self {
         let tiles_dir = cache_dir.join("tiles");
-        let tile_dir = tiles_dir.join(TILE_Z.to_string());
-        ensure_version(&tiles_dir, &tile_dir);
+        ensure_version(&tiles_dir);
         let cache = DiskCache {
-            tile_dir,
+            tiles_dir,
             evict_lock: Mutex::new(()),
         };
         cache.evict_if_over_cap();
@@ -165,7 +164,9 @@ impl DiskCache {
     }
 
     fn tile_path(&self, tile: TileId) -> PathBuf {
-        self.tile_dir.join(format!("{}_{}.pbf", tile.x, tile.y))
+        self.tiles_dir
+            .join(tile.z.to_string())
+            .join(format!("{}_{}.pbf", tile.x, tile.y))
     }
 
     /// Cache hit: returns the stored bytes and bumps the file's mtime to now.
@@ -186,10 +187,12 @@ impl DiskCache {
     /// Stores `bytes` under `tile` (mtime = now, from the write itself), then
     /// evicts if this store pushed the cache over cap.
     fn store(&self, tile: TileId, bytes: &[u8]) {
-        if std::fs::create_dir_all(&self.tile_dir).is_err() {
+        let path = self.tile_path(tile);
+        let Some(dir) = path.parent() else { return };
+        if std::fs::create_dir_all(dir).is_err() {
             return;
         }
-        if std::fs::write(self.tile_path(tile), bytes).is_ok() {
+        if std::fs::write(&path, bytes).is_ok() {
             self.evict_if_over_cap();
         }
     }
@@ -203,16 +206,23 @@ impl DiskCache {
     /// exists so tests can exercise eviction without 64MB of fixtures.
     fn evict_to(&self, cap: u64) {
         let _guard = self.evict_lock.lock().unwrap();
-        let Ok(entries) = std::fs::read_dir(&self.tile_dir) else {
+        let Ok(entries) = std::fs::read_dir(&self.tiles_dir) else {
             return;
         };
-        let mut files: Vec<(PathBuf, u64, SystemTime)> = entries
-            .filter_map(|e| e.ok())
-            .filter_map(|e| {
+        let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+
+        for entry in entries.filter_map(|e| e.ok()) {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let Ok(tiles) = std::fs::read_dir(entry.path()) else {
+                continue;
+            };
+            files.extend(tiles.filter_map(|e| e.ok()).filter_map(|e| {
                 let meta = e.metadata().ok()?;
                 Some((e.path(), meta.len(), meta.modified().ok()?))
-            })
-            .collect();
+            }));
+        }
 
         let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
         if total <= cap {
@@ -232,13 +242,13 @@ impl DiskCache {
 
 /// Clears the cached tile directory if the version stamp is missing or
 /// doesn't match `CACHE_FORMAT_VERSION`, then (re)writes the stamp.
-fn ensure_version(tiles_dir: &Path, tile_dir: &Path) {
+fn ensure_version(tiles_dir: &Path) {
     let stamp_path = tiles_dir.join(".cache-version");
     let current = std::fs::read_to_string(&stamp_path)
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok());
     if current != Some(CACHE_FORMAT_VERSION) {
-        let _ = std::fs::remove_dir_all(tile_dir);
+        let _ = std::fs::remove_dir_all(tiles_dir);
     }
     let _ = std::fs::create_dir_all(tiles_dir);
     let _ = std::fs::write(&stamp_path, CACHE_FORMAT_VERSION.to_string());
@@ -351,7 +361,7 @@ mod tests {
     #[test]
     fn write_then_read_round_trips_the_stored_bytes() {
         let cache = DiskCache::new(&scratch_dir("round-trip"));
-        let tile = TileId::new(4, 4);
+        let tile = TileId::new(15, 4, 4);
         let bytes = vec![0x1f, 0x8b, 1, 2, 3];
 
         cache.store(tile, &bytes);
@@ -361,13 +371,19 @@ mod tests {
     #[test]
     fn a_miss_is_none() {
         let cache = DiskCache::new(&scratch_dir("miss"));
-        assert!(cache.read_and_touch(TileId::new(1, 1)).is_none());
+        assert!(cache.read_and_touch(TileId::new(15, 1, 1)).is_none());
     }
 
     #[test]
-    fn lru_eviction_respects_the_byte_cap_and_last_access_order() {
-        let cache = DiskCache::new(&scratch_dir("lru"));
-        let (old, mid, newest) = (TileId::new(1, 1), TileId::new(2, 2), TileId::new(3, 3));
+    fn lru_eviction_respects_the_byte_cap_and_last_access_order_across_zooms() {
+        let dir = scratch_dir("lru");
+        let cache = DiskCache::new(&dir);
+        // Three zoom levels: eviction is one budget over the whole pyramid.
+        let (old, mid, newest) = (
+            TileId::new(13, 1, 1),
+            TileId::new(14, 2, 2),
+            TileId::new(15, 3, 3),
+        );
 
         cache.store(old, &[0u8; 100]);
         cache.store(mid, &[0u8; 100]);
@@ -390,12 +406,32 @@ mod tests {
         );
         assert!(cache.read_and_touch(old).is_some());
         assert!(cache.read_and_touch(newest).is_some());
+
+        // The version stamp sits beside the z-dirs and must survive eviction:
+        // a reopened cache keeps its entries rather than clearing itself.
+        let reopened = DiskCache::new(&dir);
+        assert!(reopened.read_and_touch(old).is_some());
+    }
+
+    #[test]
+    fn cache_paths_and_urls_segment_by_the_tiles_own_zoom() {
+        let cache = DiskCache::new(&scratch_dir("z-paths"));
+        let (fine, coarse) = (TileId::new(15, 4, 4), TileId::new(14, 4, 4));
+
+        cache.store(fine, b"fine");
+        cache.store(coarse, b"coarse");
+        assert!(cache.tile_path(fine).ends_with("15/4_4.pbf"));
+        assert!(cache.tile_path(coarse).ends_with("14/4_4.pbf"));
+        assert_eq!(cache.read_and_touch(fine).unwrap(), b"fine");
+        assert_eq!(cache.read_and_touch(coarse).unwrap(), b"coarse");
+
+        assert!(tile_url(TileId::new(14, 3, 7), "KEY").contains("/14/3/7.pbf"));
     }
 
     #[test]
     fn version_stamp_mismatch_clears_the_cache() {
         let dir = scratch_dir("version-mismatch");
-        let tile = TileId::new(5, 5);
+        let tile = TileId::new(15, 5, 5);
         {
             let cache = DiskCache::new(&dir);
             cache.store(tile, b"stale-format-bytes");
@@ -449,7 +485,7 @@ mod tests {
         });
         let net = Network::new(Arc::new(transport), "key".into());
 
-        let tile = TileId::new(1, 1);
+        let tile = TileId::new(15, 1, 1);
         assert!(matches!(
             fetch_tile(&cache, &net, tile),
             LoadOutcome::Absent
@@ -470,7 +506,7 @@ mod tests {
         let net = Network::new(Arc::new(transport), "key".into());
 
         assert!(matches!(
-            fetch_tile(&cache, &net, TileId::new(1, 1)),
+            fetch_tile(&cache, &net, TileId::new(15, 1, 1)),
             LoadOutcome::Absent
         ));
     }
@@ -485,7 +521,7 @@ mod tests {
         let net = Network::new(Arc::new(transport), "key".into());
 
         assert!(matches!(
-            fetch_tile(&cache, &net, TileId::new(1, 1)),
+            fetch_tile(&cache, &net, TileId::new(15, 1, 1)),
             LoadOutcome::Transient
         ));
     }
@@ -497,7 +533,7 @@ mod tests {
         let net = Network::new(Arc::new(transport), "key".into());
 
         assert!(matches!(
-            fetch_tile(&cache, &net, TileId::new(1, 1)),
+            fetch_tile(&cache, &net, TileId::new(15, 1, 1)),
             LoadOutcome::Transient
         ));
     }
@@ -510,7 +546,7 @@ mod tests {
             body: vec![],
         }));
         let net = Network::new(transport.clone(), "key".into());
-        let (first, second) = (TileId::new(1, 1), TileId::new(2, 2));
+        let (first, second) = (TileId::new(15, 1, 1), TileId::new(15, 2, 2));
 
         assert!(matches!(
             fetch_tile(&cache, &net, first),
@@ -530,7 +566,7 @@ mod tests {
     #[test]
     fn cache_hit_skips_transport_entirely() {
         let cache = DiskCache::new(&scratch_dir("cache-hit"));
-        let tile = TileId::new(3, 3);
+        let tile = TileId::new(15, 3, 3);
         cache.store(tile, &valid_tile_bytes());
 
         let transport = Arc::new(FakeTransport::new(TransportResult::Failed));
@@ -544,7 +580,7 @@ mod tests {
     #[test]
     fn a_network_success_stores_the_raw_body_and_decodes_it() {
         let cache = DiskCache::new(&scratch_dir("store-on-success"));
-        let tile = TileId::new(7, 7);
+        let tile = TileId::new(15, 7, 7);
         let bytes = valid_tile_bytes();
         let transport = FakeTransport::new(TransportResult::Response {
             status: 200,
@@ -566,7 +602,7 @@ mod tests {
     #[test]
     fn a_cached_body_that_fails_decode_is_deleted_so_it_can_refetch() {
         let cache = DiskCache::new(&scratch_dir("corrupt-purge"));
-        let tile = TileId::new(8, 8);
+        let tile = TileId::new(15, 8, 8);
         cache.store(tile, b"not a gzip stream");
 
         let transport = Arc::new(FakeTransport::new(TransportResult::Response {
@@ -600,7 +636,7 @@ mod tests {
             body: valid_tile_bytes(),
         }));
         let source = HttpTileSource::with_transport(dir, "key".into(), transport);
-        let tile = TileId::new(6, 6);
+        let tile = TileId::new(15, 6, 6);
         source.request(tile);
 
         let deadline = Instant::now() + Duration::from_secs(5);

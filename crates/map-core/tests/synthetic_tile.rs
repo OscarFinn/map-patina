@@ -225,7 +225,7 @@ fn source_with_tile(name: &str, tile: TileId, bytes: &[u8]) -> DiskTileSource {
 #[test]
 fn fills_are_in_bounds_degenerate_free_and_per_class_coloured() {
     let extent = 4096;
-    let tile = TileId::new(100, 200);
+    let tile = TileId::new(15, 100, 200);
     let bytes = build_synthetic_tile_bytes(extent);
     let source = source_with_tile("fills", tile, &bytes);
 
@@ -285,7 +285,7 @@ fn fills_are_in_bounds_degenerate_free_and_per_class_coloured() {
 #[test]
 fn line_vertices_sit_on_the_centreline_with_unit_perpendicular_normals() {
     let extent = 4096;
-    let tile = TileId::new(101, 200);
+    let tile = TileId::new(15, 101, 200);
     let bytes = build_synthetic_tile_bytes(extent);
     let source = source_with_tile("lines", tile, &bytes);
 
@@ -407,7 +407,7 @@ fn build_synthetic_tile_with_waterway(extent: u32) -> Vec<u8> {
 #[test]
 fn waterway_lines_are_classified_water_coloured_and_drawn_under_roads() {
     let extent = 4096;
-    let tile = TileId::new(104, 200);
+    let tile = TileId::new(15, 104, 200);
     let bytes = build_synthetic_tile_with_waterway(extent);
     let source = source_with_tile("waterway", tile, &bytes);
 
@@ -477,7 +477,7 @@ fn unstyled_layer_is_dropped_leaving_only_the_background() {
         }
         .encode_to_vec(),
     );
-    let tile = TileId::new(102, 200);
+    let tile = TileId::new(15, 102, 200);
     let source = source_with_tile("unstyled", tile, &bytes);
 
     let mesh = expect_loaded(load(&source, tile));
@@ -491,7 +491,7 @@ fn unstyled_layer_is_dropped_leaving_only_the_background() {
 
 #[test]
 fn garbage_bytes_are_absent_not_a_panic() {
-    let tile = TileId::new(103, 200);
+    let tile = TileId::new(15, 103, 200);
     let source = source_with_tile("garbage", tile, b"not a gzip stream");
     assert!(matches!(load(&source, tile), LoadOutcome::Absent));
 }

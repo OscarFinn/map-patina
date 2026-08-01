@@ -46,7 +46,11 @@ fn decodes_a_sample_of_the_bundled_zoom_15_set() {
             let name = e.file_name().into_string().ok()?;
             let stem = name.strip_suffix(".pbf")?;
             let (x, y) = stem.split_once('_')?;
-            Some(TileId::new(x.parse().ok()?, y.parse().ok()?))
+            Some(TileId::new(
+                map_core::tiles::TILE_Z,
+                x.parse().ok()?,
+                y.parse().ok()?,
+            ))
         })
         .collect();
     tiles.sort();

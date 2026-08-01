@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use super::decode;
-use super::id::{TILE_Z, TileId};
+use super::id::TileId;
 use super::mesh::TileMesh;
 use super::tessellate::tessellate_tile;
 use super::worker_pool::WorkerPool;
@@ -73,7 +73,7 @@ impl TileSource for DiskTileSource {
 }
 
 fn tile_path(dir: &Path, tile: TileId) -> PathBuf {
-    dir.join(TILE_Z.to_string())
+    dir.join(tile.z.to_string())
         .join(format!("{}_{}.pbf", tile.x, tile.y))
 }
 
@@ -126,7 +126,7 @@ mod tests {
             std::process::id(),
             std::thread::current().id()
         ));
-        std::fs::create_dir_all(dir.join(TILE_Z.to_string())).unwrap();
+        std::fs::create_dir_all(dir.join("15")).unwrap();
         dir
     }
 
@@ -153,7 +153,7 @@ mod tests {
     fn missing_file_is_absent_not_a_panic() {
         let dir = scratch_dir("missing");
         let source = DiskTileSource::new(dir);
-        let tile = TileId::new(1, 1);
+        let tile = TileId::new(15, 1, 1);
         source.request(tile);
         assert!(matches!(
             wait_for(&source, tile, Duration::from_secs(5)),
@@ -164,7 +164,7 @@ mod tests {
     #[test]
     fn corrupt_file_is_absent_not_a_panic() {
         let dir = scratch_dir("corrupt");
-        let tile = TileId::new(2, 2);
+        let tile = TileId::new(15, 2, 2);
         let source = DiskTileSource::new(&dir);
         std::fs::write(source.tile_path(tile), b"not a gzip stream").unwrap();
         source.request(tile);
