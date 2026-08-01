@@ -8,7 +8,7 @@
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 use glam::dcamera::rh::proj::directx::perspective;
-use glam::{DMat4, DVec2, dvec3, dvec4};
+use glam::{DMat3, DMat4, DVec2, DVec3, dvec3, dvec4};
 
 /// Web Mercator's own latitude limit (deg): where `tan(pi/4 + lat/2)` diverges.
 /// Both mercator conversions clamp to this range.
@@ -138,6 +138,34 @@ impl Camera {
     fn cam_distance(&self) -> f64 {
         let cam_fov = Self::CAM_FOV_DEG.to_radians();
         (self.viewport.size.y / 2.0) / (cam_fov / 2.0).tan()
+    }
+
+    /// View-axis distance from the camera to the centre ground point, world units.
+    #[allow(dead_code)]
+    pub(crate) fn centre_depth(&self) -> f64 {
+        self.cam_distance() / self.scale()
+    }
+
+    /// View-axis depth of a world-space ground-plane point, world units.
+    /// Linear over the ground plane, so a rect's minimum is at one of its corners.
+    #[allow(dead_code)]
+    pub(crate) fn ground_point_depth(&self, ground_point: DVec2) -> f64 {
+        let point_px =
+            ((ground_point - self.pose.centre) * DVec2::new(1.0, -1.0) * self.scale()).extend(0.0);
+        let forward = self.forward_vector();
+        let eye_px = -self.cam_distance() * forward;
+        let depth_px = (point_px - eye_px).dot(forward);
+        depth_px / self.scale()
+    }
+
+    /// Unit view direction in the y-flipped px frame: `matrix()`'s rotation
+    /// chain inverted (reversed order, negated angles).
+    #[allow(dead_code)]
+    fn forward_vector(&self) -> DVec3 {
+        let down_vector = DVec3::new(0.0, 0.0, -1.0);
+        let cam_pitch = DMat3::from_rotation_x(self.pose.pitch);
+        let cam_bearing = DMat3::from_rotation_z(self.pose.bearing);
+        cam_bearing * cam_pitch * down_vector
     }
 
     /// World -> clip space. `pub(crate)`: consumed by the render pipeline.
@@ -694,5 +722,110 @@ mod tests {
             assert!((lng2 - lng).abs() < 1e-9, "lng round trip: {lng} -> {lng2}");
             assert!((lat2 - lat).abs() < 1e-9, "lat round trip: {lat} -> {lat2}");
         }
+    }
+
+    #[test]
+    fn depth_at_pitch_zero_is_centre_depth_for_every_ground_point() {
+        let cam = camera(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom: 14.5,
+                bearing: 0.0,
+                pitch: 0.0,
+            },
+            400.0,
+            800.0,
+        );
+        let d = cam.centre_depth();
+        for p in [
+            cam.pose().centre,
+            DVec2::new(0.497, 0.503),
+            DVec2::new(0.51, 0.488),
+        ] {
+            let depth = cam.ground_point_depth(p);
+            assert!(
+                (depth - d).abs() < d * 1e-12,
+                "pitch 0 must flatten depth: got {depth}, centre depth {d}"
+            );
+        }
+    }
+
+    #[test]
+    fn depth_increases_up_the_screen_when_pitched() {
+        let mut cam = camera(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom: 14.5,
+                bearing: 0.0,
+                pitch: 0.0,
+            },
+            400.0,
+            800.0,
+        );
+        set_pitch_deg(&mut cam, 45.0);
+
+        let low = cam.ground_point_depth(cam.screen_to_world(200.0, 700.0));
+        let mid = cam.ground_point_depth(cam.screen_to_world(200.0, 400.0));
+        let high = cam.ground_point_depth(cam.screen_to_world(200.0, 100.0));
+
+        assert!(low < mid && mid < high, "low {low}, mid {mid}, high {high}");
+
+        // The screen centre unprojects to pose.centre, whose depth is the
+        // centre depth by definition.
+        let d = cam.centre_depth();
+        assert!((mid - d).abs() < d * 1e-9);
+    }
+
+    #[test]
+    fn depth_of_a_screen_pixel_is_bearing_invariant() {
+        // The world point under a pixel changes with bearing; its depth must
+        // not. screen_to_world derives from matrix(), depth from the hand-built
+        // forward vector — agreement across bearings pins their conventions
+        // to each other.
+        let mut reference = None;
+        for bearing_deg in [0.0_f64, 57.0, 133.0, 251.0] {
+            let mut cam = camera(
+                Pose {
+                    centre: DVec2::new(0.5, 0.5),
+                    zoom: 14.5,
+                    bearing: bearing_deg.to_radians(),
+                    pitch: 0.0,
+                },
+                400.0,
+                800.0,
+            );
+            set_pitch_deg(&mut cam, 55.0);
+            let depth = cam.ground_point_depth(cam.screen_to_world(120.0, 180.0));
+            match reference {
+                None => reference = Some(depth),
+                Some(r) => assert!(
+                    (depth - r).abs() < r * 1e-9,
+                    "bearing {bearing_deg}: depth {depth} != reference {r}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn centre_depth_matches_ground_depth_at_centre_and_halves_per_zoom_level() {
+        let pose = Pose {
+            centre: DVec2::new(0.5, 0.5),
+            zoom: 14.5,
+            bearing: 20.0_f64.to_radians(),
+            pitch: 0.0,
+        };
+        let mut cam = camera(pose, 400.0, 800.0);
+        set_pitch_deg(&mut cam, 37.0);
+
+        let d = cam.centre_depth();
+        let at_centre = cam.ground_point_depth(cam.pose().centre);
+        assert!((at_centre - d).abs() < d * 1e-9);
+
+        let zoomed = camera(Pose { zoom: 15.5, ..pose }, 400.0, 800.0);
+        let ratio = d / zoomed.centre_depth();
+        assert!(
+            (ratio - 2.0).abs() < 1e-9,
+            "one zoom level in must halve centre depth, ratio {ratio}"
+        );
     }
 }
