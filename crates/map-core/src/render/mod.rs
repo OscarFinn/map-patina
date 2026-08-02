@@ -50,8 +50,8 @@ use wgpu::{
     PipelineLayoutDescriptor, PowerPreference, Queue, RenderPassDepthStencilAttachment,
     RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, ShaderModuleDescriptor,
     ShaderSource, StencilFaceState, StencilOperation, StencilState, Surface, SurfaceConfiguration,
-    SurfaceTarget, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
-    VertexState,
+    SurfaceTarget, SurfaceTargetUnsafe, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureUsages, TextureView, VertexState,
 };
 
 use crate::camera::{Camera, world_y_to_lat};
@@ -296,7 +296,30 @@ impl Engine {
     pub async fn new(target: impl Into<SurfaceTarget<'static>>, width: u32, height: u32) -> Self {
         let instance = Instance::default();
         let surface = instance.create_surface(target).unwrap();
+        Self::from_instance_and_surface(instance, surface, width, height).await
+    }
 
+    /// Builds an `Engine` from a raw platform window handle (e.g. an Android
+    /// `ANativeWindow`) rather than a safe `raw-window-handle` wrapper.
+    ///
+    /// # Safety
+    /// Same contract as `Instance::create_surface_unsafe`: the handles
+    /// carried by `target` must be valid and must remain valid until the
+    /// returned `Engine` is dropped.
+    pub async unsafe fn new_from_raw(target: SurfaceTargetUnsafe, width: u32, height: u32) -> Self {
+        let instance = Instance::default();
+        let surface = unsafe { instance.create_surface_unsafe(target) }.unwrap();
+        Self::from_instance_and_surface(instance, surface, width, height).await
+    }
+
+    /// Shared construction tail of `new`/`new_from_raw`: adapter, device,
+    /// pipelines, and buffers for an already-created surface.
+    async fn from_instance_and_surface(
+        instance: Instance,
+        surface: Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> Self {
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: PowerPreference::HighPerformance,
