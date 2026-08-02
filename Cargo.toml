@@ -12,6 +12,9 @@ bytemuck = { version = "1.25.2", features = ["derive"] }
 glam = { version = "0.33.2", features = ["bytemuck"] }
 log = "0.4.33"
 wgpu = "30.0.0"
+raw-window-handle = "0.6.2"
+jni = "0.21.1"
+ndk = "0.9.0"
 
 # flate2 default backend (miniz_oxide) is pure Rust — no C compiler / system zlib
 # needed, which matters for cargo-ndk cross-compiling to Android.

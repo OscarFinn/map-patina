@@ -47,10 +47,13 @@ pub extern "C" fn map_last_error() -> *const c_char {
 /// Runs an FFI entry point's body, converting any panic into `MapStatus::Panic`.
 /// A panic must never unwind across the C boundary — it would abort the process.
 /// After a `Panic` return the engine is poisoned: the only legal next call is `map_destroy`.
-#[allow(dead_code)]
 pub(crate) fn ffi_guard(f: impl FnOnce() -> i32) -> i32 {
+    ffi_guard_or(MapStatus::Panic as i32, f)
+}
+
+pub(crate) fn ffi_guard_or<T>(fallback: T, f: impl FnOnce() -> T) -> T {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        Ok(status) => status,
+        Ok(v) => v,
         Err(payload) => {
             let msg = if let Some(s) = payload.downcast_ref::<&str>() {
                 *s
@@ -60,7 +63,7 @@ pub(crate) fn ffi_guard(f: impl FnOnce() -> i32) -> i32 {
                 "panic (no message)"
             };
             set_last_error(msg);
-            MapStatus::Panic as i32
+            fallback
         }
     }
 }
