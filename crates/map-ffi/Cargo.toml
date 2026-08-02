@@ -7,3 +7,5 @@ edition.workspace = true
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
+map-core.workspace = true
+log.workspace = true

@@ -1102,6 +1102,10 @@ dependencies = [
 [[package]]
 name = "map-ffi"
 version = "0.1.0"
+dependencies = [
+ "log",
+ "map-core",
+]
 
 [[package]]
 name = "memchr"

@@ -5,3 +5,30 @@ members = ["crates/map-core", "crates/map-ffi", "crates/map-desktop"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+
+[workspace.dependencies]
+map-core = { path = "crates/map-core" }
+bytemuck = { version = "1.25.2", features = ["derive"] }
+glam = { version = "0.33.2", features = ["bytemuck"] }
+log = "0.4.33"
+wgpu = "30.0.0"
+
+# flate2 default backend (miniz_oxide) is pure Rust — no C compiler / system zlib
+# needed, which matters for cargo-ndk cross-compiling to Android.
+flate2 = "1.1.5"
+mvt-reader = "2.4.0"
+geo-types = { version = "0.7", default-features = false }
+lyon = "1.0.19"
+
+# HTTP tile fetch: blocking, rustls (pure-Rust TLS, no C deps), no async runtime.
+# gzip left off deliberately — MapTiler's response body is stored raw as fetched
+# and gunzipped by the existing decode path, not by the HTTP client.
+ureq = { version = "3.3", default-features = false, features = ["rustls"] }
+
+winit = "0.30.13"
+pollster = "1.0.1"
+env_logger = "0.11.11"
+
+# Version pinned to what mvt-reader itself resolves so cargo doesn't need two
+# prost versions.
+prost = "0.13"
