@@ -7,6 +7,7 @@ import 'dart:async';
 // dart:ffi's Size (its size_t-representing native type) collides with
 // dart:ui's Size (via widgets.dart) -- this file only ever needs the latter.
 import 'dart:ffi' hide Size;
+import 'dart:io' show Platform;
 import 'dart:typed_data' show Float64List;
 
 import 'package:flutter/foundation.dart' show ValueListenable;
@@ -177,13 +178,14 @@ class MapPatinaState extends State<MapPatina>
     unawaited(_channel.invokeMethod('recreateEngine'));
   }
 
-  // Android publishes the PREVIOUS tick's projections: the compositor's
-  // queued external texture shows the previous tick's map frame, so
-  // previous-tick marker positions are the ones that actually line up with
-  // what's on screen (the delay is the mechanism, not a workaround).
-  // iOS SEAM (point 7): its texture path has no queue stage, so it wants
-  // CURRENT-tick projections instead -- swap the ping-pong publish below
-  // for `target` there; nothing else in this method changes.
+  // Marker timing is per-platform, baked in (frame-sync-research.md's locked
+  // design) -- a structural consequence of each pipeline, not a runtime flag:
+  // - Android: the compositor's queued external texture shows the PREVIOUS
+  //   tick's map frame, so publishing the other slot (last tick's write) is
+  //   what lines up with what's on screen.
+  // - iOS: its texture path (copyPixelBuffer) has no queue stage -- it
+  //   samples latest-at-raster, so the slot just written (CURRENT tick) is
+  //   the one that lines up.
   void _projectMarkers(Pointer<Void> engine) {
     final points = widget.markerPoints;
     if (points == null || points.isEmpty) {
@@ -207,7 +209,7 @@ class MapPatinaState extends State<MapPatina>
     }
     target.setAll(0, source); // copy out before the buffer's next overwrite
 
-    _projections.value = writeToA ? _slotB : _slotA;
+    _projections.value = Platform.isIOS ? target : (writeToA ? _slotB : _slotA);
     _writeToA = !writeToA;
   }
 

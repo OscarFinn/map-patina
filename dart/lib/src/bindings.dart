@@ -87,9 +87,10 @@ typedef _MapProjectPointsDart =
     );
 
 /// Hand-written bindings for the map engine's C ABI.
-/// Loads `libmap_ffi.so` (already resident via Kotlin's `System.loadLibrary`
-/// on Android; `open` just resolves symbols in that image). iOS links the
-/// crate statically into the app -- that route is point 7, unwired here.
+/// Android: loads `libmap_ffi.so` (already resident via Kotlin's
+/// `System.loadLibrary`; `open` just resolves symbols in that image). iOS:
+/// the crate is linked statically into the app by the Xcode build phase, so
+/// `DynamicLibrary.process()` resolves symbols already in the running image.
 class MapBindings {
   MapBindings._(DynamicLibrary lib)
     : _mapRender = lib
@@ -122,7 +123,15 @@ class MapBindings {
     if (Platform.isAndroid) {
       return DynamicLibrary.open('libmap_ffi.so');
     }
-    throw UnsupportedError('MapBindings: only Android is wired up so far.');
+    if (Platform.isIOS) {
+      // The Xcode build phase links map-ffi's staticlib straight into the app
+      // binary -- process() resolves symbols already present in the running
+      // image, no library file to open.
+      return DynamicLibrary.process();
+    }
+    throw UnsupportedError(
+      'MapBindings: only Android and iOS are wired up so far.',
+    );
   }
 
   final _MapRenderDart _mapRender;
