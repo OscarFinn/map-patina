@@ -1,0 +1,16 @@
+name: map_patina
+description: Dart host for the Patina map renderer -- dart:ffi bindings and the map widget.
+version: 0.0.1
+publish_to: "none"
+
+environment:
+  sdk: ^3.9.0
+  flutter: ">=3.35.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  ffi: ^2.1.0
+
+dev_dependencies:
+  flutter_lints: ^5.0.0

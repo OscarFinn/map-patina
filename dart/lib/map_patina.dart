@@ -1,0 +1,5 @@
+/// Public entry point: the map widget and its ffi bindings.
+library;
+
+export 'src/bindings.dart';
+export 'src/map_view.dart';
