@@ -3,8 +3,9 @@
 // is the full surface and the source of truth for these shapes).
 //
 // Everything else in map-ffi (map_render, map_touch, map_project_points,
-// map_set_tile_source) is the hot path, called from Dart via dart:ffi's
-// DynamicLibrary.process(), never from Swift -- not declared here.
+// map_set_tile_source, map_set_perf_logging, map_set_perf_log_path) is
+// called from Dart via dart:ffi's DynamicLibrary.process(), never from
+// Swift -- not declared here.
 //
 // Symbols come from libmap_ffi.a, linked into the app target by the host app's Xcode
 // build phase; this header only declares their shape, it doesn't provide them.

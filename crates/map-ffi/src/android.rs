@@ -89,6 +89,8 @@ pub extern "system" fn Java_com_patina_map_MapJni_nativeInit<'local>(
             last_tick: None,
             clock_zero: std::time::Instant::now(),
             dpr,
+            perf_logging: false,
+            last_render_at: None,
             native_window,
         });
         Box::into_raw(map_engine) as jlong

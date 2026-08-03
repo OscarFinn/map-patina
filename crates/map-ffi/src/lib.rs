@@ -3,13 +3,13 @@
 //! Translation only — all engine logic lives in `map-core`.
 
 mod error;
+mod perf;
 
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(target_os = "ios")]
 mod ios;
 
-use std::ffi::CStr;
 use std::time::Instant;
 
 use core::ffi::c_char;
@@ -42,6 +42,11 @@ pub struct MapEngine {
     // Dart-side time (locked).
     clock_zero: Instant,
     dpr: f64,
+    // `PATINA_PERF` instrumentation toggle (`map_set_perf_logging`, default
+    // off) and this engine's previous `map_render` entry time, for the
+    // render_interval line — `None` until the first render.
+    perf_logging: bool,
+    last_render_at: Option<Instant>,
     #[cfg(target_os = "android")]
     native_window: ndk::native_window::NativeWindow,
     // iOS external-texture route only (job 8 point 7): the callback
@@ -130,7 +135,34 @@ pub unsafe extern "C" fn map_render(engine: *mut MapEngine) -> i32 {
             return error::MapStatus::NullPointer.fail("map_render: null engine pointer");
         };
 
-        if e.render_and_notify() { 1 } else { 0 }
+        let start = Instant::now();
+        // metric=render_interval: wall time since this engine's *previous*
+        // map_render entry — the dropped-frame signal during a continuous
+        // pan. Updated unconditionally even when quiet, so re-enabling
+        // logging mid-session never reports a bogus interval spanning the
+        // quiet period.
+        if e.perf_logging
+            && let Some(last) = e.last_render_at
+        {
+            perf::perf_line(format_args!(
+                "PATINA_PERF metric=render_interval interval_us={} clock=rust_instant",
+                last.elapsed().as_micros()
+            ));
+        }
+        e.last_render_at = Some(start);
+
+        let result = if e.render_and_notify() { 1 } else { 0 };
+
+        // metric=map_render: entry -> return (tick + render/render_offscreen
+        // dispatch + frame-ready notify).
+        if e.perf_logging {
+            perf::perf_line(format_args!(
+                "PATINA_PERF metric=map_render dur_us={} clock=rust_instant",
+                start.elapsed().as_micros()
+            ));
+        }
+
+        result
     })
 }
 
@@ -243,22 +275,13 @@ pub unsafe extern "C" fn map_set_tile_source(
             return error::MapStatus::NullPointer.fail("map_set_tile_source: null engine pointer");
         };
 
-        if cache_dir.is_null() {
-            return error::MapStatus::InvalidArgument.fail("map_set_tile_source: null cache_dir");
-        }
-
-        if api_key.is_null() {
-            return error::MapStatus::InvalidArgument.fail("map_set_tile_source: null api_key");
-        }
-
-        let Ok(dir) = (unsafe { CStr::from_ptr(cache_dir).to_str() }) else {
-            return MapStatus::InvalidArgument
-                .fail("map_set_tile_source: cache_dir is not valid UTF-8");
+        let dir = match unsafe { error::c_str_arg(cache_dir, "map_set_tile_source", "cache_dir") } {
+            Ok(s) => s,
+            Err(status) => return status,
         };
-
-        let Ok(key) = (unsafe { CStr::from_ptr(api_key).to_str() }) else {
-            return MapStatus::InvalidArgument
-                .fail("map_set_tile_source: api_key is not valid UTF-8");
+        let key = match unsafe { error::c_str_arg(api_key, "map_set_tile_source", "api_key") } {
+            Ok(s) => s,
+            Err(status) => return status,
         };
 
         if dir.is_empty() {
@@ -269,6 +292,57 @@ pub unsafe extern "C" fn map_set_tile_source(
             .set_tile_source(Box::new(HttpTileSource::new(dir, key.to_owned())));
 
         MapStatus::Ok as i32
+    })
+}
+
+/// Toggles per-frame `PATINA_PERF` instrumentation for `engine` (default
+/// off): gates `map_render`'s `render_interval`/`map_render` lines.
+/// `enabled` is a C bool: 0 = off, nonzero = on.
+///
+/// # Safety
+/// `engine` must be null or a pointer previously returned by an init fn and
+/// not yet passed to `map_destroy`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn map_set_perf_logging(engine: *mut MapEngine, enabled: i32) -> i32 {
+    error::ffi_guard(|| {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return error::MapStatus::NullPointer.fail("map_set_perf_logging: null engine pointer");
+        };
+        e.perf_logging = enabled != 0;
+        MapStatus::Ok as i32
+    })
+}
+
+/// Redirects every per-frame `PATINA_PERF` line into the file at `path`,
+/// truncating it — file-only output, one file per run (never console; see
+/// `perf`'s module doc). The sink is process-global (mirrors the spike),
+/// not per-`engine`; `engine` is validated only, for the usual null-pointer
+/// convention.
+///
+/// # Safety
+/// `engine` must be null or a pointer previously returned by an init fn and
+/// not yet passed to `map_destroy`. `path` is borrow-for-call: a valid,
+/// zero-terminated C string for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn map_set_perf_log_path(engine: *mut MapEngine, path: *const c_char) -> i32 {
+    error::ffi_guard(|| {
+        let Some(_e) = (unsafe { engine.as_mut() }) else {
+            return error::MapStatus::NullPointer
+                .fail("map_set_perf_log_path: null engine pointer");
+        };
+
+        let path = match unsafe { error::c_str_arg(path, "map_set_perf_log_path", "path") } {
+            Ok(s) => s,
+            Err(status) => return status,
+        };
+
+        match perf::set_perf_log_path(path) {
+            Ok(()) => MapStatus::Ok as i32,
+            Err(err) => {
+                let msg = format!("map_set_perf_log_path: creating {path} failed: {err}");
+                MapStatus::InvalidArgument.fail(&msg)
+            }
+        }
     })
 }
 
@@ -341,6 +415,8 @@ pub unsafe extern "C" fn map_project_points(
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::CStr;
+
     use super::*;
 
     #[test]
@@ -388,6 +464,33 @@ mod tests {
             assert_eq!(
                 msg.to_str().unwrap(),
                 "map_set_tile_source: null engine pointer"
+            );
+        }
+    }
+
+    #[test]
+    fn set_perf_logging_null_engine_fails() {
+        let status = unsafe { map_set_perf_logging(std::ptr::null_mut(), 1) };
+        assert_eq!(status, error::MapStatus::NullPointer as i32);
+        unsafe {
+            let msg = CStr::from_ptr(error::map_last_error());
+            assert_eq!(
+                msg.to_str().unwrap(),
+                "map_set_perf_logging: null engine pointer"
+            );
+        }
+    }
+
+    #[test]
+    fn set_perf_log_path_null_engine_fails() {
+        let path = std::ffi::CString::new("perf.log").unwrap();
+        let status = unsafe { map_set_perf_log_path(std::ptr::null_mut(), path.as_ptr()) };
+        assert_eq!(status, error::MapStatus::NullPointer as i32);
+        unsafe {
+            let msg = CStr::from_ptr(error::map_last_error());
+            assert_eq!(
+                msg.to_str().unwrap(),
+                "map_set_perf_log_path: null engine pointer"
             );
         }
     }

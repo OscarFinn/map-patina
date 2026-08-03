@@ -1,7 +1,7 @@
 //! Status codes and the last-error message for the C ABI surface.
 
 use std::cell::RefCell;
-use std::ffi::{CString, c_char};
+use std::ffi::{CStr, CString, c_char};
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
@@ -24,6 +24,32 @@ impl MapStatus {
     pub(crate) fn fail(self, msg: &str) -> i32 {
         set_last_error(msg);
         self as i32
+    }
+}
+
+/// Validates a borrow-for-call C string argument: null check -> `CStr` ->
+/// UTF-8 check. Shared by every string-taking entry point so the
+/// null/InvalidArgument split and message wording never drift between them.
+/// `fn_name`/`arg_name` feed the `fn_name: what's wrong` message convention.
+///
+/// # Safety
+/// `ptr`, if non-null, must be a valid NUL-terminated C string for the
+/// duration of this call.
+#[allow(dead_code)]
+pub(crate) unsafe fn c_str_arg<'a>(
+    ptr: *const c_char,
+    fn_name: &str,
+    arg_name: &str,
+) -> Result<&'a str, i32> {
+    if ptr.is_null() {
+        return Err(MapStatus::InvalidArgument.fail(&format!("{fn_name}: null {arg_name}")));
+    }
+    match (unsafe { CStr::from_ptr(ptr) }).to_str() {
+        Ok(s) => Ok(s),
+        Err(_) => {
+            Err(MapStatus::InvalidArgument
+                .fail(&format!("{fn_name}: {arg_name} is not valid UTF-8")))
+        }
     }
 }
 
@@ -119,5 +145,34 @@ mod tests {
             let result = CStr::from_ptr(map_last_error());
             assert_eq!(result.to_str().unwrap(), "boom");
         }
+    }
+
+    #[test]
+    fn c_str_arg_null_fails() {
+        let result = unsafe { c_str_arg(std::ptr::null(), "some_fn", "arg") };
+        assert_eq!(result, Err(MapStatus::InvalidArgument as i32));
+        unsafe {
+            let msg = CStr::from_ptr(map_last_error());
+            assert_eq!(msg.to_str().unwrap(), "some_fn: null arg");
+        }
+    }
+
+    #[test]
+    fn c_str_arg_non_utf8_fails() {
+        let bytes = [0xff, 0x00];
+        let ptr = bytes.as_ptr() as *const c_char;
+        let result = unsafe { c_str_arg(ptr, "some_fn", "arg") };
+        assert_eq!(result, Err(MapStatus::InvalidArgument as i32));
+        unsafe {
+            let msg = CStr::from_ptr(map_last_error());
+            assert_eq!(msg.to_str().unwrap(), "some_fn: arg is not valid UTF-8");
+        }
+    }
+
+    #[test]
+    fn c_str_arg_happy_path() {
+        let text = CString::new("hello").unwrap();
+        let result = unsafe { c_str_arg(text.as_ptr(), "some_fn", "arg") };
+        assert_eq!(result, Ok("hello"));
     }
 }
