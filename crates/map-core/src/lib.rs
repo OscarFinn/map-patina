@@ -2,5 +2,6 @@
 
 pub mod camera;
 pub mod inertia;
+pub mod input;
 pub mod render;
 pub mod tiles;

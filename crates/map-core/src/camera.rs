@@ -203,6 +203,15 @@ impl Camera {
         self.pose.zoom = (self.pose.zoom + delta * k).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
     }
 
+    /// Adjusts zoom by a raw delta already in zoom-level units (e.g.
+    /// `log2(span_ratio)` from a pinch), clamped to `[MIN_ZOOM, MAX_ZOOM]`.
+    /// `pub(crate)`: lets pinch write zoom directly — its own `drag_to` re-pin
+    /// already handles the anchor, so `zoom_at`'s anchor-preserving wrapper
+    /// isn't wanted here.
+    pub(crate) fn zoom_by_raw(&mut self, delta: f64) {
+        self.pose.zoom = (self.pose.zoom + delta).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+    }
+
     /// Rotate (bearing) about a screen point: the world point under `(cx, cy)` is
     /// unchanged by the op.
     pub fn rotate_at(&mut self, cx: f64, cy: f64, dtheta: f64) {
@@ -212,7 +221,9 @@ impl Camera {
         self.pose.centre += world_before - world_after;
     }
 
-    fn rotate_by(&mut self, dtheta: f64) {
+    /// `pub(crate)`: lets pinch apply rotation directly, same reasoning as
+    /// `zoom_by_raw` — its own `drag_to` re-pin handles the anchor.
+    pub(crate) fn rotate_by(&mut self, dtheta: f64) {
         self.pose.bearing = (self.pose.bearing + dtheta).rem_euclid(TAU);
     }
 
