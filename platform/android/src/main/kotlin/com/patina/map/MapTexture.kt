@@ -57,10 +57,12 @@ class MapTexture(
                 setSize(w, h, d)
                 result.success(null)
             }
+
             "dispose" -> {
                 dispose()
                 result.success(null)
             }
+
             else -> result.notImplemented()
         }
     }
@@ -117,13 +119,26 @@ class MapTexture(
 
     override fun onSurfaceCleanup() {
         runOnMain {
-            // Producer callback; marshalled to the main thread above so nativeDestroy below
-            // obeys the JNI single-thread contract even if this callback fires elsewhere.
+            // Producer callback; marshalled to the main thread and destroy runs in the 
+            // reply listener — channel replies land on the main thread, exactly once.
             val ptr = enginePtr
-            if (ptr == 0L) return@runOnMain
-            channel.invokeMethod("surfaceDestroyed", null)
-            MapJni.nativeDestroy(ptr)
             enginePtr = 0
+            if (ptr == 0L) return@runOnMain
+            channel.invokeMethod("surfaceDestroyed", null, object : MethodChannel.Result {
+                override fun success(result: Any?) {
+                    MapJni.nativeDestroy(ptr)
+                }
+
+                override fun error(code: String, msg: String?, details: Any?) {
+                    Log.w(TAG, "surfaceDestroyed reply error: $code $msg")
+                    MapJni.nativeDestroy(ptr)
+                }
+
+                override fun notImplemented() {
+                    Log.w(TAG, "surfaceDestroyed: no Dart handler attached")
+                    MapJni.nativeDestroy(ptr)
+                }
+            })
         }
     }
 
