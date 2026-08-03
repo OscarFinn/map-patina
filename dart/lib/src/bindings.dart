@@ -5,7 +5,7 @@ library;
 import 'dart:ffi';
 import 'dart:io';
 
-import 'package:ffi/ffi.dart' show Utf8, Utf8Pointer;
+import 'package:ffi/ffi.dart' show Utf8, Utf8Pointer, StringUtf8Pointer, malloc;
 
 /// Status codes returned across the FFI boundary.
 /// Mirror of `MapStatus` in map-ffi/src/error.rs -- append-only, kept in
@@ -36,6 +36,19 @@ typedef _MapDestroyDart = void Function(Pointer<Void> engine);
 typedef _MapLastErrorNative = Pointer<Utf8> Function();
 typedef _MapLastErrorDart = Pointer<Utf8> Function();
 
+typedef _MapSetTileSourceNative =
+    Int32 Function(
+      Pointer<Void> engine,
+      Pointer<Utf8> cacheDir,
+      Pointer<Utf8> apiKey,
+    );
+typedef _MapSetTileSourceDart =
+    int Function(
+      Pointer<Void> engine,
+      Pointer<Utf8> cacheDir,
+      Pointer<Utf8> apiKey,
+    );
+
 /// Hand-written bindings for the map engine's C ABI.
 /// Loads `libmap_ffi.so` (already resident via Kotlin's `System.loadLibrary`
 /// on Android; `open` just resolves symbols in that image). iOS links the
@@ -53,6 +66,11 @@ class MapBindings {
           .asFunction(),
       _mapLastError = lib
           .lookup<NativeFunction<_MapLastErrorNative>>('map_last_error')
+          .asFunction(),
+      _mapSetTileSource = lib
+          .lookup<NativeFunction<_MapSetTileSourceNative>>(
+            'map_set_tile_source',
+          )
           .asFunction();
 
   static final MapBindings instance = MapBindings._(_openLibrary());
@@ -68,6 +86,7 @@ class MapBindings {
   final _MapResizeDart _mapResize;
   final _MapDestroyDart _mapDestroy;
   final _MapLastErrorDart _mapLastError;
+  final _MapSetTileSourceDart _mapSetTileSource;
 
   int mapRender(Pointer<Void> engine) => _mapRender(engine);
 
@@ -79,4 +98,17 @@ class MapBindings {
   /// Copies the last-error message into a Dart String immediately.
   /// The native pointer is only valid until the next failure on this thread.
   String lastError() => _mapLastError().toDartString();
+
+  int mapSetTileSource(Pointer<Void> engine, String cacheDir, String apiKey) {
+    final cacheDirPtr = cacheDir.toNativeUtf8();
+    final apiKeyPtr = apiKey.toNativeUtf8();
+    try {
+      return _mapSetTileSource(engine, cacheDirPtr, apiKeyPtr);
+    } finally {
+      // Borrow-for-call: Rust copies both strings before returning, so
+      // freeing here (after the call) is correct.
+      malloc.free(cacheDirPtr);
+      malloc.free(apiKeyPtr);
+    }
+  }
 }

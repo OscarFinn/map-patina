@@ -21,7 +21,13 @@ const String _lifecycleChannelName = 'patina-map/lifecycle';
 /// Hosts a [Texture] once the host platform has handed back a texture id;
 /// an empty box before that (first-frame gap only).
 class MapPatina extends StatefulWidget {
-  const MapPatina({super.key});
+  const MapPatina({super.key, required this.cacheDir, required this.apiKey});
+
+  /// Tile cache directory -- resolved and owned by the host app.
+  final String cacheDir;
+
+  /// Tile provider API key -- owned by the host app, never hardcoded here.
+  final String apiKey;
 
   @override
   State<MapPatina> createState() => _MapPatinaState();
@@ -41,6 +47,10 @@ class _MapPatinaState extends State<MapPatina>
   int? _lastSentHeight;
   double? _lastSentDpr;
 
+  // One auto-recreate allowed per render failure; any successful render
+  // (status >= 0) clears it. A second consecutive failure stops for good.
+  bool _recreatePending = false;
+
   @override
   void initState() {
     super.initState();
@@ -53,8 +63,10 @@ class _MapPatinaState extends State<MapPatina>
       case 'engineCreated':
         // Fires again after surface recreation, same textureId reused.
         final args = (call.arguments as Map).cast<String, Object?>();
-        _enginePtr = args['enginePtr']! as int;
+        final enginePtr = args['enginePtr']! as int;
+        _enginePtr = enginePtr;
         setState(() => _textureId = args['textureId']! as int);
+        _sendTileSource(enginePtr);
         _startTicker();
       case 'surfaceDestroyed':
         // TEARDOWN CONTRACT: stop the ticker and drop the handle before
@@ -74,18 +86,42 @@ class _MapPatinaState extends State<MapPatina>
     _ticker = null;
   }
 
+  // A fresh engine (first init or after recreation) knows no tile source.
+  // Non-Ok is a degraded map (no tiles), not a fatal error -- log and continue.
+  void _sendTileSource(int enginePtr) {
+    final engine = Pointer<Void>.fromAddress(enginePtr);
+    final status = MapBindings.instance.mapSetTileSource(
+      engine,
+      widget.cacheDir,
+      widget.apiKey,
+    );
+    if (status != MapStatus.ok) {
+      debugPrint(
+        'MapPatina: map_set_tile_source failed: '
+        '${MapBindings.instance.lastError()}',
+      );
+    }
+  }
+
   void _onTick(Duration elapsed) {
     final address = _enginePtr;
     if (address == null) return;
     final engine = Pointer<Void>.fromAddress(address);
     final status = MapBindings.instance.mapRender(engine);
-    if (status == 1) return;
-    if (status < 0) {
-      debugPrint(
-        'MapPatina: map_render failed: ${MapBindings.instance.lastError()}',
-      );
+    if (status >= 0) {
+      _recreatePending = false;
+      if (status == 1) return;
+      _stopTicker();
+      return;
     }
+    debugPrint(
+      'MapPatina: map_render failed: ${MapBindings.instance.lastError()}',
+    );
     _stopTicker();
+    _enginePtr = null;
+    if (_recreatePending) return; // second consecutive failure: stop for good
+    _recreatePending = true;
+    unawaited(_channel.invokeMethod('recreateEngine'));
   }
 
   void _maybeSendSetSize(BuildContext context, Size logicalSize) {
@@ -108,8 +144,8 @@ class _MapPatinaState extends State<MapPatina>
         'dpr': dpr,
       }),
     );
-    // Point-3 seam: this run's only restart paths are engineCreated and a
-    // resize; demand-driven wake (e.g. tiles landing while idle) is point 3.
+    // A stopped ticker restarts only via engineCreated or a resize; tiles
+    // landing while idle do not wake it.
     if (_enginePtr != null && _ticker == null) {
       _startTicker();
     }
