@@ -56,6 +56,10 @@ class _MapPatinaState extends State<MapPatina>
     super.initState();
     _channel = MethodChannel(_lifecycleChannelName)
       ..setMethodCallHandler(_onLifecycleCall);
+    // Hot-restart recovery: a hot restart wipes this Dart state, but the
+    // Kotlin/Swift host and the native engine survive it -- ask the host to
+    // re-announce the live engine so this fresh widget can re-attach.
+    unawaited(_channel.invokeMethod('attach'));
   }
 
   Future<void> _onLifecycleCall(MethodCall call) async {
