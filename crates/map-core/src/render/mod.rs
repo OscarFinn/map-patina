@@ -235,13 +235,35 @@ const BAND_LOG_INTERVAL: Duration = Duration::from_secs(1);
 /// the camera centre's latitude for the LOD readout.
 const EQUATOR_CIRCUMFERENCE_M: f64 = 40_075_016.686;
 
+/// Where a frame's pixels land. `Surface` is the existing on-screen path
+/// (desktop window, Android `ANativeWindow`) — presented via `wgpu::Surface`.
+/// `Offscreen` is the iOS external-texture route: no `Surface`, frames land
+/// in a caller-supplied round-robin pool of externally-owned textures
+/// (Swift's IOSurface-backed `CVPixelBuffer`s, imported by `map-ffi`'s
+/// `ios.rs`) that `render_offscreen` cycles through.
+enum Target {
+    Surface {
+        surface: Surface<'static>,
+        config: SurfaceConfiguration,
+    },
+    Offscreen {
+        // Texture kept alongside its view purely so the wgpu resource isn't
+        // dropped from under the view (wgpu refcounts internally, but no
+        // reason to rely on that over just holding both).
+        targets: Vec<(wgpu::Texture, TextureView)>,
+        // Last index rendered into; wraps round-robin over `targets.len()`
+        // on each `render_offscreen` call. Meaningless until
+        // `set_offscreen_targets` is called.
+        current: usize,
+    },
+}
+
 /// Owns the GPU device/surface/pipelines and draws the current resident tile
 /// set (plus, optionally, the checkerboard debug overlay) each frame.
 pub struct Engine {
-    surface: Surface<'static>,
+    target: Target,
     device: Device,
     queue: Queue,
-    config: SurfaceConfiguration,
 
     /// Tile-ownership stencil attachment, screen-sized; recreated in `resize`.
     stencil_view: TextureView,
@@ -289,6 +311,425 @@ pub struct Engine {
     tile_cache: TileCache<GpuTile>,
 }
 
+/// Every device-resident pipeline/buffer that doesn't depend on the render
+/// target (surface vs offscreen) — built once by `build_pipelines`, shared
+/// by every `Engine` constructor so the two paths can't drift apart.
+struct Pipelines {
+    checkerboard_pipeline: RenderPipeline,
+    checkerboard_vertex_buffer: Buffer,
+    checkerboard_index_buffer: Buffer,
+    checkerboard_index_count: u32,
+    checkerboard_transform_buffer: Buffer,
+    checkerboard_transform_bind_group: BindGroup,
+
+    unit_quad_vertex_buffer: Buffer,
+    unit_quad_index_buffer: Buffer,
+
+    mask_pipeline: RenderPipeline,
+
+    band_overlay_pipeline: RenderPipeline,
+
+    fill_pipeline: RenderPipeline,
+    line_pipeline: RenderPipeline,
+    line_widths_buffer: Buffer,
+    line_widths_bind_group: BindGroup,
+}
+
+/// Requests an adapter (compatible with `compatible_surface` when given —
+/// required for the on-screen path, `None` for offscreen) and a device with
+/// the iOS Simulator inter-stage-variable limit fix applied. Shared by every
+/// `Engine` constructor so the fix can't drift between the surface and
+/// offscreen paths.
+async fn request_adapter_and_device(
+    instance: &Instance,
+    compatible_surface: Option<&Surface<'static>>,
+) -> (wgpu::Adapter, Device, Queue) {
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: PowerPreference::HighPerformance,
+            compatible_surface,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Every shader here passes a single vec3 (flat colour) between vertex and
+    // fragment stages: the iOS Simulator's Metal device offers 15 inter-stage
+    // variables where wgpu's default request (16) gets refused outright, so
+    // ask for only what's used, with headroom for future locations.
+    let required_limits = wgpu::Limits {
+        max_inter_stage_shader_variables: 4,
+        max_immediate_size: BAND_OVERLAY_IMMEDIATE_BYTES,
+        ..Default::default()
+    };
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor {
+            label: None,
+            required_features: wgpu::Features::IMMEDIATES,
+            required_limits,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    (adapter, device, queue)
+}
+
+/// Builds every pipeline/buffer shared by the surface and offscreen paths —
+/// see `Pipelines`. `color_format` is the colour target's pixel format: the
+/// surface's own format for the on-screen path, `Bgra8Unorm` (matching the
+/// imported IOSurface textures) for the offscreen path.
+fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
+    let checkerboard_shader = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("Checkerboard Shader"),
+        source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("shader.wgsl"))),
+    });
+
+    let checkerboard = mesh::generate();
+    let checkerboard_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Checkerboard Vertex Buffer"),
+        contents: bytemuck::cast_slice(&checkerboard.vertices),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let checkerboard_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Checkerboard Index Buffer"),
+        contents: bytemuck::cast_slice(&checkerboard.indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    let checkerboard_index_count = checkerboard.indices.len() as u32;
+
+    let checkerboard_transform_buffer =
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Checkerboard Transform Buffer"),
+            contents: bytemuck::bytes_of(&Mat4::IDENTITY),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+    let checkerboard_transform_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("Checkerboard Transform Bind Group Layout"),
+        entries: &[BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+
+    let checkerboard_transform_bind_group = device.create_bind_group(&BindGroupDescriptor {
+        label: Some("Checkerboard Transform Bind Group"),
+        layout: &checkerboard_transform_bgl,
+        entries: &[BindGroupEntry {
+            binding: 0,
+            resource: checkerboard_transform_buffer.as_entire_binding(),
+        }],
+    });
+
+    let checkerboard_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("Checkerboard Pipeline"),
+        layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("Checkerboard Pipeline Layout"),
+            bind_group_layouts: &[Some(&checkerboard_transform_bgl)],
+            immediate_size: 0,
+        })),
+        vertex: VertexState {
+            module: &checkerboard_shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<mesh::Vertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[
+                    wgpu::VertexAttribute {
+                        format: Float32x2,
+                        offset: 0,
+                        shader_location: 0,
+                    },
+                    wgpu::VertexAttribute {
+                        format: Float32x3,
+                        offset: std::mem::offset_of!(mesh::Vertex, color) as u64,
+                        shader_location: 1,
+                    },
+                ],
+            })],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(FragmentState {
+            module: &checkerboard_shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(ColorTargetState {
+                format: color_format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        multisample: wgpu::MultisampleState::default(),
+        depth_stencil: Some(stencil_ignorant()),
+        cache: None,
+        multiview_mask: None,
+    });
+
+    let fill_shader = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("Tile Fill Shader"),
+        source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("tile_fill.wgsl"))),
+    });
+    let fill_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("Tile Fill Pipeline"),
+        layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("Tile Fill Pipeline Layout"),
+            bind_group_layouts: &[],
+            immediate_size: TILE_TRANSFORM_IMMEDIATE_BYTES,
+        })),
+        vertex: VertexState {
+            module: &fill_shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<FillVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[
+                    wgpu::VertexAttribute {
+                        format: Float32x2,
+                        offset: 0,
+                        shader_location: 0,
+                    },
+                    wgpu::VertexAttribute {
+                        format: Float32x3,
+                        offset: std::mem::offset_of!(FillVertex, color) as u64,
+                        shader_location: 1,
+                    },
+                ],
+            })],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(FragmentState {
+            module: &fill_shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(ColorTargetState {
+                format: color_format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        multisample: wgpu::MultisampleState::default(),
+        depth_stencil: Some(stencil_owned_only()),
+        cache: None,
+        multiview_mask: None,
+    });
+
+    let line_widths_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Line Widths Buffer"),
+        contents: bytemuck::bytes_of(&[[0.0f32; 4]; WIDTH_CLASS_COUNT]),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    });
+    let line_widths_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("Line Widths Bind Group Layout"),
+        entries: &[BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let line_widths_bind_group = device.create_bind_group(&BindGroupDescriptor {
+        label: Some("Line Widths Bind Group"),
+        layout: &line_widths_bgl,
+        entries: &[BindGroupEntry {
+            binding: 0,
+            resource: line_widths_buffer.as_entire_binding(),
+        }],
+    });
+
+    let line_shader = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("Tile Line Shader"),
+        source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("tile_line.wgsl"))),
+    });
+    let line_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("Tile Line Pipeline"),
+        layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("Tile Line Pipeline Layout"),
+            bind_group_layouts: &[Some(&line_widths_bgl)],
+            immediate_size: TILE_TRANSFORM_IMMEDIATE_BYTES,
+        })),
+        vertex: VertexState {
+            module: &line_shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<LineVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[
+                    wgpu::VertexAttribute {
+                        format: Float32x2,
+                        offset: 0,
+                        shader_location: 0,
+                    },
+                    wgpu::VertexAttribute {
+                        format: Float32x2,
+                        offset: std::mem::offset_of!(LineVertex, normal) as u64,
+                        shader_location: 1,
+                    },
+                    wgpu::VertexAttribute {
+                        format: Float32x3,
+                        offset: std::mem::offset_of!(LineVertex, color) as u64,
+                        shader_location: 2,
+                    },
+                    wgpu::VertexAttribute {
+                        format: Uint32,
+                        offset: std::mem::offset_of!(LineVertex, width_class) as u64,
+                        shader_location: 3,
+                    },
+                ],
+            })],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(FragmentState {
+            module: &line_shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(ColorTargetState {
+                format: color_format,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        multisample: wgpu::MultisampleState::default(),
+        depth_stencil: Some(stencil_owned_only()),
+        cache: None,
+        multiview_mask: None,
+    });
+
+    let unit_quad_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Unit Quad Vertex Buffer"),
+        contents: bytemuck::cast_slice(&UNIT_QUAD_VERTICES),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let unit_quad_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Unit Quad Index Buffer"),
+        contents: bytemuck::cast_slice(&UNIT_QUAD_INDICES),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+
+    let mask_shader = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("Tile Ownership Mask Shader"),
+        source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("tile_mask.wgsl"))),
+    });
+    let mask_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("Tile Ownership Mask Pipeline"),
+        layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("Tile Ownership Mask Pipeline Layout"),
+            bind_group_layouts: &[],
+            immediate_size: TILE_TRANSFORM_IMMEDIATE_BYTES,
+        })),
+        vertex: VertexState {
+            module: &mask_shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<UnitQuadVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[wgpu::VertexAttribute {
+                    format: Float32x2,
+                    offset: 0,
+                    shader_location: 0,
+                }],
+            })],
+            compilation_options: Default::default(),
+        },
+        // A fragment stage with all colour writes off: the pass has a
+        // colour attachment, and pipeline/pass attachment lists must
+        // match even for stencil-only draws.
+        fragment: Some(FragmentState {
+            module: &mask_shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(ColorTargetState {
+                format: color_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::empty(),
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        multisample: wgpu::MultisampleState::default(),
+        depth_stencil: Some(stencil_mask_write()),
+        cache: None,
+        multiview_mask: None,
+    });
+
+    let band_overlay_shader = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("Band Overlay Shader"),
+        source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!(
+            "band_overlay.wgsl"
+        ))),
+    });
+    let band_overlay_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("Band Overlay Pipeline"),
+        layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("Band Overlay Pipeline Layout"),
+            bind_group_layouts: &[],
+            immediate_size: BAND_OVERLAY_IMMEDIATE_BYTES,
+        })),
+        vertex: VertexState {
+            module: &band_overlay_shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<UnitQuadVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[wgpu::VertexAttribute {
+                    format: Float32x2,
+                    offset: 0,
+                    shader_location: 0,
+                }],
+            })],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(FragmentState {
+            module: &band_overlay_shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(ColorTargetState {
+                format: color_format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        multisample: wgpu::MultisampleState::default(),
+        depth_stencil: Some(stencil_ignorant()),
+        cache: None,
+        multiview_mask: None,
+    });
+
+    Pipelines {
+        checkerboard_pipeline,
+        checkerboard_vertex_buffer,
+        checkerboard_index_buffer,
+        checkerboard_index_count,
+        checkerboard_transform_buffer,
+        checkerboard_transform_bind_group,
+
+        unit_quad_vertex_buffer,
+        unit_quad_index_buffer,
+
+        mask_pipeline,
+
+        band_overlay_pipeline,
+
+        fill_pipeline,
+        line_pipeline,
+        line_widths_buffer,
+        line_widths_bind_group,
+    }
+}
+
 impl Engine {
     /// Creates the GPU device/surface for `target` at `width`x`height` physical px and
     /// uploads the checkerboard mesh. `target` is anything implementing
@@ -312,6 +753,66 @@ impl Engine {
         Self::from_instance_and_surface(instance, surface, width, height).await
     }
 
+    /// Builds an `Engine` with no `Surface` — the iOS external-texture route
+    /// (`map-ffi`'s `ios.rs`). Renders into a caller-supplied pool of
+    /// externally-owned textures instead of presenting to a window; see
+    /// `set_offscreen_targets`/`render_offscreen`. Colour target format is
+    /// fixed at `Bgra8Unorm`, matching the Swift-owned IOSurface-backed
+    /// `CVPixelBuffer`s `ios.rs` imports into this device after
+    /// construction — must agree with the importer's own format.
+    ///
+    /// Starts with no targets set: `render_offscreen` logs and returns
+    /// `None` until `set_offscreen_targets` is called, mirroring
+    /// `new`/`new_from_raw`'s deferred-tiles start (no tile source until
+    /// `set_tile_source`).
+    pub async fn new_offscreen(width: u32, height: u32) -> Self {
+        let instance = Instance::default();
+        let (_adapter, device, queue) = request_adapter_and_device(&instance, None).await;
+
+        let stencil_view = create_stencil_view(&device, width, height);
+        let pipelines = build_pipelines(&device, TextureFormat::Bgra8Unorm);
+
+        Self::from_parts(
+            Target::Offscreen {
+                targets: Vec::new(),
+                current: 0,
+            },
+            device,
+            queue,
+            stencil_view,
+            pipelines,
+        )
+    }
+
+    /// The wgpu device backing this `Engine` — `map-ffi`'s iOS offscreen
+    /// init path needs it to import externally-owned textures (IOSurfaces)
+    /// after construction, before calling `set_offscreen_targets`.
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
+    /// `true` if this `Engine` was built by `new_offscreen` (no `Surface`)
+    /// rather than `new`/`new_from_raw`.
+    pub fn is_offscreen(&self) -> bool {
+        matches!(self.target, Target::Offscreen { .. })
+    }
+
+    /// Hands the imported render targets to an offscreen `Engine` (built via
+    /// `new_offscreen`) — `render_offscreen` then round-robins over them.
+    /// Replaces whatever targets were set before, if any.
+    ///
+    /// Contract: these textures are the caller's own (imported from Swift's
+    /// `CVPixelBuffer` pool) — `resize` only reconfigures this `Engine`'s
+    /// internal sizing (the stencil view); it never touches this pool. A
+    /// size change means importing a fresh pool at the new size and calling
+    /// this again (`map-ffi`'s `map_set_ios_targets`).
+    pub fn set_offscreen_targets(&mut self, targets: Vec<(wgpu::Texture, TextureView)>) {
+        self.target = Target::Offscreen {
+            targets,
+            current: 0,
+        };
+    }
+
     /// Shared construction tail of `new`/`new_from_raw`: adapter, device,
     /// pipelines, and buffers for an already-created surface.
     async fn from_instance_and_surface(
@@ -320,33 +821,7 @@ impl Engine {
         width: u32,
         height: u32,
     ) -> Self {
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-
-        // Every shader here passes a single vec3 (flat colour) between vertex and
-        // fragment stages: the iOS Simulator's Metal device offers 15 inter-stage
-        // variables where wgpu's default request (16) gets refused outright, so
-        // ask for only what's used, with headroom for future locations.
-        let required_limits = wgpu::Limits {
-            max_inter_stage_shader_variables: 4,
-            max_immediate_size: BAND_OVERLAY_IMMEDIATE_BYTES,
-            ..Default::default()
-        };
-        let (device, queue) = adapter
-            .request_device(&DeviceDescriptor {
-                label: None,
-                required_features: wgpu::Features::IMMEDIATES,
-                required_limits,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        let (adapter, device, queue) = request_adapter_and_device(&instance, Some(&surface)).await;
 
         let mut config = surface.get_default_config(&adapter, width, height).unwrap();
         // iOS rendered at 60Hz with 1, 120Hz with 2.
@@ -354,369 +829,57 @@ impl Engine {
         surface.configure(&device, &config);
 
         let stencil_view = create_stencil_view(&device, config.width, config.height);
+        let pipelines = build_pipelines(&device, config.format);
 
-        let checkerboard_shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("Checkerboard Shader"),
-            source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("shader.wgsl"))),
-        });
-
-        let checkerboard = mesh::generate();
-        let checkerboard_vertex_buffer =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Checkerboard Vertex Buffer"),
-                contents: bytemuck::cast_slice(&checkerboard.vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-        let checkerboard_index_buffer =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Checkerboard Index Buffer"),
-                contents: bytemuck::cast_slice(&checkerboard.indices),
-                usage: wgpu::BufferUsages::INDEX,
-            });
-        let checkerboard_index_count = checkerboard.indices.len() as u32;
-
-        let checkerboard_transform_buffer =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Checkerboard Transform Buffer"),
-                contents: bytemuck::bytes_of(&Mat4::IDENTITY),
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
-
-        let checkerboard_transform_bgl =
-            device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-                label: Some("Checkerboard Transform Bind Group Layout"),
-                entries: &[BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
-
-        let checkerboard_transform_bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("Checkerboard Transform Bind Group"),
-            layout: &checkerboard_transform_bgl,
-            entries: &[BindGroupEntry {
-                binding: 0,
-                resource: checkerboard_transform_buffer.as_entire_binding(),
-            }],
-        });
-
-        let checkerboard_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("Checkerboard Pipeline"),
-            layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
-                label: Some("Checkerboard Pipeline Layout"),
-                bind_group_layouts: &[Some(&checkerboard_transform_bgl)],
-                immediate_size: 0,
-            })),
-            vertex: VertexState {
-                module: &checkerboard_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: size_of::<mesh::Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            format: Float32x2,
-                            offset: 0,
-                            shader_location: 0,
-                        },
-                        wgpu::VertexAttribute {
-                            format: Float32x3,
-                            offset: std::mem::offset_of!(mesh::Vertex, color) as u64,
-                            shader_location: 1,
-                        },
-                    ],
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(FragmentState {
-                module: &checkerboard_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(ColorTargetState {
-                    format: config.format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            multisample: wgpu::MultisampleState::default(),
-            depth_stencil: Some(stencil_ignorant()),
-            cache: None,
-            multiview_mask: None,
-        });
-
-        let fill_shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("Tile Fill Shader"),
-            source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("tile_fill.wgsl"))),
-        });
-        let fill_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("Tile Fill Pipeline"),
-            layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
-                label: Some("Tile Fill Pipeline Layout"),
-                bind_group_layouts: &[],
-                immediate_size: TILE_TRANSFORM_IMMEDIATE_BYTES,
-            })),
-            vertex: VertexState {
-                module: &fill_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: size_of::<FillVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            format: Float32x2,
-                            offset: 0,
-                            shader_location: 0,
-                        },
-                        wgpu::VertexAttribute {
-                            format: Float32x3,
-                            offset: std::mem::offset_of!(FillVertex, color) as u64,
-                            shader_location: 1,
-                        },
-                    ],
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(FragmentState {
-                module: &fill_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(ColorTargetState {
-                    format: config.format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            multisample: wgpu::MultisampleState::default(),
-            depth_stencil: Some(stencil_owned_only()),
-            cache: None,
-            multiview_mask: None,
-        });
-
-        let line_widths_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Line Widths Buffer"),
-            contents: bytemuck::bytes_of(&[[0.0f32; 4]; WIDTH_CLASS_COUNT]),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let line_widths_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: Some("Line Widths Bind Group Layout"),
-            entries: &[BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-        let line_widths_bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("Line Widths Bind Group"),
-            layout: &line_widths_bgl,
-            entries: &[BindGroupEntry {
-                binding: 0,
-                resource: line_widths_buffer.as_entire_binding(),
-            }],
-        });
-
-        let line_shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("Tile Line Shader"),
-            source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("tile_line.wgsl"))),
-        });
-        let line_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("Tile Line Pipeline"),
-            layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
-                label: Some("Tile Line Pipeline Layout"),
-                bind_group_layouts: &[Some(&line_widths_bgl)],
-                immediate_size: TILE_TRANSFORM_IMMEDIATE_BYTES,
-            })),
-            vertex: VertexState {
-                module: &line_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: size_of::<LineVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            format: Float32x2,
-                            offset: 0,
-                            shader_location: 0,
-                        },
-                        wgpu::VertexAttribute {
-                            format: Float32x2,
-                            offset: std::mem::offset_of!(LineVertex, normal) as u64,
-                            shader_location: 1,
-                        },
-                        wgpu::VertexAttribute {
-                            format: Float32x3,
-                            offset: std::mem::offset_of!(LineVertex, color) as u64,
-                            shader_location: 2,
-                        },
-                        wgpu::VertexAttribute {
-                            format: Uint32,
-                            offset: std::mem::offset_of!(LineVertex, width_class) as u64,
-                            shader_location: 3,
-                        },
-                    ],
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(FragmentState {
-                module: &line_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(ColorTargetState {
-                    format: config.format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            multisample: wgpu::MultisampleState::default(),
-            depth_stencil: Some(stencil_owned_only()),
-            cache: None,
-            multiview_mask: None,
-        });
-
-        let unit_quad_vertex_buffer =
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Unit Quad Vertex Buffer"),
-                contents: bytemuck::cast_slice(&UNIT_QUAD_VERTICES),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-        let unit_quad_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Unit Quad Index Buffer"),
-            contents: bytemuck::cast_slice(&UNIT_QUAD_INDICES),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-
-        let mask_shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("Tile Ownership Mask Shader"),
-            source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("tile_mask.wgsl"))),
-        });
-        let mask_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("Tile Ownership Mask Pipeline"),
-            layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
-                label: Some("Tile Ownership Mask Pipeline Layout"),
-                bind_group_layouts: &[],
-                immediate_size: TILE_TRANSFORM_IMMEDIATE_BYTES,
-            })),
-            vertex: VertexState {
-                module: &mask_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: size_of::<UnitQuadVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[wgpu::VertexAttribute {
-                        format: Float32x2,
-                        offset: 0,
-                        shader_location: 0,
-                    }],
-                })],
-                compilation_options: Default::default(),
-            },
-            // A fragment stage with all colour writes off: the pass has a
-            // colour attachment, and pipeline/pass attachment lists must
-            // match even for stencil-only draws.
-            fragment: Some(FragmentState {
-                module: &mask_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(ColorTargetState {
-                    format: config.format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::empty(),
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            multisample: wgpu::MultisampleState::default(),
-            depth_stencil: Some(stencil_mask_write()),
-            cache: None,
-            multiview_mask: None,
-        });
-
-        let band_overlay_shader = device.create_shader_module(ShaderModuleDescriptor {
-            label: Some("Band Overlay Shader"),
-            source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!(
-                "band_overlay.wgsl"
-            ))),
-        });
-        let band_overlay_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: Some("Band Overlay Pipeline"),
-            layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
-                label: Some("Band Overlay Pipeline Layout"),
-                bind_group_layouts: &[],
-                immediate_size: BAND_OVERLAY_IMMEDIATE_BYTES,
-            })),
-            vertex: VertexState {
-                module: &band_overlay_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: size_of::<UnitQuadVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[wgpu::VertexAttribute {
-                        format: Float32x2,
-                        offset: 0,
-                        shader_location: 0,
-                    }],
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(FragmentState {
-                module: &band_overlay_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(ColorTargetState {
-                    format: config.format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            multisample: wgpu::MultisampleState::default(),
-            depth_stencil: Some(stencil_ignorant()),
-            cache: None,
-            multiview_mask: None,
-        });
-
-        Engine {
-            surface,
+        Self::from_parts(
+            Target::Surface { surface, config },
             device,
             queue,
-            config,
+            stencil_view,
+            pipelines,
+        )
+    }
+
+    /// Assembles an `Engine` from its target (surface or offscreen) plus the
+    /// device/pipelines every constructor builds the same way — shared tail
+    /// of `from_instance_and_surface`/`new_offscreen` so the two paths can't
+    /// drift apart on anything but the target itself.
+    fn from_parts(
+        target: Target,
+        device: Device,
+        queue: Queue,
+        stencil_view: TextureView,
+        pipelines: Pipelines,
+    ) -> Self {
+        Engine {
+            target,
+            device,
+            queue,
 
             stencil_view,
 
-            checkerboard_pipeline,
-            checkerboard_vertex_buffer,
-            checkerboard_index_buffer,
-            checkerboard_index_count,
-            checkerboard_transform_buffer,
-            checkerboard_transform_bind_group,
+            checkerboard_pipeline: pipelines.checkerboard_pipeline,
+            checkerboard_vertex_buffer: pipelines.checkerboard_vertex_buffer,
+            checkerboard_index_buffer: pipelines.checkerboard_index_buffer,
+            checkerboard_index_count: pipelines.checkerboard_index_count,
+            checkerboard_transform_buffer: pipelines.checkerboard_transform_buffer,
+            checkerboard_transform_bind_group: pipelines.checkerboard_transform_bind_group,
             checkerboard_enabled: false,
             anchor: mesh::anchor_world(),
 
-            unit_quad_vertex_buffer,
-            unit_quad_index_buffer,
+            unit_quad_vertex_buffer: pipelines.unit_quad_vertex_buffer,
+            unit_quad_index_buffer: pipelines.unit_quad_index_buffer,
 
-            mask_pipeline,
+            mask_pipeline: pipelines.mask_pipeline,
 
-            band_overlay_pipeline,
+            band_overlay_pipeline: pipelines.band_overlay_pipeline,
             band_overlay_enabled: false,
             last_band_log: None,
 
-            fill_pipeline,
-            line_pipeline,
-            line_widths_buffer,
-            line_widths_bind_group,
+            fill_pipeline: pipelines.fill_pipeline,
+            line_pipeline: pipelines.line_pipeline,
+            line_widths_buffer: pipelines.line_widths_buffer,
+            line_widths_bind_group: pipelines.line_widths_bind_group,
 
             tile_source: None,
             tile_cache: TileCache::new(),
@@ -765,22 +928,115 @@ impl Engine {
         );
     }
 
-    /// Reconfigures the surface for a new physical-px size. A zero dimension (e.g. a
-    /// minimized window) is ignored rather than passed to `configure`.
+    /// Reconfigures for a new physical-px size: the surface (on the surface
+    /// path) or just internal sizing (on an offscreen path — see
+    /// `set_offscreen_targets`'s doc for why imported targets themselves
+    /// are the caller's problem), plus the stencil attachment either way.
+    /// A zero dimension (e.g. a minimized window) is ignored entirely.
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
         }
-        self.config.width = width;
-        self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
+        if let Target::Surface { surface, config } = &mut self.target {
+            config.width = width;
+            config.height = height;
+            surface.configure(&self.device, config);
+        }
         self.stencil_view = create_stencil_view(&self.device, width, height);
     }
 
     /// Draws one frame with `camera`'s current pose. Returns `true` if the caller
     /// should request another redraw soon, `false` if nothing further is needed right
-    /// now (the surface is occluded).
+    /// now (the surface is occluded). Logs and returns `false` if this `Engine` is
+    /// offscreen — use `render_offscreen` there instead.
     pub fn render(&mut self, camera: &Camera) -> bool {
+        let setup = self.prepare_frame(camera);
+
+        let acquired = match &self.target {
+            Target::Surface { surface, .. } => surface.get_current_texture(),
+            Target::Offscreen { .. } => {
+                log::error!(
+                    "Engine::render: called on an offscreen engine; use render_offscreen instead"
+                );
+                return false;
+            }
+        };
+
+        match acquired {
+            Cst::Success(frame) | Cst::Suboptimal(frame) => {
+                let view = frame.texture.create_view(&Default::default());
+                let cmd = self.encode_pass(camera, &setup, &view);
+                self.queue.submit([cmd]);
+                self.queue.present(frame);
+                true
+            }
+            Cst::Timeout => true,
+            Cst::Occluded => false,
+            Cst::Lost | Cst::Outdated => {
+                let Target::Surface { surface, config } = &self.target else {
+                    unreachable!("target matched Surface above")
+                };
+                surface.configure(&self.device, config);
+                true
+            }
+            Cst::Validation => panic!("Validation error in Surface::get_current_texture"),
+        }
+    }
+
+    /// Renders one frame into the next pool texture (round-robin over
+    /// whatever `set_offscreen_targets` supplied), then blocks until the GPU
+    /// has finished it — required on iOS: Metal doesn't order across
+    /// command queues, and Flutter samples the pixel buffer on its own
+    /// queue during raster, so the CPU must not return until this
+    /// submission is actually complete. The surface path stays wait-free
+    /// (see `render`) — this cost is specific to the offscreen route.
+    /// Returns the index rendered into, or `None` (with a log) if this
+    /// `Engine` isn't offscreen or has no targets set yet.
+    pub fn render_offscreen(&mut self, camera: &Camera) -> Option<usize> {
+        let setup = self.prepare_frame(camera);
+
+        let index = {
+            let Target::Offscreen { targets, current } = &mut self.target else {
+                log::error!(
+                    "Engine::render_offscreen: called on a surface-mode engine; use render instead"
+                );
+                return None;
+            };
+            if targets.is_empty() {
+                log::error!("Engine::render_offscreen: no offscreen targets set");
+                return None;
+            }
+            *current = (*current + 1) % targets.len();
+            *current
+        };
+
+        let Target::Offscreen { targets, .. } = &self.target else {
+            unreachable!("target matched Offscreen above")
+        };
+        let cmd = self.encode_pass(camera, &setup, &targets[index].1);
+        let submission_index = self.queue.submit([cmd]);
+
+        // Required: see this fn's doc. 100ms is generous headroom over a
+        // normal frame budget; a real timeout here means the GPU is stuck.
+        const OFFSCREEN_POLL_TIMEOUT: Duration = Duration::from_millis(100);
+        if let Err(err) = self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission_index),
+            timeout: Some(OFFSCREEN_POLL_TIMEOUT),
+        }) {
+            log::error!("Engine::render_offscreen: device.poll failed: {err:?}");
+        }
+
+        Some(index)
+    }
+
+    /// Updates the tile cache from the source's completed loads, issues
+    /// fresh requests for missing tiles, and computes this frame's drawn
+    /// set / stencil refs / mask order — everything `render`/
+    /// `render_offscreen` need before touching a render target, and (per
+    /// the pre-offscreen behaviour) unconditionally, whether or not a frame
+    /// actually gets drawn (e.g. an occluded surface still keeps tiles
+    /// flowing).
+    fn prepare_frame(&mut self, camera: &Camera) -> FrameSetup {
         let now = Instant::now();
         let resident = tiles::resident_set(camera);
         self.tile_cache.begin_frame(&resident);
@@ -862,147 +1118,156 @@ impl Engine {
             log::info!("{}", band_log_line(camera, &resident));
         }
 
-        match self.surface.get_current_texture() {
-            Cst::Success(frame) | Cst::Suboptimal(frame) => {
-                let view = frame.texture.create_view(&Default::default());
-                let mut encoder = self.device.create_command_encoder(&Default::default());
-                {
-                    let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                        label: Some("Tile Pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(CLEAR_COLOR),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
-                            view: &self.stencil_view,
-                            depth_ops: None,
-                            stencil_ops: Some(wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(0),
-                                store: wgpu::StoreOp::Store,
-                            }),
-                        }),
-                        ..Default::default()
-                    });
-
-                    if self.checkerboard_enabled {
-                        pass.set_pipeline(&self.checkerboard_pipeline);
-                        pass.set_vertex_buffer(0, self.checkerboard_vertex_buffer.slice(..));
-                        pass.set_index_buffer(
-                            self.checkerboard_index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
-                        pass.set_bind_group(0, Some(&self.checkerboard_transform_bind_group), &[]);
-                        pass.draw_indexed(0..self.checkerboard_index_count, 0, 0..1);
-                    }
-
-                    // Mask pre-pass: claims each drawn tile's owned area in the
-                    // stencil buffer before any content reads it (see
-                    // `owned_children` and the module doc's ownership model).
-                    pass.set_pipeline(&self.mask_pipeline);
-                    pass.set_vertex_buffer(0, self.unit_quad_vertex_buffer.slice(..));
-                    pass.set_index_buffer(
-                        self.unit_quad_index_buffer.slice(..),
-                        wgpu::IndexFormat::Uint32,
-                    );
-                    for &id in &mask_order {
-                        let stencil_ref = stencil_refs[&id];
-                        pass.set_stencil_reference(stencil_ref as u32);
-                        for child in owned_children(&drawn, id) {
-                            let transform = band_overlay_transform(camera, child);
-                            pass.set_immediates(0, bytemuck::bytes_of(&transform));
-                            pass.draw_indexed(0..UNIT_QUAD_INDICES.len() as u32, 0, 0..1);
-                        }
-                    }
-
-                    // All drawn fills before any drawn line — see the module
-                    // doc on why this is done across tiles, not per tile.
-                    pass.set_pipeline(&self.fill_pipeline);
-                    for &id in &drawn {
-                        let Some(gpu_tile) = self.tile_cache.get(id) else {
-                            continue; // drawn only ever holds cached ids; defensive.
-                        };
-                        let Some(fill) = &gpu_tile.fill else {
-                            continue;
-                        };
-                        pass.set_stencil_reference(stencil_refs[&id] as u32);
-                        let transform = tile_transform(camera, id);
-                        pass.set_immediates(0, bytemuck::bytes_of(&transform));
-                        pass.set_vertex_buffer(0, fill.vertex_buffer.slice(..));
-                        pass.set_index_buffer(
-                            fill.index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
-                        pass.draw_indexed(0..fill.index_count, 0, 0..1);
-                    }
-
-                    pass.set_pipeline(&self.line_pipeline);
-                    pass.set_bind_group(0, Some(&self.line_widths_bind_group), &[]);
-                    for &id in &drawn {
-                        let Some(gpu_tile) = self.tile_cache.get(id) else {
-                            continue; // drawn only ever holds cached ids; defensive.
-                        };
-                        let Some(line) = &gpu_tile.line else {
-                            continue; // e.g. a tile with no roads/waterways.
-                        };
-                        pass.set_stencil_reference(stencil_refs[&id] as u32);
-                        let transform = tile_transform(camera, id);
-                        pass.set_immediates(0, bytemuck::bytes_of(&transform));
-                        pass.set_vertex_buffer(0, line.vertex_buffer.slice(..));
-                        pass.set_index_buffer(
-                            line.index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
-                        pass.draw_indexed(0..line.index_count, 0, 0..1);
-                    }
-
-                    // After fills+lines, so the tint reads against finished tile
-                    // content rather than being drawn over by a later tile.
-                    if self.band_overlay_enabled {
-                        // Ownership per child-quadrant: a tile tints only the
-                        // quadrants no drawn child covers, so each region shows
-                        // exactly its finest drawn tile's colour.
-                        pass.set_pipeline(&self.band_overlay_pipeline);
-                        pass.set_vertex_buffer(0, self.unit_quad_vertex_buffer.slice(..));
-                        pass.set_index_buffer(
-                            self.unit_quad_index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
-                        for &id in &resident {
-                            if !drawn.contains(&id) {
-                                continue;
-                            }
-                            let Some(color) = band_tint(id.z) else {
-                                continue; // Base level: stays unobscured.
-                            };
-                            for child in owned_children(&drawn, id) {
-                                let immediate = BandOverlayImmediate {
-                                    transform: band_overlay_transform(camera, child),
-                                    color,
-                                };
-                                pass.set_immediates(0, bytemuck::bytes_of(&immediate));
-                                pass.draw_indexed(0..UNIT_QUAD_INDICES.len() as u32, 0, 0..1);
-                            }
-                        }
-                    }
-                }
-                self.queue.submit([encoder.finish()]);
-                self.queue.present(frame);
-                true
-            }
-            Cst::Timeout => true,
-            Cst::Occluded => false,
-            Cst::Lost | Cst::Outdated => {
-                self.surface.configure(&self.device, &self.config);
-                true
-            }
-            Cst::Validation => panic!("Validation error in Surface::get_current_texture"),
+        FrameSetup {
+            resident,
+            drawn,
+            mask_order,
+            stencil_refs,
         }
     }
+
+    /// Records the shared tile-pass command buffer (checkerboard, mask
+    /// pre-pass, fills, lines, band overlay) targeting `view` — the same
+    /// passes for both the surface and offscreen routes (see `render`/
+    /// `render_offscreen`'s docs); only frame acquisition, submission, and
+    /// present/wait differ between the two, and stay in each caller.
+    fn encode_pass(
+        &self,
+        camera: &Camera,
+        setup: &FrameSetup,
+        view: &TextureView,
+    ) -> wgpu::CommandBuffer {
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("Tile Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                    view: &self.stencil_view,
+                    depth_ops: None,
+                    stencil_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                }),
+                ..Default::default()
+            });
+
+            if self.checkerboard_enabled {
+                pass.set_pipeline(&self.checkerboard_pipeline);
+                pass.set_vertex_buffer(0, self.checkerboard_vertex_buffer.slice(..));
+                pass.set_index_buffer(
+                    self.checkerboard_index_buffer.slice(..),
+                    wgpu::IndexFormat::Uint32,
+                );
+                pass.set_bind_group(0, Some(&self.checkerboard_transform_bind_group), &[]);
+                pass.draw_indexed(0..self.checkerboard_index_count, 0, 0..1);
+            }
+
+            // Mask pre-pass: claims each drawn tile's owned area in the
+            // stencil buffer before any content reads it (see
+            // `owned_children` and the module doc's ownership model).
+            pass.set_pipeline(&self.mask_pipeline);
+            pass.set_vertex_buffer(0, self.unit_quad_vertex_buffer.slice(..));
+            pass.set_index_buffer(
+                self.unit_quad_index_buffer.slice(..),
+                wgpu::IndexFormat::Uint32,
+            );
+            for &id in &setup.mask_order {
+                let stencil_ref = setup.stencil_refs[&id];
+                pass.set_stencil_reference(stencil_ref as u32);
+                for child in owned_children(&setup.drawn, id) {
+                    let transform = band_overlay_transform(camera, child);
+                    pass.set_immediates(0, bytemuck::bytes_of(&transform));
+                    pass.draw_indexed(0..UNIT_QUAD_INDICES.len() as u32, 0, 0..1);
+                }
+            }
+
+            // All drawn fills before any drawn line — see the module
+            // doc on why this is done across tiles, not per tile.
+            pass.set_pipeline(&self.fill_pipeline);
+            for &id in &setup.drawn {
+                let Some(gpu_tile) = self.tile_cache.get(id) else {
+                    continue; // drawn only ever holds cached ids; defensive.
+                };
+                let Some(fill) = &gpu_tile.fill else {
+                    continue;
+                };
+                pass.set_stencil_reference(setup.stencil_refs[&id] as u32);
+                let transform = tile_transform(camera, id);
+                pass.set_immediates(0, bytemuck::bytes_of(&transform));
+                pass.set_vertex_buffer(0, fill.vertex_buffer.slice(..));
+                pass.set_index_buffer(fill.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..fill.index_count, 0, 0..1);
+            }
+
+            pass.set_pipeline(&self.line_pipeline);
+            pass.set_bind_group(0, Some(&self.line_widths_bind_group), &[]);
+            for &id in &setup.drawn {
+                let Some(gpu_tile) = self.tile_cache.get(id) else {
+                    continue; // drawn only ever holds cached ids; defensive.
+                };
+                let Some(line) = &gpu_tile.line else {
+                    continue; // e.g. a tile with no roads/waterways.
+                };
+                pass.set_stencil_reference(setup.stencil_refs[&id] as u32);
+                let transform = tile_transform(camera, id);
+                pass.set_immediates(0, bytemuck::bytes_of(&transform));
+                pass.set_vertex_buffer(0, line.vertex_buffer.slice(..));
+                pass.set_index_buffer(line.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..line.index_count, 0, 0..1);
+            }
+
+            // After fills+lines, so the tint reads against finished tile
+            // content rather than being drawn over by a later tile.
+            if self.band_overlay_enabled {
+                // Ownership per child-quadrant: a tile tints only the
+                // quadrants no drawn child covers, so each region shows
+                // exactly its finest drawn tile's colour.
+                pass.set_pipeline(&self.band_overlay_pipeline);
+                pass.set_vertex_buffer(0, self.unit_quad_vertex_buffer.slice(..));
+                pass.set_index_buffer(
+                    self.unit_quad_index_buffer.slice(..),
+                    wgpu::IndexFormat::Uint32,
+                );
+                for &id in &setup.resident {
+                    if !setup.drawn.contains(&id) {
+                        continue;
+                    }
+                    let Some(color) = band_tint(id.z) else {
+                        continue; // Base level: stays unobscured.
+                    };
+                    for child in owned_children(&setup.drawn, id) {
+                        let immediate = BandOverlayImmediate {
+                            transform: band_overlay_transform(camera, child),
+                            color,
+                        };
+                        pass.set_immediates(0, bytemuck::bytes_of(&immediate));
+                        pass.draw_indexed(0..UNIT_QUAD_INDICES.len() as u32, 0, 0..1);
+                    }
+                }
+            }
+        }
+        encoder.finish()
+    }
+}
+
+/// Per-frame tile-cache/mask-ownership state computed once by
+/// `Engine::prepare_frame`, consumed by `Engine::encode_pass` — shared by
+/// both the surface and offscreen render paths.
+struct FrameSetup {
+    resident: Vec<TileId>,
+    drawn: HashSet<TileId>,
+    mask_order: Vec<TileId>,
+    stencil_refs: HashMap<TileId, u8>,
 }
 
 /// Per-tile placement transform: the camera's world->clip matrix combined with
@@ -1308,5 +1573,110 @@ mod fallback_ancestor_tests {
         let issued = cache.missing(&coarse_first(&resident), 10, Instant::now());
 
         assert_eq!(issued, vec![z8, z10a, z10b, z12a]);
+    }
+}
+
+// Offscreen route (job 8 point 7, Run A): construction + round-robin index
+// cycling on a real headless wgpu device (Metal backend, no window/surface —
+// `new_offscreen` requests `compatible_surface: None`). Runs wherever a
+// headless adapter is available (confirmed on macOS/Metal in this repo's
+// dev environment); harmless to skip elsewhere since no CI wires this crate
+// up yet.
+//
+// NOT covered here: a "surface path unchanged" regression test. Unlike the
+// offscreen device, `Target::Surface` needs a real `wgpu::Surface`, which
+// needs a real window/layer handle (winit, `ANativeWindow`, `CAMetalLayer`)
+// — there's no headless way to construct one, so this is flagged rather
+// than faked. The 124 pre-existing map-core tests passing unmodified after
+// this refactor is the behaviour-preservation evidence for that path.
+#[cfg(test)]
+mod offscreen_tests {
+    use super::*;
+    use crate::camera::{Camera, Pose, Viewport};
+
+    fn test_camera() -> Camera {
+        Camera::new(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom: 14.5,
+                bearing: 0.0,
+                pitch: 0.0,
+            },
+            Viewport::new(64.0, 64.0),
+        )
+    }
+
+    /// Allocates `count` plain render-attachment textures on `engine`'s own
+    /// device, matching the format `new_offscreen` builds its pipelines
+    /// for — standing in for Swift's imported IOSurfaces, which need a real
+    /// device (not available headless) to exercise.
+    fn dummy_targets(engine: &Engine, count: usize) -> Vec<(wgpu::Texture, TextureView)> {
+        (0..count)
+            .map(|_| {
+                let texture = engine.device().create_texture(&TextureDescriptor {
+                    label: Some("offscreen test target"),
+                    size: Extent3d {
+                        width: 64,
+                        height: 64,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::Bgra8Unorm,
+                    usage: TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&Default::default());
+                (texture, view)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn new_offscreen_has_no_targets_and_render_offscreen_is_a_no_op() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        assert!(engine.is_offscreen());
+
+        let camera = test_camera();
+        assert_eq!(engine.render_offscreen(&camera), None);
+    }
+
+    #[test]
+    fn render_offscreen_round_robins_over_the_pool_after_set_offscreen_targets() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let targets = dummy_targets(&engine, 3);
+        engine.set_offscreen_targets(targets);
+
+        let camera = test_camera();
+        let indices: Vec<usize> = (0..6)
+            .map(|_| engine.render_offscreen(&camera).expect("targets are set"))
+            .collect();
+
+        assert_eq!(indices, vec![1, 2, 0, 1, 2, 0]);
+    }
+
+    #[test]
+    fn set_offscreen_targets_replaces_the_pool_and_resets_the_round_robin() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let camera = test_camera();
+
+        engine.set_offscreen_targets(dummy_targets(&engine, 3));
+        assert_eq!(engine.render_offscreen(&camera), Some(1));
+
+        // A fresh pool (e.g. `map_set_ios_targets`'s resize path) starts the
+        // round-robin over again rather than continuing where the old pool
+        // left off.
+        engine.set_offscreen_targets(dummy_targets(&engine, 2));
+        assert_eq!(engine.render_offscreen(&camera), Some(1));
+        assert_eq!(engine.render_offscreen(&camera), Some(0));
+    }
+
+    #[test]
+    fn render_on_an_offscreen_engine_logs_and_returns_false() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let camera = test_camera();
+
+        assert!(!engine.render(&camera));
     }
 }

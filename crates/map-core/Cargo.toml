@@ -22,3 +22,6 @@ ureq.workspace = true
 # format mvt-reader decodes (its own generated protobuf types are crate-private, so
 # this mirrors the relevant subset of vector_tile.proto locally).
 prost.workspace = true
+# Only for render::offscreen_tests: blocks on Engine::new_offscreen's async
+# device request from a plain #[test] fn.
+pollster.workspace = true
