@@ -14,7 +14,7 @@ use core::ffi::c_char;
 
 use glam::DVec2;
 
-use map_core::camera::{Camera, Viewport};
+use map_core::camera::{Camera, Viewport, lng_lat_to_world};
 use map_core::inertia::Inertia;
 use map_core::input::TouchController;
 use map_core::render::Engine;
@@ -232,6 +232,73 @@ pub unsafe extern "C" fn map_set_tile_source(
     })
 }
 
+/// Batch-projects lng/lat pairs to screen positions (logical px) at the
+/// camera's current pose, for a Flutter marker overlay.
+///
+/// `lng_lat` and `out` are each `2*count` contiguous f64s, flat pairs:
+/// `[lng0, lat0, lng1, lat1, ...]` in, `[x0, y0, x1, y1, ...]` out. Output is
+/// logical px -- no dpr math, the camera is already logical-native. A point
+/// behind the camera (`world_to_screen` returning `None`, reachable at high
+/// pitch) writes `(f64::NAN, f64::NAN)` for that pair.
+///
+/// Per-element coordinate validation is deliberately skipped (hot path: a
+/// NaN lng/lat propagates through to a NaN world point to a `None`
+/// projection, i.e. NaN out, on its own).
+///
+/// # Safety
+/// `engine` must be null or a pointer previously returned by an init fn and
+/// not yet passed to `map_destroy`. `lng_lat` must be non-null and readable
+/// for `2*count` f64s; `out` must be non-null and writable for `2*count`
+/// f64s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn map_project_points(
+    engine: *mut MapEngine,
+    lng_lat: *const f64,
+    count: i32,
+    out: *mut f64,
+) -> i32 {
+    error::ffi_guard(|| {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return error::MapStatus::NullPointer.fail("map_project_points: null engine pointer");
+        };
+
+        if lng_lat.is_null() {
+            return MapStatus::InvalidArgument.fail("map_project_points: null lng_lat pointer");
+        }
+        if out.is_null() {
+            return MapStatus::InvalidArgument.fail("map_project_points: null out pointer");
+        }
+        if count < 0 {
+            return MapStatus::InvalidArgument.fail("map_project_points: negative count");
+        }
+        if count == 0 {
+            return MapStatus::Ok as i32;
+        }
+
+        let count = count as usize;
+        // Safety: the caller contract in `# Safety` guarantees `2*count`
+        // contiguous, valid f64s behind each pointer.
+        let lng_lat_in = unsafe { std::slice::from_raw_parts(lng_lat, count * 2) };
+        let out_slice = unsafe { std::slice::from_raw_parts_mut(out, count * 2) };
+
+        for i in 0..count {
+            let world = lng_lat_to_world(lng_lat_in[i * 2], lng_lat_in[i * 2 + 1]);
+            match e.camera.world_to_screen(world) {
+                Some(p) => {
+                    out_slice[i * 2] = p.x;
+                    out_slice[i * 2 + 1] = p.y;
+                }
+                None => {
+                    out_slice[i * 2] = f64::NAN;
+                    out_slice[i * 2 + 1] = f64::NAN;
+                }
+            }
+        }
+
+        MapStatus::Ok as i32
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,6 +315,23 @@ mod tests {
         unsafe {
             let msg = CStr::from_ptr(error::map_last_error());
             assert_eq!(msg.to_str().unwrap(), "map_touch: null engine pointer");
+        }
+    }
+
+    #[test]
+    fn project_points_null_engine_fails() {
+        let lng_lat = [0.0_f64, 0.0];
+        let mut out = [0.0_f64; 2];
+        let status = unsafe {
+            map_project_points(std::ptr::null_mut(), lng_lat.as_ptr(), 1, out.as_mut_ptr())
+        };
+        assert_eq!(status, error::MapStatus::NullPointer as i32);
+        unsafe {
+            let msg = CStr::from_ptr(error::map_last_error());
+            assert_eq!(
+                msg.to_str().unwrap(),
+                "map_project_points: null engine pointer"
+            );
         }
     }
 
