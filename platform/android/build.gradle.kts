@@ -1,8 +1,7 @@
 import java.io.File
 
 plugins {
-    // AGP 9 has Kotlin support built in; a separate Kotlin plugin is rejected outright.
-    id("com.android.library") version "9.0.1"
+    id("com.android.library") 
 }
 
 repositories {

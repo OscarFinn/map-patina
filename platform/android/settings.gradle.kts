@@ -1,4 +1,7 @@
 pluginManagement {
+    plugins { 
+        id("com.android.library") version "9.0.1" 
+    }
     repositories {
         google()
         mavenCentral()
@@ -6,4 +9,4 @@ pluginManagement {
     }
 }
 
-rootProject.name = "map-android"
+rootProject.name = "map-patina-android"
