@@ -9,6 +9,7 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 [dependencies]
 map-core.workspace = true
 log.workspace = true
+glam.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { workspace = true }

@@ -12,8 +12,11 @@ use std::time::Instant;
 
 use core::ffi::c_char;
 
+use glam::DVec2;
+
 use map_core::camera::{Camera, Viewport};
 use map_core::inertia::Inertia;
+use map_core::input::TouchController;
 use map_core::render::Engine;
 use map_core::tiles::HttpTileSource;
 
@@ -30,7 +33,12 @@ pub struct MapEngine {
     engine: Engine,
     camera: Camera,
     inertia: Inertia,
+    touch: TouchController,
     last_tick: Option<Instant>,
+    // Harness's single monotonic timebase: touch timestamps are
+    // `clock_zero.elapsed()` seconds. Rust monotonic only, never mixed with
+    // Dart-side time (locked).
+    clock_zero: Instant,
     dpr: f64,
     #[cfg(target_os = "android")]
     native_window: ndk::native_window::NativeWindow,
@@ -54,10 +62,11 @@ pub unsafe extern "C" fn map_destroy(engine: *mut MapEngine) {
     });
 }
 
-/// Renders one frame with the current camera pose.
-/// Returns 1 if the engine wants another frame (content still loading/animating),
-/// 0 when idle — the Dart ticker uses this to stop scheduling frames — or a
-/// negative status code on failure.
+/// Renders one frame with the current camera pose, after ticking any active
+/// inertia fling forward by the harness clock's elapsed dt.
+/// Returns 1 if the engine is visible or animating (content still loading, or
+/// a fling still decaying), 0 when idle — the Dart ticker uses this to stop
+/// scheduling frames — or a negative status code on failure.
 ///
 /// # Safety
 /// `engine` must be null or a pointer previously returned by an init fn and
@@ -68,7 +77,70 @@ pub unsafe extern "C" fn map_render(engine: *mut MapEngine) -> i32 {
         let Some(e) = (unsafe { engine.as_mut() }) else {
             return error::MapStatus::NullPointer.fail("map_render: null engine pointer");
         };
-        if e.engine.render(&e.camera) { 1 } else { 0 }
+
+        let now = Instant::now();
+        let dt = e
+            .last_tick
+            .map_or(0.0, |last| now.duration_since(last).as_secs_f64());
+        e.last_tick = Some(now);
+
+        let flinging = e.inertia.tick(&mut e.camera, dt);
+
+        if e.engine.render(&e.camera) || flinging {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+/// Forwards one touch event (logical px) to the gesture controller, stamped
+/// with `t` from the harness clock (`clock_zero.elapsed()`).
+/// Phases: 0=down 1=move 2=up 3=cancel; any other value -> InvalidArgument.
+/// x/y pass straight through to the camera — no dpr math (locked; the camera
+/// is logical-native). up/cancel ignore x/y (accepted and discarded so the C
+/// signature stays uniform across phases).
+///
+/// # Safety
+/// `engine` must be null or a pointer previously returned by an init fn and
+/// not yet passed to `map_destroy`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn map_touch(
+    engine: *mut MapEngine,
+    id: i64,
+    phase: i32,
+    x: f64,
+    y: f64,
+) -> i32 {
+    error::ffi_guard(|| {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return error::MapStatus::NullPointer.fail("map_touch: null engine pointer");
+        };
+
+        if !(0..=3).contains(&phase) {
+            let msg = format!("map_touch: invalid phase {phase}");
+            return MapStatus::InvalidArgument.fail(&msg);
+        }
+
+        if !x.is_finite() || !y.is_finite() {
+            return MapStatus::InvalidArgument.fail("map_touch: non-finite x/y");
+        }
+
+        let t = e.clock_zero.elapsed().as_secs_f64();
+        let pos = DVec2::new(x, y);
+
+        match phase {
+            0 => e
+                .touch
+                .touch_down(id, pos, t, &mut e.camera, &mut e.inertia),
+            1 => e
+                .touch
+                .touch_move(id, pos, t, &mut e.camera, &mut e.inertia),
+            2 => e.touch.touch_up(id, t, &mut e.camera, &mut e.inertia),
+            _ => e.touch.touch_cancel(id, t, &mut e.camera, &mut e.inertia),
+        }
+
+        MapStatus::Ok as i32
     })
 }
 
@@ -167,6 +239,16 @@ mod tests {
     #[test]
     fn destroy_null_is_a_no_op() {
         unsafe { map_destroy(std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn touch_null_engine_fails() {
+        let status = unsafe { map_touch(std::ptr::null_mut(), 1, 0, 0.0, 0.0) };
+        assert_eq!(status, error::MapStatus::NullPointer as i32);
+        unsafe {
+            let msg = CStr::from_ptr(error::map_last_error());
+            assert_eq!(msg.to_str().unwrap(), "map_touch: null engine pointer");
+        }
     }
 
     #[test]
