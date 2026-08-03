@@ -95,7 +95,7 @@ pub unsafe extern "C" fn map_resize(
 #[cfg(target_os = "android")]
 static LOG_INIT: std::sync::Once = std::sync::Once::new();
 
-/// Installs the logcat backend for the log facade. 
+/// Installs the logcat backend for the log facade.
 /// Once-guarded: nativeInit runs again on surface recreate.
 #[cfg(target_os = "android")]
 fn init_logging() {
