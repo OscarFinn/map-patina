@@ -7,7 +7,9 @@ import 'dart:async';
 // dart:ffi's Size (its size_t-representing native type) collides with
 // dart:ui's Size (via widgets.dart) -- this file only ever needs the latter.
 import 'dart:ffi' hide Size;
+import 'dart:typed_data' show Float64List;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -21,7 +23,12 @@ const String _lifecycleChannelName = 'patina-map/lifecycle';
 /// Hosts a [Texture] once the host platform has handed back a texture id;
 /// an empty box before that (first-frame gap only).
 class MapPatina extends StatefulWidget {
-  const MapPatina({super.key, required this.cacheDir, required this.apiKey});
+  const MapPatina({
+    super.key,
+    required this.cacheDir,
+    required this.apiKey,
+    this.markerPoints,
+  });
 
   /// Tile cache directory -- resolved and owned by the host app.
   final String cacheDir;
@@ -29,11 +36,18 @@ class MapPatina extends StatefulWidget {
   /// Tile provider API key -- owned by the host app, never hardcoded here.
   final String apiKey;
 
+  /// lng/lat pairs to project every tick, flat `[lng0, lat0, lng1, lat1,
+  /// ...]`. Null or empty -- feature off, zero overhead. See
+  /// [MapPatinaState.projections] for the projected result.
+  final Float64List? markerPoints;
+
   @override
-  State<MapPatina> createState() => _MapPatinaState();
+  MapPatinaState createState() => MapPatinaState();
 }
 
-class _MapPatinaState extends State<MapPatina>
+/// Public so the host can reach [projections] via a `GlobalKey<MapPatinaState>`
+/// -- the widget itself takes no controller/callback param for this.
+class MapPatinaState extends State<MapPatina>
     with SingleTickerProviderStateMixin {
   late final MethodChannel _channel;
   Ticker? _ticker;
@@ -51,6 +65,24 @@ class _MapPatinaState extends State<MapPatina>
   // (status >= 0) clears it. A second consecutive failure stops for good.
   bool _recreatePending = false;
 
+  final MarkerProjectionBuffers _markerBuffers = MarkerProjectionBuffers();
+
+  // Two-slot delay buffer: ping-ponged each tick so the notifier can publish
+  // the PREVIOUS tick's write without allocating a new list once both slots
+  // have grown to the marker count (see _projectMarkers).
+  Float64List? _slotA;
+  Float64List? _slotB;
+  bool _writeToA = true;
+
+  final ValueNotifier<Float64List?> _projections = ValueNotifier<Float64List?>(
+    null,
+  );
+
+  /// Previous tick's projected marker points, flat x/y pairs in logical px
+  /// (NaN pair = behind camera). Null while there's no previous tick yet
+  /// (fresh engine) or [MapPatina.markerPoints] is off.
+  ValueListenable<Float64List?> get projections => _projections;
+
   @override
   void initState() {
     super.initState();
@@ -65,7 +97,10 @@ class _MapPatinaState extends State<MapPatina>
   Future<void> _onLifecycleCall(MethodCall call) async {
     switch (call.method) {
       case 'engineCreated':
-        // Fires again after surface recreation, same textureId reused.
+        // Fires again after surface recreation, same textureId reused. Reset
+        // the delay buffer -- stale projections from the dead engine must
+        // never publish against the fresh one's pose.
+        _resetProjections();
         final args = (call.arguments as Map).cast<String, Object?>();
         final enginePtr = args['enginePtr']! as int;
         _enginePtr = enginePtr;
@@ -77,7 +112,15 @@ class _MapPatinaState extends State<MapPatina>
         // returning -- Kotlin frees the native engine on this reply.
         _stopTicker();
         _enginePtr = null;
+        _resetProjections();
     }
+  }
+
+  void _resetProjections() {
+    _projections.value = null;
+    _slotA = null;
+    _slotB = null;
+    _writeToA = true;
   }
 
   void _startTicker() {
@@ -114,6 +157,11 @@ class _MapPatinaState extends State<MapPatina>
     final status = MapBindings.instance.mapRender(engine);
     if (status >= 0) {
       _recreatePending = false;
+      // Same synchronous tick, immediately after map_render -- the
+      // frame-sync lock: render and projection see the exact same pose,
+      // since Dart's single-threaded callback ordering guarantees no
+      // map_touch call can land in between.
+      _projectMarkers(engine);
       if (status == 1) return;
       _stopTicker();
       return;
@@ -123,9 +171,44 @@ class _MapPatinaState extends State<MapPatina>
     );
     _stopTicker();
     _enginePtr = null;
+    _resetProjections(); // the engine is poisoned -- nothing more to publish
     if (_recreatePending) return; // second consecutive failure: stop for good
     _recreatePending = true;
     unawaited(_channel.invokeMethod('recreateEngine'));
+  }
+
+  // Android publishes the PREVIOUS tick's projections: the compositor's
+  // queued external texture shows the previous tick's map frame, so
+  // previous-tick marker positions are the ones that actually line up with
+  // what's on screen (the delay is the mechanism, not a workaround).
+  // iOS SEAM (point 7): its texture path has no queue stage, so it wants
+  // CURRENT-tick projections instead -- swap the ping-pong publish below
+  // for `target` there; nothing else in this method changes.
+  void _projectMarkers(Pointer<Void> engine) {
+    final points = widget.markerPoints;
+    if (points == null || points.isEmpty) {
+      _resetProjections();
+      return;
+    }
+
+    _markerBuffers.project(engine, points);
+    final source = _markerBuffers.output(); // reused native-backed view
+
+    final writeToA = _writeToA;
+    Float64List target;
+    if (writeToA) {
+      target = (_slotA?.length == source.length)
+          ? _slotA!
+          : (_slotA = Float64List(source.length));
+    } else {
+      target = (_slotB?.length == source.length)
+          ? _slotB!
+          : (_slotB = Float64List(source.length));
+    }
+    target.setAll(0, source); // copy out before the buffer's next overwrite
+
+    _projections.value = writeToA ? _slotB : _slotA;
+    _writeToA = !writeToA;
   }
 
   // Hot path: raw pointer events cross straight to Rust via dart:ffi's
@@ -203,6 +286,8 @@ class _MapPatinaState extends State<MapPatina>
     _stopTicker();
     unawaited(_channel.invokeMethod('dispose'));
     _channel.setMethodCallHandler(null);
+    _markerBuffers.dispose();
+    _projections.dispose();
     super.dispose();
   }
 

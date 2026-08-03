@@ -4,6 +4,7 @@ library;
 
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:typed_data' show Float64List;
 
 import 'package:ffi/ffi.dart' show Utf8, Utf8Pointer, StringUtf8Pointer, malloc;
 
@@ -70,6 +71,21 @@ typedef _MapSetTileSourceDart =
       Pointer<Utf8> apiKey,
     );
 
+typedef _MapProjectPointsNative =
+    Int32 Function(
+      Pointer<Void> engine,
+      Pointer<Double> lngLat,
+      Int32 count,
+      Pointer<Double> out,
+    );
+typedef _MapProjectPointsDart =
+    int Function(
+      Pointer<Void> engine,
+      Pointer<Double> lngLat,
+      int count,
+      Pointer<Double> out,
+    );
+
 /// Hand-written bindings for the map engine's C ABI.
 /// Loads `libmap_ffi.so` (already resident via Kotlin's `System.loadLibrary`
 /// on Android; `open` just resolves symbols in that image). iOS links the
@@ -95,6 +111,9 @@ class MapBindings {
           .asFunction(),
       _mapTouch = lib
           .lookup<NativeFunction<_MapTouchNative>>('map_touch')
+          .asFunction(),
+      _mapProjectPoints = lib
+          .lookup<NativeFunction<_MapProjectPointsNative>>('map_project_points')
           .asFunction();
 
   static final MapBindings instance = MapBindings._(_openLibrary());
@@ -112,6 +131,7 @@ class MapBindings {
   final _MapLastErrorDart _mapLastError;
   final _MapSetTileSourceDart _mapSetTileSource;
   final _MapTouchDart _mapTouch;
+  final _MapProjectPointsDart _mapProjectPoints;
 
   int mapRender(Pointer<Void> engine) => _mapRender(engine);
 
@@ -139,4 +159,83 @@ class MapBindings {
 
   int mapTouch(Pointer<Void> engine, int id, int phase, double x, double y) =>
       _mapTouch(engine, id, phase, x, y);
+
+  int mapProjectPoints(
+    Pointer<Void> engine,
+    Pointer<Double> lngLat,
+    int count,
+    Pointer<Double> out,
+  ) => _mapProjectPoints(engine, lngLat, count, out);
+}
+
+/// Reusable native buffers for batched `map_project_points` calls: owns a
+/// malloc'd input and output array sized to the largest point count seen so
+/// far, grown geometrically (never shrunk) so a per-tick projection
+/// allocates nothing once warm.
+///
+/// Buffer-reuse contract (chosen over returning a fresh copy per call): [output]
+/// is a zero-copy VIEW over the reused native buffer -- satisfies "no
+/// allocation on the hot path, either side" literally, but means the values
+/// are only valid until the next [project] call overwrites them in place.
+/// Callers needing values across ticks (e.g. a delay buffer) must copy them
+/// out before calling [project] again.
+class MarkerProjectionBuffers {
+  int _capacityPoints = 0;
+  int _lastCount = 0;
+  Pointer<Double>? _lngLatBuf;
+  Pointer<Double>? _outBuf;
+
+  void _ensureCapacity(int count) {
+    if (count <= _capacityPoints) return;
+    var newCapacity = _capacityPoints == 0 ? 1 : _capacityPoints;
+    while (newCapacity < count) {
+      newCapacity *= 2;
+    }
+    _freeBuffers();
+    _lngLatBuf = malloc<Double>(newCapacity * 2);
+    _outBuf = malloc<Double>(newCapacity * 2);
+    _capacityPoints = newCapacity;
+  }
+
+  /// Projects `lngLat` (flat lng/lat pairs) through `engine`, growing the
+  /// native buffers first if `lngLat` exceeds the current capacity. Returns
+  /// `map_project_points`'s status; see [output] for the projected points.
+  int project(Pointer<Void> engine, Float64List lngLat) {
+    final count = lngLat.length ~/ 2;
+    if (count == 0) {
+      _lastCount = 0;
+      return MapStatus.ok;
+    }
+    _ensureCapacity(count);
+    _lngLatBuf!.asTypedList(count * 2).setAll(0, lngLat);
+    _lastCount = count;
+    return MapBindings.instance.mapProjectPoints(
+      engine,
+      _lngLatBuf!,
+      count,
+      _outBuf!,
+    );
+  }
+
+  /// The most recent [project] call's output, flat x/y pairs in logical px.
+  /// A view over the reused native buffer -- see this class's doc. Empty if
+  /// the last [project] call had zero points (or none has run yet).
+  Float64List output() =>
+      _lastCount == 0 ? Float64List(0) : _outBuf!.asTypedList(_lastCount * 2);
+
+  void _freeBuffers() {
+    final lngLat = _lngLatBuf;
+    final out = _outBuf;
+    if (lngLat != null) malloc.free(lngLat);
+    if (out != null) malloc.free(out);
+    _lngLatBuf = null;
+    _outBuf = null;
+  }
+
+  /// Releases the native buffers. Call once, when the owner is torn down.
+  void dispose() {
+    _freeBuffers();
+    _capacityPoints = 0;
+    _lastCount = 0;
+  }
 }
