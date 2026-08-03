@@ -1,6 +1,6 @@
 //! Android surface plumbing and JNI entry points.
 //!
-//! Symbol names are JNI's mangling of `com.patina.map.PatinaMap`'s native
+//! Symbol names are JNI's mangling of `com.patina.map.MapJni`'s native
 //! methods: renaming that Kotlin class or package breaks the binding at first
 //! call (`UnsatisfiedLinkError`), and underscores anywhere in it would change
 //! the mangling — keep both underscore-free and in sync with these symbols.
@@ -46,7 +46,7 @@ fn engine_from_native_window_ptr(window_ptr: NonNull<c_void>, width: u32, height
 /// moment. Returns the boxed engine as a `jlong` handle; 0 on any failure,
 /// with detail in `map_last_error`.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_patina_map_PatinaMap_nativeInit<'local>(
+pub extern "system" fn Java_com_patina_map_MapJni_nativeInit<'local>(
     env: JNIEnv<'local>,
     _this: JObject<'local>,
     surface: JObject<'local>,
@@ -95,7 +95,7 @@ pub extern "system" fn Java_com_patina_map_PatinaMap_nativeInit<'local>(
 
 /// JNI wrapper for Kotlin's resize callback: thin delegation to `map_resize`.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_patina_map_PatinaMap_nativeResize<'local>(
+pub extern "system" fn Java_com_patina_map_MapJni_nativeResize<'local>(
     _env: JNIEnv<'local>,
     _this: JObject<'local>,
     engine_ptr: jlong,
@@ -116,7 +116,7 @@ pub extern "system" fn Java_com_patina_map_PatinaMap_nativeResize<'local>(
 /// JNI wrapper for Kotlin's teardown: thin delegation to `map_destroy`.
 /// Kotlin must stop rendering before this — the surface dies with the engine.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_patina_map_PatinaMap_nativeDestroy<'local>(
+pub extern "system" fn Java_com_patina_map_MapJni_nativeDestroy<'local>(
     _env: JNIEnv<'local>,
     _this: JObject<'local>,
     engine_ptr: jlong,
