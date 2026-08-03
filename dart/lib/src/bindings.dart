@@ -17,6 +17,16 @@ abstract final class MapStatus {
   static const int invalidArgument = -3;
 }
 
+/// Touch event phases for [MapBindings.mapTouch].
+/// Mirror of `map_touch`'s phase contract in map-ffi/src/lib.rs -- kept in
+/// sync with it by hand.
+abstract final class TouchPhase {
+  static const int down = 0;
+  static const int move = 1;
+  static const int up = 2;
+  static const int cancel = 3;
+}
+
 typedef _MapRenderNative = Int32 Function(Pointer<Void> engine);
 typedef _MapRenderDart = int Function(Pointer<Void> engine);
 
@@ -35,6 +45,17 @@ typedef _MapDestroyDart = void Function(Pointer<Void> engine);
 
 typedef _MapLastErrorNative = Pointer<Utf8> Function();
 typedef _MapLastErrorDart = Pointer<Utf8> Function();
+
+typedef _MapTouchNative =
+    Int32 Function(
+      Pointer<Void> engine,
+      Int64 id,
+      Int32 phase,
+      Double x,
+      Double y,
+    );
+typedef _MapTouchDart =
+    int Function(Pointer<Void> engine, int id, int phase, double x, double y);
 
 typedef _MapSetTileSourceNative =
     Int32 Function(
@@ -71,6 +92,9 @@ class MapBindings {
           .lookup<NativeFunction<_MapSetTileSourceNative>>(
             'map_set_tile_source',
           )
+          .asFunction(),
+      _mapTouch = lib
+          .lookup<NativeFunction<_MapTouchNative>>('map_touch')
           .asFunction();
 
   static final MapBindings instance = MapBindings._(_openLibrary());
@@ -87,6 +111,7 @@ class MapBindings {
   final _MapDestroyDart _mapDestroy;
   final _MapLastErrorDart _mapLastError;
   final _MapSetTileSourceDart _mapSetTileSource;
+  final _MapTouchDart _mapTouch;
 
   int mapRender(Pointer<Void> engine) => _mapRender(engine);
 
@@ -111,4 +136,7 @@ class MapBindings {
       malloc.free(apiKeyPtr);
     }
   }
+
+  int mapTouch(Pointer<Void> engine, int id, int phase, double x, double y) =>
+      _mapTouch(engine, id, phase, x, y);
 }

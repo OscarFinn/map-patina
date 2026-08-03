@@ -124,6 +124,48 @@ class _MapPatinaState extends State<MapPatina>
     unawaited(_channel.invokeMethod('recreateEngine'));
   }
 
+  // Hot path: raw pointer events cross straight to Rust via dart:ffi's
+  // map_touch (see build()'s Listener) -- map-core::input::TouchController
+  // owns all gesture recognition, Dart just forwards id/phase/position.
+  // event.localPosition is logical px, already widget-local (the Listener
+  // sits directly above the Texture, no ancestor transform) -- matches the
+  // camera's logical-native pass-through (locked; no dpr conversion here).
+  void _sendTouch(int phase, PointerEvent event) {
+    final address = _enginePtr;
+    if (address == null) return; // no queueing while the engine is absent
+    final engine = Pointer<Void>.fromAddress(address);
+    final status = MapBindings.instance.mapTouch(
+      engine,
+      event.pointer,
+      phase,
+      event.localPosition.dx,
+      event.localPosition.dy,
+    );
+    if (status != MapStatus.ok) {
+      debugPrint(
+        'MapPatina: map_touch failed: ${MapBindings.instance.lastError()}',
+      );
+    }
+  }
+
+  void _onPointerDown(PointerDownEvent event) {
+    // Third restart path alongside engineCreated and resize (see
+    // _maybeSendSetSize) -- a touch on an idle, engine-live map must wake
+    // the ticker back up.
+    if (_enginePtr != null && _ticker == null) {
+      _startTicker();
+    }
+    _sendTouch(TouchPhase.down, event);
+  }
+
+  void _onPointerMove(PointerMoveEvent event) =>
+      _sendTouch(TouchPhase.move, event);
+
+  void _onPointerUp(PointerUpEvent event) => _sendTouch(TouchPhase.up, event);
+
+  void _onPointerCancel(PointerCancelEvent event) =>
+      _sendTouch(TouchPhase.cancel, event);
+
   void _maybeSendSetSize(BuildContext context, Size logicalSize) {
     final dpr = MediaQuery.devicePixelRatioOf(context);
     final width = (logicalSize.width * dpr).round();
@@ -144,8 +186,9 @@ class _MapPatinaState extends State<MapPatina>
         'dpr': dpr,
       }),
     );
-    // A stopped ticker restarts only via engineCreated or a resize; tiles
-    // landing while idle do not wake it.
+    // A stopped ticker restarts only via engineCreated, a resize, or a
+    // pointer-down (see _onPointerDown); tiles landing while idle do not
+    // wake it.
     if (_enginePtr != null && _ticker == null) {
       _startTicker();
     }
@@ -161,14 +204,20 @@ class _MapPatinaState extends State<MapPatina>
 
   @override
   Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        _maybeSendSetSize(context, constraints.biggest);
-        final textureId = _textureId;
-        return textureId == null
-            ? const SizedBox.expand()
-            : Texture(textureId: textureId);
-      },
+    return Listener(
+      onPointerDown: _onPointerDown,
+      onPointerMove: _onPointerMove,
+      onPointerUp: _onPointerUp,
+      onPointerCancel: _onPointerCancel,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          _maybeSendSetSize(context, constraints.biggest);
+          final textureId = _textureId;
+          return textureId == null
+              ? const SizedBox.expand()
+              : Texture(textureId: textureId);
+        },
+      ),
     );
   }
 }
