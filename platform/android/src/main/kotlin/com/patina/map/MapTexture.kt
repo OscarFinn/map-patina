@@ -1,0 +1,146 @@
+package com.patina.map
+
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import io.flutter.plugin.common.BinaryMessenger
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import io.flutter.view.TextureRegistry
+
+/**
+ * Host object owning the map's SurfaceProducer, engine handle, and lifecycle channel.
+ * Not a view — Dart displays the producer's texture id itself via a `Texture` widget.
+ * Every JNI call runs on the Android main thread; producer callbacks are marshalled
+ * there if they don't already land on it (see [runOnMain]).
+ */
+class MapTexture(
+    private val textureRegistry: TextureRegistry,
+    messenger: BinaryMessenger,
+) : MethodChannel.MethodCallHandler, TextureRegistry.SurfaceProducer.Callback {
+
+    private val channel = MethodChannel(messenger, "patina-map/lifecycle")
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var producer: TextureRegistry.SurfaceProducer? = null
+
+    /** 0 = no engine yet. Only touched on the main thread (channel + producer callbacks). */
+    private var enginePtr: Long = 0
+
+    // Remembered so onSurfaceAvailable can re-init without Dart resending setSize.
+    private var width: Int = 0
+    private var height: Int = 0
+    private var dpr: Double = 0.0
+
+    init {
+        channel.setMethodCallHandler(this)
+    }
+
+    // Runs the block on the Android main thread, hopping there first if called from elsewhere.
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
+    override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        // Android main thread: Flutter's MethodChannel contract dispatches handlers there.
+        when (call.method) {
+            "setSize" -> {
+                @Suppress("UNCHECKED_CAST")
+                val args = call.arguments as Map<String, Any>
+                val w = (args["width"] as Number).toInt()
+                val h = (args["height"] as Number).toInt()
+                val d = (args["dpr"] as Number).toDouble()
+                setSize(w, h, d)
+                result.success(null)
+            }
+            "dispose" -> {
+                dispose()
+                result.success(null)
+            }
+            else -> result.notImplemented()
+        }
+    }
+
+    private fun setSize(width: Int, height: Int, dpr: Double) {
+        if (width <= 0 || height <= 0) return
+        this.width = width
+        this.height = height
+        this.dpr = dpr
+
+        val producer = this.producer ?: createProducer()
+        producer.setSize(width, height)
+
+        if (enginePtr == 0L) {
+            initEngine(producer)
+        } else {
+            // Android main thread: guaranteed by the MethodChannel dispatch above.
+            MapJni.nativeResize(enginePtr, width, height, dpr)
+        }
+    }
+
+    private fun createProducer(): TextureRegistry.SurfaceProducer {
+        // Manual lifecycle (the no-arg overload): appropriate for external textures per
+        // TextureRegistry's own doc — the surface survives a background/foreground cycle.
+        val p = textureRegistry.createSurfaceProducer()
+        p.setCallback(this)
+        producer = p
+        return p
+    }
+
+    private fun initEngine(producer: TextureRegistry.SurfaceProducer) {
+        // Android main thread: guaranteed by the caller (setSize or runOnMain below).
+        val ptr = MapJni.nativeInit(producer.surface, width, height, dpr)
+        if (ptr == 0L) {
+            Log.e(TAG, "nativeInit failed (returned null engine pointer)")
+            return
+        }
+        enginePtr = ptr
+        // One-time cold-path handoff: Dart drives every frame/gesture itself from here via dart:ffi.
+        channel.invokeMethod("engineCreated", mapOf("enginePtr" to ptr, "textureId" to producer.id()))
+    }
+
+    // TextureRegistry.SurfaceProducer.Callback
+
+    override fun onSurfaceAvailable() {
+        runOnMain {
+            // Producer callback; marshalled to the main thread above so nativeInit below
+            // obeys the JNI single-thread contract even if this callback fires elsewhere.
+            if (enginePtr != 0L || width <= 0 || height <= 0) return@runOnMain
+            val producer = this.producer ?: return@runOnMain
+            initEngine(producer)
+        }
+    }
+
+    override fun onSurfaceCleanup() {
+        runOnMain {
+            // Producer callback; marshalled to the main thread above so nativeDestroy below
+            // obeys the JNI single-thread contract even if this callback fires elsewhere.
+            val ptr = enginePtr
+            if (ptr == 0L) return@runOnMain
+            channel.invokeMethod("surfaceDestroyed", null)
+            MapJni.nativeDestroy(ptr)
+            enginePtr = 0
+        }
+    }
+
+    /** Releases the engine and the producer/texture-registry entry for good (app teardown). */
+    fun dispose() {
+        if (enginePtr != 0L) {
+            // Android main thread: dispose only runs from the channel handler or direct
+            // host-side teardown calls, both already on the main thread.
+            MapJni.nativeDestroy(enginePtr)
+            enginePtr = 0
+        }
+        producer?.release()
+        producer = null
+        channel.setMethodCallHandler(null)
+    }
+
+    companion object {
+        private const val TAG = "MapTexture"
+    }
+}
