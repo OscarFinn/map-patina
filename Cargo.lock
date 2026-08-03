@@ -1131,6 +1131,7 @@ dependencies = [
  "log",
  "lyon",
  "mvt-reader",
+ "pollster",
  "prost",
  "ureq",
  "wgpu",
@@ -1153,11 +1154,16 @@ name = "map-ffi"
 version = "0.1.0"
 dependencies = [
  "android_logger",
+ "env_logger",
  "glam",
  "jni 0.21.1",
  "log",
  "map-core",
  "ndk",
+ "objc2 0.6.4",
+ "objc2-foundation 0.3.2",
+ "objc2-io-surface",
+ "objc2-metal 0.3.2",
  "pollster",
  "raw-window-handle",
  "wgpu",
@@ -1450,6 +1456,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3e0adef53c21f888deb4fa59fc59f7eb17404926ee8a6f59f5df0fd7f9f3272"
 dependencies = [
  "bitflags 2.13.1",
+ "block2 0.6.2",
+ "libc",
  "objc2 0.6.4",
  "objc2-core-foundation",
 ]
@@ -1461,8 +1469,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "180788110936d59bab6bd83b6060ffdfffb3b922ba1396b312ae795e1de9d81d"
 dependencies = [
  "bitflags 2.13.1",
+ "libc",
  "objc2 0.6.4",
  "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -1499,6 +1509,7 @@ dependencies = [
  "block2 0.6.2",
  "objc2 0.6.4",
  "objc2-foundation 0.3.2",
+ "objc2-io-surface",
 ]
 
 [[package]]

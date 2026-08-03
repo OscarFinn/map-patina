@@ -15,6 +15,18 @@ glam.workspace = true
 jni = { workspace = true }
 ndk = { workspace = true }
 raw-window-handle = { workspace = true }
-wgpu = { workspace = true }       
-pollster = { workspace = true } 
+wgpu = { workspace = true }
+pollster = { workspace = true }
 android_logger = { workspace = true }
+
+# iOS has no logcat analogue built into the platform; env_logger writes to
+# stderr (Xcode's console when attached, `simctl launch --console-pty`
+# headless) — same choice the spike made, no new logging crate needed.
+[target.'cfg(target_os = "ios")'.dependencies]
+wgpu = { workspace = true }
+pollster = { workspace = true }
+env_logger = { workspace = true }
+objc2 = { workspace = true }
+objc2-foundation = { workspace = true }
+objc2-io-surface = { workspace = true }
+objc2-metal = { workspace = true }

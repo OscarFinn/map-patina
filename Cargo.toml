@@ -33,6 +33,27 @@ winit = "0.30.13"
 pollster = "1.0.1"
 env_logger = "0.11.11"
 
+# iOS external-texture route (job 8 point 7): imports Swift-owned
+# IOSurface-backed CVPixelBuffers as MTLTextures for wgpu's hal import path.
+# Pinned to the exact versions wgpu-hal 30's own (internal) objc2-metal
+# dependency uses (see wgpu-hal-30.0.0/Cargo.toml) — Cargo unifies features
+# across a single (crate, version) build, so enabling "objc2-io-surface"
+# here also unlocks `newTextureWithDescriptor:iosurface:plane:` inside
+# wgpu-hal's own compilation of the same crate.
+objc2 = "0.6.3"
+objc2-foundation = "0.3.2"
+objc2-io-surface = "0.3.2"
+objc2-metal = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "MTLAllocation",
+    "MTLDevice",
+    "MTLPixelFormat",
+    "MTLResource",
+    "MTLTexture",
+    "MTLTypes",
+    "objc2-io-surface",
+] }
+
 # Version pinned to what mvt-reader itself resolves so cargo doesn't need two
 # prost versions.
 prost = "0.13"

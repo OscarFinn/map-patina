@@ -6,6 +6,8 @@ mod error;
 
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(target_os = "ios")]
+mod ios;
 
 use std::ffi::CStr;
 use std::time::Instant;
@@ -42,6 +44,56 @@ pub struct MapEngine {
     dpr: f64,
     #[cfg(target_os = "android")]
     native_window: ndk::native_window::NativeWindow,
+    // iOS external-texture route only (job 8 point 7): the callback
+    // `map_render` invokes after a successful offscreen render, with the
+    // buffer index just rendered, plus the opaque context Swift's
+    // `Unmanaged` recovers `self` from. `None`/null until
+    // `map_set_frame_ready_callback` is called.
+    #[cfg(target_os = "ios")]
+    frame_ready_cb: Option<extern "C" fn(*mut std::ffi::c_void, i32)>,
+    #[cfg(target_os = "ios")]
+    frame_ready_ctx: *mut std::ffi::c_void,
+}
+
+impl MapEngine {
+    /// Ticks the harness clock/inertia, then renders one frame — the
+    /// offscreen route (iOS external-texture) or the surface route,
+    /// whichever this engine was built for — and, on the offscreen route,
+    /// fires the registered frame-ready callback with the rendered buffer
+    /// index. Returns whether the caller should keep scheduling frames
+    /// (rendered-and-visible, or still flinging).
+    fn render_and_notify(&mut self) -> bool {
+        let now = Instant::now();
+        let dt = self
+            .last_tick
+            .map_or(0.0, |last| now.duration_since(last).as_secs_f64());
+        self.last_tick = Some(now);
+
+        let flinging = self.inertia.tick(&mut self.camera, dt);
+
+        let rendered = if self.engine.is_offscreen() {
+            match self.engine.render_offscreen(&self.camera) {
+                Some(index) => {
+                    self.notify_frame_ready(index);
+                    true
+                }
+                None => false,
+            }
+        } else {
+            self.engine.render(&self.camera)
+        };
+
+        rendered || flinging
+    }
+
+    #[cfg(target_os = "ios")]
+    fn notify_frame_ready(&self, index: usize) {
+        if let Some(cb) = self.frame_ready_cb {
+            cb(self.frame_ready_ctx, index as i32);
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    fn notify_frame_ready(&self, _index: usize) {}
 }
 
 /// Destroys a `MapEngine`, releasing everything it owns. Null is a no-op
@@ -78,19 +130,7 @@ pub unsafe extern "C" fn map_render(engine: *mut MapEngine) -> i32 {
             return error::MapStatus::NullPointer.fail("map_render: null engine pointer");
         };
 
-        let now = Instant::now();
-        let dt = e
-            .last_tick
-            .map_or(0.0, |last| now.duration_since(last).as_secs_f64());
-        e.last_tick = Some(now);
-
-        let flinging = e.inertia.tick(&mut e.camera, dt);
-
-        if e.engine.render(&e.camera) || flinging {
-            1
-        } else {
-            0
-        }
+        if e.render_and_notify() { 1 } else { 0 }
     })
 }
 
