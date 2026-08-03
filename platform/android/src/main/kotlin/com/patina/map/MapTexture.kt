@@ -63,6 +63,11 @@ class MapTexture(
                 result.success(null)
             }
 
+            "recreateEngine" -> {
+                recreateEngine()
+                result.success(null)
+            }
+
             else -> result.notImplemented()
         }
     }
@@ -103,6 +108,22 @@ class MapTexture(
         enginePtr = ptr
         // One-time cold-path handoff: Dart drives every frame/gesture itself from here via dart:ffi.
         channel.invokeMethod("engineCreated", mapOf("enginePtr" to ptr, "textureId" to producer.id()))
+    }
+
+    // Dart-initiated engine-death recovery: Dart has already stopped its ticker
+    // and dropped its handle before sending this (same trust as dispose), so no
+    // ack handshake is needed -- destroy is safe to run synchronously here.
+    private fun recreateEngine() {
+        // Android main thread: MethodChannel dispatch guarantees this, same as setSize.
+        val producer = this.producer
+        if (enginePtr == 0L || producer == null || width <= 0 || height <= 0) {
+            Log.w(TAG, "recreateEngine: no engine or no remembered size, ignoring")
+            return
+        }
+        val ptr = enginePtr
+        enginePtr = 0
+        MapJni.nativeDestroy(ptr)
+        initEngine(producer)
     }
 
     // TextureRegistry.SurfaceProducer.Callback
