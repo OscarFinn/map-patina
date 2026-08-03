@@ -71,6 +71,16 @@ typedef _MapSetTileSourceDart =
       Pointer<Utf8> apiKey,
     );
 
+typedef _MapSetPerfLoggingNative =
+    Int32 Function(Pointer<Void> engine, Int32 enabled);
+typedef _MapSetPerfLoggingDart =
+    int Function(Pointer<Void> engine, int enabled);
+
+typedef _MapSetPerfLogPathNative =
+    Int32 Function(Pointer<Void> engine, Pointer<Utf8> path);
+typedef _MapSetPerfLogPathDart =
+    int Function(Pointer<Void> engine, Pointer<Utf8> path);
+
 typedef _MapProjectPointsNative =
     Int32 Function(
       Pointer<Void> engine,
@@ -115,6 +125,16 @@ class MapBindings {
           .asFunction(),
       _mapProjectPoints = lib
           .lookup<NativeFunction<_MapProjectPointsNative>>('map_project_points')
+          .asFunction(),
+      _mapSetPerfLogging = lib
+          .lookup<NativeFunction<_MapSetPerfLoggingNative>>(
+            'map_set_perf_logging',
+          )
+          .asFunction(),
+      _mapSetPerfLogPath = lib
+          .lookup<NativeFunction<_MapSetPerfLogPathNative>>(
+            'map_set_perf_log_path',
+          )
           .asFunction();
 
   static final MapBindings instance = MapBindings._(_openLibrary());
@@ -141,6 +161,8 @@ class MapBindings {
   final _MapSetTileSourceDart _mapSetTileSource;
   final _MapTouchDart _mapTouch;
   final _MapProjectPointsDart _mapProjectPoints;
+  final _MapSetPerfLoggingDart _mapSetPerfLogging;
+  final _MapSetPerfLogPathDart _mapSetPerfLogPath;
 
   int mapRender(Pointer<Void> engine) => _mapRender(engine);
 
@@ -168,6 +190,21 @@ class MapBindings {
 
   int mapTouch(Pointer<Void> engine, int id, int phase, double x, double y) =>
       _mapTouch(engine, id, phase, x, y);
+
+  /// Toggles per-frame `PATINA_PERF` instrumentation for [engine].
+  int mapSetPerfLogging(Pointer<Void> engine, bool enabled) =>
+      _mapSetPerfLogging(engine, enabled ? 1 : 0);
+
+  /// Redirects every per-frame `PATINA_PERF` line into the file at [path].
+  int mapSetPerfLogPath(Pointer<Void> engine, String path) {
+    final pathPtr = path.toNativeUtf8();
+    try {
+      return _mapSetPerfLogPath(engine, pathPtr);
+    } finally {
+      // Borrow-for-call: Rust copies the string before returning.
+      malloc.free(pathPtr);
+    }
+  }
 
   int mapProjectPoints(
     Pointer<Void> engine,
