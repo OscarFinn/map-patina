@@ -49,6 +49,11 @@ impl<T: Copy> Channel<T> {
         self.samples.clear();
         self.velocity = None;
     }
+
+    /// Clears recorded samples only, leaving `velocity` untouched.
+    fn clear_samples(&mut self) {
+        self.samples.clear();
+    }
 }
 
 /// Straight-line velocity from a sample buffer's oldest and newest points:
@@ -142,7 +147,7 @@ impl Inertia {
     /// Pan release speed at or below which no fling starts, screen px/s.
     /// Screen units so the gate feels the same at every zoom; converted through
     /// `Camera::scale()` where used.
-    const PAN_START_THRESHOLD_PX_S: f64 = 120.0;
+    const PAN_START_THRESHOLD_PX_S: f64 = 250.0;
     /// Pan speed at or below which an active fling stops, screen px/s.
     const PAN_STOP_THRESHOLD_PX_S: f64 = 1.2;
     /// Pan deceleration floor on top of the exponential term, screen px/s².
@@ -233,6 +238,25 @@ impl Inertia {
     /// Stops the pan fling only, leaving rotate/pitch untouched.
     pub fn cancel_pan(&mut self) {
         self.pan.cancel();
+    }
+
+    /// Stops the rotate fling only, leaving pan/pitch untouched.
+    pub fn cancel_rotate(&mut self) {
+        self.rotate.cancel();
+        self.rotate_pivot = None;
+    }
+
+    /// Stops the pitch fling only, leaving pan/rotate untouched.
+    pub fn cancel_pitch(&mut self) {
+        self.pitch.cancel();
+    }
+
+    /// Clears the pan channel's recorded samples only, leaving its velocity
+    /// untouched. Used when a transform episode ends: a follow-on
+    /// single-finger episode must estimate release velocity from its own
+    /// samples only, not the transform's re-pin history.
+    pub fn clear_pan_samples(&mut self) {
+        self.pan.clear_samples();
     }
 
     /// Advances every active channel by `dt` seconds and decays its velocity.

@@ -101,8 +101,12 @@ impl Camera {
     const CAM_FOV_DEG: f64 = 30.0;
     /// Pitch clamp (degrees), matching `pitch_by`'s clamp.
     const MAX_PITCH_DEG: f64 = 70.0;
-    /// Pitch drag sensitivity: degrees of pitch per viewport-height of drag.
-    const PITCH_DRAG_DEG: f64 = 120.0;
+    /// Pitch drag sensitivity: cos(pitch) span covered by a full-viewport-height
+    /// drag. `pitch_by` maps drag linearly in cos space (not degrees) so equal
+    /// drag distance produces equal foreshortening change across the whole
+    /// range — a linear-degrees map felt sluggish near `MAX_PITCH_DEG`.
+    /// Starting value — tune on device.
+    const PITCH_DRAG_COS_SPAN: f64 = 3.0;
     /// Zoom lower bound: the app's own minimum zoom (app parity).
     const MIN_ZOOM: f64 = 14.5;
     /// Zoom upper bound: a conventional map-SDK default: past this, retuning needs
@@ -241,10 +245,16 @@ impl Camera {
         self.pose.centre += delta;
     }
 
-    /// Pitch by a screen-space `dy` drag (drag up = pitch on); clamps to
+    /// Pitch by a screen-space `dy` drag (drag up = pitch on), mapped linearly
+    /// in cos(pitch) space (see `PITCH_DRAG_COS_SPAN`); clamps to
     /// `[0, MAX_PITCH_DEG]`.
     pub fn pitch_by(&mut self, dy: f64) {
-        self.adjust_pitch((-dy / self.viewport.size.y) * Self::PITCH_DRAG_DEG.to_radians());
+        let min_cos = Self::MAX_PITCH_DEG.to_radians().cos();
+        let max_cos = 1.0; // cos(0)
+        let target_cos = (self.pose.pitch.cos()
+            + (dy / self.viewport.size.y) * Self::PITCH_DRAG_COS_SPAN)
+            .clamp(min_cos, max_cos);
+        self.adjust_pitch(target_cos.acos() - self.pose.pitch);
     }
 
     /// Adjusts pitch by a raw radians delta, clamped to `[0, MAX_PITCH_DEG]`.
@@ -379,12 +389,12 @@ mod tests {
     }
 
     /// Drives pitch to an exact angle through `pitch_by` (no private-field access):
-    /// saturate down to 0 with a large positive `dy`, then invert `pitch_by`'s
-    /// formula for the `dy` that lands on `target_deg`.
+    /// saturate to 0 (cos = 1) with a large positive `dy`, then invert
+    /// `pitch_by`'s cos-space formula for the `dy` that lands on `target_deg`.
     fn set_pitch_deg(camera: &mut Camera, target_deg: f64) {
         camera.pitch_by(1e12);
-        let target_rad = target_deg.to_radians();
-        let dy = -target_rad * camera.viewport().size.y / Camera::PITCH_DRAG_DEG.to_radians();
+        let target_cos = target_deg.to_radians().cos();
+        let dy = (target_cos - 1.0) * camera.viewport().size.y / Camera::PITCH_DRAG_COS_SPAN;
         camera.pitch_by(dy);
     }
 
@@ -642,6 +652,56 @@ mod tests {
         let mut saturated = base;
         saturated.pitch_by(-1e12);
         assert!((saturated.pose().pitch - max_pitch).abs() < 1e-9);
+    }
+
+    /// The point of the cos-space remap: the same screen-space drag produces
+    /// the same cos(pitch) change whether started near the bottom or the top
+    /// of the range (a linear-degrees map would shrink the visible effect
+    /// near the top instead).
+    #[test]
+    fn equal_drags_produce_equal_cos_pitch_deltas_at_both_ends_of_the_range() {
+        let (w, h) = (1000.0, 800.0);
+        // Derived from the tunables, not hard-coded: a drag consuming half
+        // the high camera's clamp headroom stays unclamped at both ends no
+        // matter how MAX_PITCH_DEG / PITCH_DRAG_COS_SPAN are tuned.
+        let headroom = (Camera::MAX_PITCH_DEG - 5.0).to_radians().cos()
+            - Camera::MAX_PITCH_DEG.to_radians().cos();
+        let dy = -(headroom * 0.5) * h / Camera::PITCH_DRAG_COS_SPAN;
+
+        let mut low = camera(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom: 10.0,
+                bearing: 0.0,
+                pitch: 0.0,
+            },
+            w,
+            h,
+        );
+        let mut high = camera(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom: 10.0,
+                bearing: 0.0,
+                pitch: (Camera::MAX_PITCH_DEG - 5.0).to_radians(),
+            },
+            w,
+            h,
+        );
+
+        let low_cos_before = low.pose().pitch.cos();
+        let high_cos_before = high.pose().pitch.cos();
+
+        low.pitch_by(dy);
+        high.pitch_by(dy);
+
+        let low_delta = low.pose().pitch.cos() - low_cos_before;
+        let high_delta = high.pose().pitch.cos() - high_cos_before;
+
+        assert!(
+            (low_delta - high_delta).abs() < 1e-9,
+            "expected equal cos deltas: low={low_delta} high={high_delta}"
+        );
     }
 
     #[test]

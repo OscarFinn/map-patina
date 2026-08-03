@@ -31,11 +31,23 @@ const PITCH_SPAN_DRIFT_FRAC: f64 = 0.15;
 /// Max pair-angle drift (degrees) from the episode's starting angle allowed
 /// for pitch — a real rotate fails this immediately. Starting value — tuned
 /// on device.
-const PITCH_ANGLE_DRIFT_DEG: f64 = 5.0;
+const PITCH_ANGLE_DRIFT_DEG: f64 = 10.0;
 
 /// Cumulative pair-angle delta (degrees) since transform classification that
 /// unlocks bearing; one-way per episode. Starting value — tuned on device.
 const ROTATE_LOCK_IN_DEG: f64 = 10.0;
+
+/// Hold (seconds) a pitch-downgraded survivor finger must stay down before its
+/// movement registers as pan at all — the tail of a staggered pitch release is
+/// pitch residue, not pan intent. Starting value — tuned on device.
+const PITCH_RESIDUE_HOLD_S: f64 = 0.2;
+
+/// Hold (seconds) a transform survivor keeps driving the episode against the
+/// lifted finger's ghost — a staggered pinch release's tail reads as more
+/// zoom/rotate, never as pan, and the flings wait for the real end. Held past
+/// this, the survivor converts to a deliberate pan. Starting value — tuned on
+/// device.
+const TRANSFORM_RESIDUE_HOLD_S: f64 = 0.2;
 
 /// Wraps an angle delta to `(-PI, PI]` — shortest-arc signed difference.
 fn wrap_angle(delta: f64) -> f64 {
@@ -51,7 +63,28 @@ fn centroid_y(a: DVec2, b: DVec2) -> f64 {
 /// doc and the parent brief's gate).
 enum Gesture {
     Idle,
-    Pan { anchor: DVec2 },
+    /// One finger: anchored pan.
+    Pan {
+        anchor: DVec2,
+    },
+    /// One finger surviving a pitch episode: inert (no pan, no samples) until
+    /// it holds `PITCH_RESIDUE_HOLD_S`, then promotes to `Pan` (`touch_move`).
+    PitchResidue {
+        since: f64,
+    },
+    /// One finger surviving a transform episode: the lifted finger lives on as
+    /// a frozen `ghost` and the survivor keeps driving the episode, so a
+    /// staggered release's tail stays zoom/rotate and the flings release at
+    /// the true end (`touch_up`) with sample continuity. Past
+    /// `TRANSFORM_RESIDUE_HOLD_S` it converts to a deliberate `Pan`.
+    /// `ghost_is_first` preserves the pair's BTreeMap-order identity so
+    /// span/angle deltas keep their sign.
+    TransformResidue {
+        state: TwoFingerState,
+        ghost: DVec2,
+        ghost_is_first: bool,
+        since: f64,
+    },
     TwoFinger(TwoFingerState),
 }
 
@@ -132,6 +165,11 @@ impl TwoFingerState {
     fn on_move(&mut self, a: DVec2, b: DVec2, camera: &mut Camera, inertia: &mut Inertia, t: f64) {
         match &mut self.mode {
             TwoFingerMode::Classifying => {
+                // Inherited-fling cancellation: a fling released by whatever
+                // episode ended just before this one must not survive into a
+                // new two-finger episode. Idempotent and cheap, so it just
+                // runs on every classifying move rather than needing a flag.
+                inertia.cancel_all();
                 let Some(classification) = classify(self.start_a, self.start_b, a, b) else {
                     return;
                 };
@@ -237,13 +275,13 @@ impl TouchController {
         &mut self,
         id: i64,
         pos: DVec2,
-        _t: f64,
+        t: f64,
         camera: &mut Camera,
         inertia: &mut Inertia,
     ) {
         inertia.cancel_all();
         self.pointers.insert(id, pos);
-        self.recompute_gesture(camera);
+        self.recompute_gesture(camera, t);
     }
 
     /// An existing pointer moved. No-op if `id` isn't currently down (a stray
@@ -262,9 +300,57 @@ impl TouchController {
         };
         *p = pos;
 
+        // Pitch residue: movement is ignored until the finger has held long
+        // enough to mean pan; then it promotes, anchored here so the ignored
+        // motion never replays. Falls through to the Pan arm (a no-op drag).
+        if let Gesture::PitchResidue { since } = &self.gesture {
+            if t - *since < PITCH_RESIDUE_HOLD_S {
+                return;
+            }
+            self.gesture = Gesture::Pan {
+                anchor: camera.screen_to_ground_pan(pos.x, pos.y),
+            };
+        }
+
+        // Transform residue: within the hold the survivor keeps driving the
+        // episode against the ghost; held past it, the residue converts to a
+        // deliberate pan anchored here (falls through to the Pan arm).
+        if let Gesture::TransformResidue { since, .. } = &self.gesture {
+            if t - *since < TRANSFORM_RESIDUE_HOLD_S {
+                let Gesture::TransformResidue {
+                    state,
+                    ghost,
+                    ghost_is_first,
+                    ..
+                } = &mut self.gesture
+                else {
+                    unreachable!("matched above");
+                };
+                let (a, b) = if *ghost_is_first {
+                    (*ghost, pos)
+                } else {
+                    (pos, *ghost)
+                };
+                state.on_move(a, b, camera, inertia, t);
+                return;
+            }
+            self.gesture = Gesture::Pan {
+                anchor: camera.screen_to_ground_pan(pos.x, pos.y),
+            };
+        }
+
         match &mut self.gesture {
             Gesture::Idle => {}
+            Gesture::PitchResidue { .. } | Gesture::TransformResidue { .. } => {
+                unreachable!("promoted, driven, or returned above")
+            }
             Gesture::Pan { anchor } => {
+                // Inherited-fling cancellation: a rotate/pitch fling released
+                // by a two-finger episode that just ended (see `touch_up`)
+                // must not survive into this pan. Idempotent and cheap, so
+                // it just runs on every pan move rather than needing a flag.
+                inertia.cancel_rotate();
+                inertia.cancel_pitch();
                 camera.drag_to(pos.x, pos.y, *anchor);
                 inertia.record_pan(camera.pose().centre, t);
             }
@@ -280,19 +366,69 @@ impl TouchController {
         }
     }
 
-    /// A pointer lifted normally. Fewer-fingers-remaining re-anchors; lifting
-    /// the last finger triggers inertia's release-estimation.
+    /// A pointer lifted normally. Flings release when the gesture *episode*
+    /// they belong to ends, not when the last finger lifts: matches the
+    /// gesture being ended (before the pointer set/re-anchor below) and
+    /// releases only that episode's own channel(s). A transform losing its
+    /// second-to-last finger doesn't end — see `TransformResidue`.
     pub fn touch_up(&mut self, id: i64, t: f64, camera: &mut Camera, inertia: &mut Inertia) {
+        // Stray up for a pointer that was never down: ignore entirely.
+        let Some(lifted) = self.pointers.get(&id).copied() else {
+            return;
+        };
         self.pointers.remove(&id);
-        if self.pointers.is_empty() {
-            // Harmless to call all three regardless of which mode was active:
-            // each gates on its own recorded samples, and `cancel_all` at this
-            // episode's `touch_down` already cleared any stale ones.
-            inertia.release_pan(camera, t);
-            inertia.release_rotate(t);
-            inertia.release_pitch(t);
+
+        // Transform downgrade: ghost the lifted finger and keep the episode
+        // alive under the survivor. No releases, no re-anchor — continuity is
+        // the point.
+        if self.pointers.len() == 1
+            && matches!(&self.gesture,
+                Gesture::TwoFinger(s) if matches!(s.mode, TwoFingerMode::Transform { .. }))
+        {
+            let Gesture::TwoFinger(state) = std::mem::replace(&mut self.gesture, Gesture::Idle)
+            else {
+                unreachable!("matched above");
+            };
+            let survivor_id = *self.pointers.keys().next().expect("len == 1");
+            self.gesture = Gesture::TransformResidue {
+                state,
+                ghost: lifted,
+                ghost_is_first: id < survivor_id,
+                since: t,
+            };
+            return;
         }
-        self.recompute_gesture(camera);
+
+        match &self.gesture {
+            Gesture::Idle => {}
+            // Lifting during pitch residue: nothing registered, nothing flings.
+            Gesture::PitchResidue { .. } => {}
+            Gesture::Pan { .. } => {
+                // Pan only ever tracks one pointer, so ending and "zero
+                // pointers remaining" coincide.
+                if self.pointers.is_empty() {
+                    inertia.release_pan(camera, t);
+                }
+            }
+            // The survivor lifted: the transform episode truly ends here.
+            Gesture::TransformResidue { state, .. } | Gesture::TwoFinger(state) => {
+                match &state.mode {
+                    TwoFingerMode::Classifying => {}
+                    TwoFingerMode::Pitch { .. } => inertia.release_pitch(t),
+                    TwoFingerMode::Transform { bearing_locked, .. } => {
+                        // Never release_pan from a transform — pan only flings
+                        // out of a genuine single-finger episode.
+                        if !*bearing_locked {
+                            inertia.release_rotate(t);
+                        }
+                        // Zoom fling joins here once its channel lands (parent
+                        // brief, point 4's deferred zoom channel).
+                        inertia.clear_pan_samples();
+                    }
+                }
+            }
+        }
+        self.recompute_gesture(camera, t);
     }
 
     /// A pointer was cancelled (e.g. the OS reclaimed it for a system
@@ -306,16 +442,25 @@ impl TouchController {
     /// camera state. Called on every pointer count change (never on move) so
     /// no gesture delta ever spans a transition.
     ///
+    /// Downgrades to one finger are mode-aware: a pitch survivor is residue
+    /// (inert until held — see `PitchResidue`); a transform survivor never
+    /// reaches here (`touch_up` ghosts it into `TransformResidue` first).
+    ///
     /// 3+ fingers: simplest rule that keeps this invariant — reuse the
     /// two-finger episode over the first two ids (BTreeMap order); extra
     /// fingers are tracked but ignored (see `touch_move`).
-    fn recompute_gesture(&mut self, camera: &Camera) {
+    fn recompute_gesture(&mut self, camera: &Camera, t: f64) {
         self.gesture = match self.pointers.len() {
             0 => Gesture::Idle,
             1 => {
                 let pos = *self.pointers.values().next().expect("len == 1");
-                Gesture::Pan {
-                    anchor: camera.screen_to_ground_pan(pos.x, pos.y),
+                let anchor = camera.screen_to_ground_pan(pos.x, pos.y);
+                match &self.gesture {
+                    Gesture::TwoFinger(state) => match state.mode {
+                        TwoFingerMode::Pitch { .. } => Gesture::PitchResidue { since: t },
+                        _ => Gesture::Pan { anchor },
+                    },
+                    _ => Gesture::Pan { anchor },
                 }
             }
             _ => {
@@ -758,5 +903,391 @@ mod tests {
             settled,
             "camera must not move after cancellation"
         );
+    }
+
+    /// Drives a pinch-with-rotation past the rotate lock-in threshold, at a
+    /// pair-angle rate matching `rotate_stays_frozen_below_lock_in_...`'s
+    /// generous margin over `ROTATE_START_THRESHOLD`.
+    fn spin_past_lock_in(
+        touch: &mut TouchController,
+        camera: &mut Camera,
+        inertia: &mut Inertia,
+        mid: DVec2,
+        span: f64,
+        mut t: f64,
+    ) -> f64 {
+        for deg in [20.0_f64, 40.0, 60.0] {
+            let (a, b) = pair_at(mid, span, deg.to_radians());
+            touch.touch_move(1, a, t, camera, inertia);
+            touch.touch_move(2, b, t, camera, inertia);
+            t += 0.02;
+        }
+        t
+    }
+
+    /// Pinch-with-rotation, then both fingers release ~30ms apart (staggered,
+    /// realistic): the rotate fling releases at the episode's end, but the
+    /// pan channel's stale re-pin samples must not also produce a fling —
+    /// no phantom pan on later ticks.
+    #[test]
+    fn transform_episode_end_releases_rotate_without_phantom_pan() {
+        let mut camera = test_camera();
+        let mut inertia = Inertia::new();
+        let mut touch = TouchController::new();
+        let mid = DVec2::new(400.0, 300.0);
+        let span = 300.0;
+
+        let (a0, b0) = pair_at(mid, span, 0.0);
+        touch.touch_down(1, a0, 0.0, &mut camera, &mut inertia);
+        touch.touch_down(2, b0, 0.0, &mut camera, &mut inertia);
+
+        // Classify transform via span drift, angle unchanged.
+        let (a1, b1) = pair_at(mid, span + 60.0, 0.0);
+        touch.touch_move(1, a1, 0.02, &mut camera, &mut inertia);
+        touch.touch_move(2, b1, 0.02, &mut camera, &mut inertia);
+
+        let t = spin_past_lock_in(
+            &mut touch,
+            &mut camera,
+            &mut inertia,
+            mid,
+            span + 60.0,
+            0.04,
+        );
+
+        // Staggered release, ~30ms apart, no further movement from either finger.
+        touch.touch_up(1, t, &mut camera, &mut inertia);
+        touch.touch_up(2, t + 0.03, &mut camera, &mut inertia);
+
+        let centre_before = camera.pose().centre;
+        let bearing_before = camera.pose().bearing;
+        let active = inertia.tick(&mut camera, 0.02);
+        assert!(
+            active,
+            "expected a rotate fling to be active after the transform released"
+        );
+        assert_ne!(
+            camera.pose().bearing,
+            bearing_before,
+            "expected the rotate fling to move bearing"
+        );
+        // Epsilon, not exact equality: the active rotate fling pivots about
+        // the screen centre, which round-trips through the projection matrix
+        // with an ULP or two of float noise even with no real pan involved.
+        assert!(
+            (camera.pose().centre - centre_before).length() < 1e-9,
+            "phantom pan: centre moved on tick with no pan fling active: \
+             {centre_before:?} -> {:?}",
+            camera.pose().centre
+        );
+    }
+
+    /// A plain pinch (span changes, angle never crosses the rotate lock-in)
+    /// staggered-released must leave every channel idle: bearing was never
+    /// unlocked, so no rotate fling; pan is never released from a transform.
+    #[test]
+    fn plain_pinch_bearing_locked_staggered_release_yields_no_fling() {
+        let mut camera = test_camera();
+        let mut inertia = Inertia::new();
+        let mut touch = TouchController::new();
+
+        touch.touch_down(1, DVec2::new(350.0, 300.0), 0.0, &mut camera, &mut inertia);
+        touch.touch_down(2, DVec2::new(450.0, 300.0), 0.0, &mut camera, &mut inertia);
+
+        // Pure horizontal spread, no rotation: classifies transform, bearing
+        // stays locked (cumulative angle never crosses ROTATE_LOCK_IN_DEG).
+        touch.touch_move(1, DVec2::new(300.0, 300.0), 0.02, &mut camera, &mut inertia);
+        touch.touch_move(2, DVec2::new(500.0, 300.0), 0.02, &mut camera, &mut inertia);
+        touch.touch_move(1, DVec2::new(250.0, 300.0), 0.04, &mut camera, &mut inertia);
+        touch.touch_move(2, DVec2::new(550.0, 300.0), 0.04, &mut camera, &mut inertia);
+
+        // Staggered release, ~30ms apart, no further movement.
+        touch.touch_up(1, 0.06, &mut camera, &mut inertia);
+        touch.touch_up(2, 0.09, &mut camera, &mut inertia);
+
+        let before = camera.pose();
+        let active = inertia.tick(&mut camera, 0.02);
+        assert!(!active, "plain pinch must not leave any channel flinging");
+        assert_eq!(camera.pose().centre, before.centre);
+        assert_eq!(camera.pose().bearing, before.bearing);
+        assert_eq!(camera.pose().pitch, before.pitch);
+    }
+
+    /// Pinch-with-rotation past lock-in, lift one finger (rotate would fling),
+    /// then drag the survivor: the drag must cancel the inherited rotate
+    /// fling, and release then flings pan from the survivor's own samples
+    /// only (the transform's re-pin history was cleared at episode end).
+    #[test]
+    fn transform_lift_one_then_drag_survivor_cancels_rotate_then_pans_fresh() {
+        let mut camera = test_camera();
+        let mut inertia = Inertia::new();
+        let mut touch = TouchController::new();
+        let mid = DVec2::new(400.0, 300.0);
+        let span = 300.0;
+
+        let (a0, b0) = pair_at(mid, span, 0.0);
+        touch.touch_down(1, a0, 0.0, &mut camera, &mut inertia);
+        touch.touch_down(2, b0, 0.0, &mut camera, &mut inertia);
+
+        let (a1, b1) = pair_at(mid, span + 60.0, 0.0);
+        touch.touch_move(1, a1, 0.02, &mut camera, &mut inertia);
+        touch.touch_move(2, b1, 0.02, &mut camera, &mut inertia);
+
+        let t = spin_past_lock_in(
+            &mut touch,
+            &mut camera,
+            &mut inertia,
+            mid,
+            span + 60.0,
+            0.04,
+        );
+        let (last_a, _) = pair_at(mid, span + 60.0, 60.0_f64.to_radians());
+
+        // Lift finger 2; finger 1 survives into a fresh pan episode.
+        touch.touch_up(2, t, &mut camera, &mut inertia);
+
+        // Drag the survivor fast enough to fling on its own (50px/20ms,
+        // matching `fast_drag_then_release_flings...`'s comfortably-above
+        // margin over the pan fling start threshold), releasing past the
+        // transform fling hold so the downgrade-born pan is fling-eligible.
+        touch.touch_move(
+            1,
+            last_a + DVec2::new(50.0, 0.0),
+            t + 0.24,
+            &mut camera,
+            &mut inertia,
+        );
+        touch.touch_move(
+            1,
+            last_a + DVec2::new(100.0, 0.0),
+            t + 0.26,
+            &mut camera,
+            &mut inertia,
+        );
+        touch.touch_up(1, t + 0.28, &mut camera, &mut inertia);
+
+        let before = camera.pose();
+        let active = inertia.tick(&mut camera, 0.02);
+        assert!(active, "expected the survivor's drag to leave a pan fling");
+        assert_eq!(
+            camera.pose().bearing,
+            before.bearing,
+            "rotate fling should have been cancelled by the survivor's drag"
+        );
+        assert_ne!(
+            camera.pose().centre,
+            before.centre,
+            "expected the fresh pan fling to move the camera"
+        );
+    }
+
+    /// Pinch-with-rotation past lock-in, then lift both fingers promptly with
+    /// no movement from the survivor: nothing cancels the rotate fling, so it
+    /// survives.
+    #[test]
+    fn transform_lift_both_promptly_without_movement_leaves_rotate_fling_active() {
+        let mut camera = test_camera();
+        let mut inertia = Inertia::new();
+        let mut touch = TouchController::new();
+        let mid = DVec2::new(400.0, 300.0);
+        let span = 300.0;
+
+        let (a0, b0) = pair_at(mid, span, 0.0);
+        touch.touch_down(1, a0, 0.0, &mut camera, &mut inertia);
+        touch.touch_down(2, b0, 0.0, &mut camera, &mut inertia);
+
+        let (a1, b1) = pair_at(mid, span + 60.0, 0.0);
+        touch.touch_move(1, a1, 0.02, &mut camera, &mut inertia);
+        touch.touch_move(2, b1, 0.02, &mut camera, &mut inertia);
+
+        let t = spin_past_lock_in(
+            &mut touch,
+            &mut camera,
+            &mut inertia,
+            mid,
+            span + 60.0,
+            0.04,
+        );
+
+        // Lift both promptly, no further movement from the survivor.
+        touch.touch_up(1, t, &mut camera, &mut inertia);
+        touch.touch_up(2, t + 0.03, &mut camera, &mut inertia);
+
+        let bearing_before = camera.pose().bearing;
+        let active = inertia.tick(&mut camera, 0.02);
+        assert!(
+            active,
+            "expected the rotate fling to survive an immediate second lift"
+        );
+        assert_ne!(
+            camera.pose().bearing,
+            bearing_before,
+            "expected the surviving rotate fling to move bearing"
+        );
+    }
+
+    /// Staggered pitch release with the survivor still sweeping: the survivor
+    /// is residue, so nothing registers as pan — centre untouched during its
+    /// movement and no pan fling after (the pitch fling itself may live).
+    #[test]
+    fn pitch_staggered_release_with_moving_survivor_registers_no_pan() {
+        let mut camera = test_camera();
+        let mut inertia = Inertia::new();
+        let mut touch = TouchController::new();
+
+        touch.touch_down(1, DVec2::new(300.0, 400.0), 0.0, &mut camera, &mut inertia);
+        touch.touch_down(2, DVec2::new(500.0, 400.0), 0.0, &mut camera, &mut inertia);
+        // Classify pitch, then drive it.
+        touch.touch_move(1, DVec2::new(300.0, 360.0), 0.02, &mut camera, &mut inertia);
+        touch.touch_move(2, DVec2::new(500.0, 360.0), 0.02, &mut camera, &mut inertia);
+        touch.touch_move(1, DVec2::new(300.0, 320.0), 0.04, &mut camera, &mut inertia);
+        touch.touch_move(2, DVec2::new(500.0, 320.0), 0.04, &mut camera, &mut inertia);
+        assert!(camera.pose().pitch > 0.0, "setup: pitch must be driving");
+
+        // Finger 1 lifts; finger 2 keeps sweeping up fast, then lifts within
+        // the residue hold.
+        touch.touch_up(1, 0.06, &mut camera, &mut inertia);
+        let centre_before = camera.pose().centre;
+        touch.touch_move(2, DVec2::new(500.0, 270.0), 0.08, &mut camera, &mut inertia);
+        touch.touch_move(2, DVec2::new(500.0, 220.0), 0.10, &mut camera, &mut inertia);
+        touch.touch_up(2, 0.12, &mut camera, &mut inertia);
+
+        assert_eq!(
+            camera.pose().centre,
+            centre_before,
+            "residue movement must not pan"
+        );
+        inertia.tick(&mut camera, 0.02);
+        assert_eq!(
+            camera.pose().centre,
+            centre_before,
+            "no pan fling may start from residue"
+        );
+    }
+
+    /// A pitch survivor that holds past the residue window promotes to a real
+    /// pan: drags move the camera and its release flings normally.
+    #[test]
+    fn pitch_survivor_promotes_to_pan_after_hold() {
+        let mut camera = test_camera();
+        let mut inertia = Inertia::new();
+        let mut touch = TouchController::new();
+
+        touch.touch_down(1, DVec2::new(300.0, 400.0), 0.0, &mut camera, &mut inertia);
+        touch.touch_down(2, DVec2::new(500.0, 400.0), 0.0, &mut camera, &mut inertia);
+        touch.touch_move(1, DVec2::new(300.0, 360.0), 0.02, &mut camera, &mut inertia);
+        touch.touch_move(2, DVec2::new(500.0, 360.0), 0.02, &mut camera, &mut inertia);
+        touch.touch_up(1, 0.04, &mut camera, &mut inertia);
+
+        // Held past the residue window: the first move promotes (a no-op
+        // drag), the following fast drags pan and then fling.
+        let centre_before = camera.pose().centre;
+        touch.touch_move(2, DVec2::new(500.0, 360.0), 0.30, &mut camera, &mut inertia);
+        touch.touch_move(2, DVec2::new(550.0, 360.0), 0.32, &mut camera, &mut inertia);
+        touch.touch_move(2, DVec2::new(600.0, 360.0), 0.34, &mut camera, &mut inertia);
+        assert_ne!(
+            camera.pose().centre,
+            centre_before,
+            "promoted survivor must pan"
+        );
+
+        touch.touch_up(2, 0.36, &mut camera, &mut inertia);
+        let centre_settled = camera.pose().centre;
+        let active = inertia.tick(&mut camera, 0.02);
+        assert!(active, "promoted pan must fling on release");
+        assert_ne!(camera.pose().centre, centre_settled);
+    }
+
+    /// Quick staggered release of a plain pinch with the survivor still
+    /// moving: the downgrade-born pan is inside its fling hold, so nothing
+    /// flings — the map stops dead.
+    #[test]
+    fn transform_quick_stagger_release_with_moving_survivor_does_not_fling() {
+        let mut camera = test_camera();
+        let mut inertia = Inertia::new();
+        let mut touch = TouchController::new();
+
+        touch.touch_down(1, DVec2::new(350.0, 300.0), 0.0, &mut camera, &mut inertia);
+        touch.touch_down(2, DVec2::new(450.0, 300.0), 0.0, &mut camera, &mut inertia);
+        // Classify transform via a horizontal spread (bearing stays locked).
+        touch.touch_move(1, DVec2::new(300.0, 300.0), 0.02, &mut camera, &mut inertia);
+        touch.touch_move(2, DVec2::new(500.0, 300.0), 0.02, &mut camera, &mut inertia);
+        touch.touch_move(1, DVec2::new(250.0, 300.0), 0.04, &mut camera, &mut inertia);
+        touch.touch_move(2, DVec2::new(550.0, 300.0), 0.04, &mut camera, &mut inertia);
+
+        // Finger 1 lifts; finger 2 keeps moving outward fast and lifts within
+        // the fling hold.
+        touch.touch_up(1, 0.06, &mut camera, &mut inertia);
+        touch.touch_move(2, DVec2::new(600.0, 300.0), 0.08, &mut camera, &mut inertia);
+        touch.touch_move(2, DVec2::new(650.0, 300.0), 0.10, &mut camera, &mut inertia);
+        touch.touch_up(2, 0.12, &mut camera, &mut inertia);
+
+        let pose_before = camera.pose();
+        let active = inertia.tick(&mut camera, 0.02);
+        assert!(!active, "staggered pinch release must not fling");
+        assert_eq!(camera.pose().centre, pose_before.centre);
+    }
+
+    /// Survivor wiggle during a staggered rotate release keeps driving the
+    /// ghost-pair episode instead of cancelling anything: the rotate fling
+    /// still releases at the true end, and no pan fling rides along.
+    #[test]
+    fn rotate_fling_survives_survivor_wiggle_during_staggered_release() {
+        let mut camera = test_camera();
+        let mut inertia = Inertia::new();
+        let mut touch = TouchController::new();
+        let mid = DVec2::new(400.0, 300.0);
+        let span = 300.0;
+
+        let (a0, b0) = pair_at(mid, span, 0.0);
+        touch.touch_down(1, a0, 0.0, &mut camera, &mut inertia);
+        touch.touch_down(2, b0, 0.0, &mut camera, &mut inertia);
+
+        let (a1, b1) = pair_at(mid, span + 60.0, 0.0);
+        touch.touch_move(1, a1, 0.02, &mut camera, &mut inertia);
+        touch.touch_move(2, b1, 0.02, &mut camera, &mut inertia);
+
+        let t = spin_past_lock_in(
+            &mut touch,
+            &mut camera,
+            &mut inertia,
+            mid,
+            span + 60.0,
+            0.04,
+        );
+        let (last_a, _) = pair_at(mid, span + 60.0, 60.0_f64.to_radians());
+
+        // Finger 2 lifts; finger 1 wiggles within the residue hold, then lifts.
+        touch.touch_up(2, t, &mut camera, &mut inertia);
+        touch.touch_move(
+            1,
+            last_a + DVec2::new(6.0, 4.0),
+            t + 0.03,
+            &mut camera,
+            &mut inertia,
+        );
+        touch.touch_move(
+            1,
+            last_a + DVec2::new(10.0, 2.0),
+            t + 0.06,
+            &mut camera,
+            &mut inertia,
+        );
+        touch.touch_up(1, t + 0.08, &mut camera, &mut inertia);
+
+        let bearing_before = camera.pose().bearing;
+        let active = inertia.tick(&mut camera, 0.02);
+        assert!(
+            active,
+            "rotate fling must survive a wiggling staggered release"
+        );
+        assert_ne!(camera.pose().bearing, bearing_before);
+
+        // Kill the rotate fling: nothing else may be active underneath it.
+        inertia.cancel_rotate();
+        let centre = camera.pose().centre;
+        let still_active = inertia.tick(&mut camera, 0.02);
+        assert!(!still_active, "only the rotate fling may be active");
+        assert_eq!(camera.pose().centre, centre);
     }
 }
