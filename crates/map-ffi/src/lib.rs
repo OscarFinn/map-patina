@@ -7,11 +7,17 @@ mod error;
 #[cfg(target_os = "android")]
 mod android;
 
+use std::ffi::CStr;
 use std::time::Instant;
+
+use core::ffi::c_char;
 
 use map_core::camera::{Camera, Viewport};
 use map_core::inertia::Inertia;
 use map_core::render::Engine;
+use map_core::tiles::HttpTileSource;
+
+use crate::error::MapStatus;
 
 /// Opaque engine handle crossing the FFI boundary: the mobile harness — core
 /// engine plus the camera/inertia/clock state the desktop harness keeps in its
@@ -106,6 +112,54 @@ fn init_logging() {
     });
 }
 
+/// Points the engine at the HTTP tile source (cache dir + API key), replaces any
+/// existing source.
+///
+/// # Safety
+/// - `engine`: must be null or a pointer previously returned by an init fn and
+///   not yet passed to `map_destroy`.
+/// - `cache_dir`, `api_key`: borrow-for-call - valid, zero-terminated C strings,
+///   unchanged for the duration of the call; copied before return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn map_set_tile_source(
+    engine: *mut MapEngine,
+    cache_dir: *const c_char,
+    api_key: *const c_char,
+) -> i32 {
+    error::ffi_guard(|| {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return error::MapStatus::NullPointer.fail("map_set_tile_source: null engine pointer");
+        };
+
+        if cache_dir.is_null() {
+            return error::MapStatus::InvalidArgument.fail("map_set_tile_source: null cache_dir");
+        }
+
+        if api_key.is_null() {
+            return error::MapStatus::InvalidArgument.fail("map_set_tile_source: null api_key");
+        }
+
+        let Ok(dir) = (unsafe { CStr::from_ptr(cache_dir).to_str() }) else {
+            return MapStatus::InvalidArgument
+                .fail("map_set_tile_source: cache_dir is not valid UTF-8");
+        };
+
+        let Ok(key) = (unsafe { CStr::from_ptr(api_key).to_str() }) else {
+            return MapStatus::InvalidArgument
+                .fail("map_set_tile_source: api_key is not valid UTF-8");
+        };
+
+        if dir.is_empty() {
+            return error::MapStatus::InvalidArgument.fail("map_set_tile_source: empty cache_dir");
+        }
+
+        e.engine
+            .set_tile_source(Box::new(HttpTileSource::new(dir, key.to_owned())));
+
+        MapStatus::Ok as i32
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +167,22 @@ mod tests {
     #[test]
     fn destroy_null_is_a_no_op() {
         unsafe { map_destroy(std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn set_tile_source_null_engine_fails() {
+        let cache_dir = std::ffi::CString::new("cache").unwrap();
+        let api_key = std::ffi::CString::new("key").unwrap();
+        let status = unsafe {
+            map_set_tile_source(std::ptr::null_mut(), cache_dir.as_ptr(), api_key.as_ptr())
+        };
+        assert_eq!(status, error::MapStatus::NullPointer as i32);
+        unsafe {
+            let msg = CStr::from_ptr(error::map_last_error());
+            assert_eq!(
+                msg.to_str().unwrap(),
+                "map_set_tile_source: null engine pointer"
+            );
+        }
     }
 }
