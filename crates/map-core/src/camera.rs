@@ -216,6 +216,18 @@ impl Camera {
         self.pose.zoom = (self.pose.zoom + delta).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
     }
 
+    /// Zoom in/out about a screen point by a raw zoom-level delta (no wheel
+    /// sensitivity): the world point under `(cx, cy)` is unchanged by the op.
+    /// `pub(crate)`: lets a zoom fling apply pinch-derived deltas directly,
+    /// same reasoning as `zoom_by_raw` — anchor-preserving where that alone
+    /// isn't.
+    pub(crate) fn zoom_at_raw(&mut self, cx: f64, cy: f64, delta: f64) {
+        let world_before = self.screen_to_world(cx, cy);
+        self.zoom_by_raw(delta);
+        let world_after = self.screen_to_world(cx, cy);
+        self.pose.centre += world_before - world_after;
+    }
+
     /// Rotate (bearing) about a screen point: the world point under `(cx, cy)` is
     /// unchanged by the op.
     pub fn rotate_at(&mut self, cx: f64, cy: f64, dtheta: f64) {

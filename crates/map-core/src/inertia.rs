@@ -1,4 +1,4 @@
-//! Post-release fling for pan/rotate/pitch: records gesture samples, estimates
+//! Post-release fling for pan/rotate/pitch/zoom: records gesture samples, estimates
 //! a release velocity from them, and decays it tick by tick — an exponential
 //! term for the fast phase, plus a constant deceleration floor so a slow tail
 //! stops in finite time instead of inching forever.
@@ -127,15 +127,19 @@ fn decay_scalar_toward_floor(v: f64, tau: f64, floor: f64, dt: f64) -> f64 {
     }
 }
 
-/// Fling state for pan (world centre), rotate (bearing, about a fixed pivot)
-/// and pitch: sample recording during a gesture, release-velocity estimation,
-/// and per-tick hybrid exponential/floor decay.
+/// Fling state for pan (world centre), rotate (bearing, about a fixed pivot),
+/// pitch, and zoom (level, about a fixed pivot): sample recording during a
+/// gesture, release-velocity estimation, and per-tick hybrid
+/// exponential/floor decay.
 pub struct Inertia {
     pan: Channel<DVec2>,
     rotate: Channel<f64>,
     /// Screen point rotate flings turn about, fixed for the gesture's duration.
     rotate_pivot: Option<DVec2>,
     pitch: Channel<f64>,
+    zoom: Channel<f64>,
+    /// Screen point zoom flings zoom about, fixed for the gesture's duration.
+    zoom_pivot: Option<DVec2>,
 }
 
 impl Inertia {
@@ -171,12 +175,26 @@ impl Inertia {
     /// Pitch deceleration floor on top of the exponential term, rad/s².
     const PITCH_DECEL_FLOOR: f64 = 1.0;
 
+    /// Zoom decay time constant, seconds. Starting value — tuned on device.
+    const ZOOM_TAU: f64 = 0.25;
+    /// Zoom release speed at or below which no fling starts, zoom-levels/s.
+    /// Starting value — tuned on device.
+    const ZOOM_START_THRESHOLD: f64 = 1.0;
+    /// Zoom speed at or below which an active fling stops, zoom-levels/s.
+    /// Starting value — tuned on device.
+    const ZOOM_STOP_THRESHOLD: f64 = 0.05;
+    /// Zoom deceleration floor on top of the exponential term, zoom-levels/s².
+    /// Starting value — tuned on device.
+    const ZOOM_DECEL_FLOOR: f64 = 2.0;
+
     pub fn new() -> Self {
         Inertia {
             pan: Channel::new(),
             rotate: Channel::new(),
             rotate_pivot: None,
             pitch: Channel::new(),
+            zoom: Channel::new(),
+            zoom_pivot: None,
         }
     }
 
@@ -196,6 +214,14 @@ impl Inertia {
     /// Records a pitch sample (radians) during a drag.
     pub fn record_pitch(&mut self, pitch: f64, t: f64) {
         self.pitch.record(pitch, t, Self::SAMPLE_WINDOW);
+    }
+
+    /// Records a zoom sample (zoom level) during a pinch.
+    /// `pivot` is the gesture's current screen midpoint; harmless to pass on
+    /// every call since it is simply overwritten each time.
+    pub fn record_zoom(&mut self, zoom: f64, pivot: DVec2, t: f64) {
+        self.zoom_pivot = Some(pivot);
+        self.zoom.record(zoom, t, Self::SAMPLE_WINDOW);
     }
 
     /// Estimates pan release velocity and starts that channel's fling if it
@@ -227,12 +253,25 @@ impl Inertia {
         self.pitch.velocity = v.filter(|v| v.abs() > Self::PITCH_START_THRESHOLD);
     }
 
+    /// Estimates zoom release velocity and starts that channel's fling if it
+    /// exceeds the start threshold.
+    pub fn release_zoom(&mut self, t: f64) {
+        self.zoom.trim(t, Self::SAMPLE_WINDOW);
+        let v = endpoint_velocity(&self.zoom.samples);
+        self.zoom.velocity = v.filter(|v| v.abs() > Self::ZOOM_START_THRESHOLD);
+        if self.zoom.velocity.is_none() {
+            self.zoom_pivot = None;
+        }
+    }
+
     /// Clears every channel's samples and stops any active fling.
     pub fn cancel_all(&mut self) {
         self.pan.cancel();
         self.rotate.cancel();
         self.rotate_pivot = None;
         self.pitch.cancel();
+        self.zoom.cancel();
+        self.zoom_pivot = None;
     }
 
     /// Stops the pan fling only, leaving rotate/pitch untouched.
@@ -249,6 +288,12 @@ impl Inertia {
     /// Stops the pitch fling only, leaving pan/rotate untouched.
     pub fn cancel_pitch(&mut self) {
         self.pitch.cancel();
+    }
+
+    /// Stops the zoom fling only, leaving pan/rotate/pitch untouched.
+    pub fn cancel_zoom(&mut self) {
+        self.zoom.cancel();
+        self.zoom_pivot = None;
     }
 
     /// Clears the pan channel's recorded samples only, leaving its velocity
@@ -305,6 +350,18 @@ impl Inertia {
             }
         }
 
+        if let (Some(v), Some(pivot)) = (self.zoom.velocity, self.zoom_pivot) {
+            camera.zoom_at_raw(pivot.x, pivot.y, v * dt);
+            let decayed = decay_scalar_toward_floor(v, Self::ZOOM_TAU, Self::ZOOM_DECEL_FLOOR, dt);
+            if decayed.abs() <= Self::ZOOM_STOP_THRESHOLD {
+                self.zoom.velocity = None;
+                self.zoom_pivot = None;
+            } else {
+                self.zoom.velocity = Some(decayed);
+                active = true;
+            }
+        }
+
         active
     }
 }
@@ -325,6 +382,21 @@ mod tests {
             Pose {
                 centre: DVec2::new(0.5, 0.5),
                 zoom: 10.0,
+                bearing: 0.0,
+                pitch: 20.0_f64.to_radians(),
+            },
+            Viewport::new(1000.0, 800.0),
+        )
+    }
+
+    /// Same as `camera()` but with a zoom inside `[MIN_ZOOM, MAX_ZOOM]` — the
+    /// zoom channel's own tests need headroom to move in either direction
+    /// without immediately hitting the clamp.
+    fn zoom_test_camera() -> Camera {
+        Camera::new(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom: 18.0,
                 bearing: 0.0,
                 pitch: 20.0_f64.to_radians(),
             },
@@ -548,6 +620,117 @@ mod tests {
             );
             iterations += 1;
             assert!(iterations < 10_000, "fling never stopped");
+        }
+    }
+
+    #[test]
+    fn zoom_constant_velocity_samples_reproduce_that_velocity_on_release() {
+        let mut cam = zoom_test_camera();
+        let mut inertia = Inertia::new();
+        let pivot = DVec2::new(500.0, 400.0);
+        let velocity = 3.0; // zoom-levels/s, comfortably above ZOOM_START_THRESHOLD.
+        let start_zoom = cam.pose().zoom;
+
+        for i in 0..4 {
+            let t = i as f64 * 0.05;
+            inertia.record_zoom(start_zoom + velocity * t, pivot, t);
+        }
+        inertia.release_zoom(0.15);
+
+        let before = cam.pose().zoom;
+        let dt = 1e-6;
+        inertia.tick(&mut cam, dt);
+        let measured_velocity = (cam.pose().zoom - before) / dt;
+
+        assert!(
+            (measured_velocity - velocity).abs() < 1e-3,
+            "expected ~{velocity}, measured {measured_velocity}"
+        );
+    }
+
+    #[test]
+    fn zoom_speed_strictly_decreases_and_direction_holds_until_stop() {
+        let mut cam = zoom_test_camera();
+        let mut inertia = Inertia::new();
+        let pivot = DVec2::new(500.0, 400.0);
+        let velocity = 2.0;
+        let start_zoom = cam.pose().zoom;
+        for i in 0..4 {
+            let t = i as f64 * 0.05;
+            inertia.record_zoom(start_zoom + velocity * t, pivot, t);
+        }
+        inertia.release_zoom(0.15);
+
+        let sign = velocity.signum();
+        let mut prev_speed = f64::MAX;
+        let mut iterations = 0;
+        loop {
+            let before = cam.pose().zoom;
+            let still_active = inertia.tick(&mut cam, 0.02);
+            let displacement = cam.pose().zoom - before;
+            let speed = displacement.abs() / 0.02;
+
+            if speed > 0.0 {
+                assert_eq!(displacement.signum(), sign, "direction drifted");
+            }
+            assert!(
+                speed <= prev_speed,
+                "speed increased: prev={prev_speed} now={speed}"
+            );
+            prev_speed = speed;
+
+            iterations += 1;
+            assert!(iterations < 10_000, "fling never stopped");
+            if !still_active {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn zoom_direction_holds_as_the_floor_clamps_to_zero() {
+        let mut cam = zoom_test_camera();
+        let mut inertia = Inertia::new();
+        let pivot = DVec2::new(500.0, 400.0);
+        let velocity = 2.0;
+        let start_zoom = cam.pose().zoom;
+        for i in 0..4 {
+            let t = i as f64 * 0.05;
+            inertia.record_zoom(start_zoom + velocity * t, pivot, t);
+        }
+        inertia.release_zoom(0.15);
+
+        let sign = velocity.signum();
+        let dt = 0.02;
+
+        // Keep only the tail of displacements — the ticks right before the
+        // floor clamps speed to zero, where an unclamped subtraction would
+        // overshoot into reversed motion.
+        let mut tail: VecDeque<f64> = VecDeque::new();
+        let mut iterations = 0;
+        loop {
+            let before = cam.pose().zoom;
+            let still_active = inertia.tick(&mut cam, dt);
+            tail.push_back(cam.pose().zoom - before);
+            if tail.len() > 5 {
+                tail.pop_front();
+            }
+
+            iterations += 1;
+            assert!(iterations < 1_000_000, "fling never stopped");
+            if !still_active {
+                break;
+            }
+        }
+
+        for displacement in tail {
+            if displacement != 0.0 {
+                assert_eq!(
+                    displacement.signum(),
+                    sign,
+                    "displacement reversed direction near stop"
+                );
+            }
         }
     }
 

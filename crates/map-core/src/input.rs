@@ -212,6 +212,7 @@ impl TwoFingerState {
 
                 if span > 1e-6 && *prev_span > 1e-6 {
                     camera.zoom_by_raw((span / *prev_span).log2());
+                    inertia.record_zoom(camera.pose().zoom, mid, t);
                 }
 
                 let dtheta = wrap_angle(angle - *prev_angle);
@@ -345,12 +346,14 @@ impl TouchController {
                 unreachable!("promoted, driven, or returned above")
             }
             Gesture::Pan { anchor } => {
-                // Inherited-fling cancellation: a rotate/pitch fling released
-                // by a two-finger episode that just ended (see `touch_up`)
-                // must not survive into this pan. Idempotent and cheap, so
-                // it just runs on every pan move rather than needing a flag.
+                // Inherited-fling cancellation: a rotate/pitch/zoom fling
+                // released by a two-finger episode that just ended (see
+                // `touch_up`) must not survive into this pan. Idempotent and
+                // cheap, so it just runs on every pan move rather than
+                // needing a flag.
                 inertia.cancel_rotate();
                 inertia.cancel_pitch();
+                inertia.cancel_zoom();
                 camera.drag_to(pos.x, pos.y, *anchor);
                 inertia.record_pan(camera.pose().centre, t);
             }
@@ -421,8 +424,9 @@ impl TouchController {
                         if !*bearing_locked {
                             inertia.release_rotate(t);
                         }
-                        // Zoom fling joins here once its channel lands (parent
-                        // brief, point 4's deferred zoom channel).
+                        // Zoom needs no lock-in: always released at the
+                        // episode's true end, locked bearing or not.
+                        inertia.release_zoom(t);
                         inertia.clear_pan_samples();
                     }
                 }
@@ -983,10 +987,13 @@ mod tests {
     }
 
     /// A plain pinch (span changes, angle never crosses the rotate lock-in)
-    /// staggered-released must leave every channel idle: bearing was never
-    /// unlocked, so no rotate fling; pan is never released from a transform.
+    /// staggered-released: bearing was never unlocked, so no rotate fling,
+    /// and pan is never released from a transform. A zoom fling is now the
+    /// correct outcome (the property under test is no-phantom-pan/rotate,
+    /// not zoom-stillness) — cancelling it must leave nothing else riding
+    /// along underneath.
     #[test]
-    fn plain_pinch_bearing_locked_staggered_release_yields_no_fling() {
+    fn plain_pinch_bearing_locked_staggered_release_flings_zoom_without_phantom_pan_or_rotate() {
         let mut camera = test_camera();
         let mut inertia = Inertia::new();
         let mut touch = TouchController::new();
@@ -996,21 +1003,47 @@ mod tests {
 
         // Pure horizontal spread, no rotation: classifies transform, bearing
         // stays locked (cumulative angle never crosses ROTATE_LOCK_IN_DEG).
+        // Three driving moves (past the classifying one) give the zoom
+        // channel two samples to estimate a release velocity from.
         touch.touch_move(1, DVec2::new(300.0, 300.0), 0.02, &mut camera, &mut inertia);
         touch.touch_move(2, DVec2::new(500.0, 300.0), 0.02, &mut camera, &mut inertia);
         touch.touch_move(1, DVec2::new(250.0, 300.0), 0.04, &mut camera, &mut inertia);
         touch.touch_move(2, DVec2::new(550.0, 300.0), 0.04, &mut camera, &mut inertia);
+        touch.touch_move(1, DVec2::new(200.0, 300.0), 0.06, &mut camera, &mut inertia);
+        touch.touch_move(2, DVec2::new(600.0, 300.0), 0.06, &mut camera, &mut inertia);
 
         // Staggered release, ~30ms apart, no further movement.
-        touch.touch_up(1, 0.06, &mut camera, &mut inertia);
-        touch.touch_up(2, 0.09, &mut camera, &mut inertia);
+        touch.touch_up(1, 0.08, &mut camera, &mut inertia);
+        touch.touch_up(2, 0.11, &mut camera, &mut inertia);
 
         let before = camera.pose();
         let active = inertia.tick(&mut camera, 0.02);
-        assert!(!active, "plain pinch must not leave any channel flinging");
-        assert_eq!(camera.pose().centre, before.centre);
-        assert_eq!(camera.pose().bearing, before.bearing);
-        assert_eq!(camera.pose().pitch, before.pitch);
+        assert!(active, "expected a zoom fling after a real pinch release");
+        assert_eq!(
+            camera.pose().bearing,
+            before.bearing,
+            "bearing must stay locked - no rotate fling"
+        );
+        assert_eq!(
+            camera.pose().pitch,
+            before.pitch,
+            "transform must not pitch"
+        );
+
+        // Cancel the zoom fling and confirm nothing else was riding along
+        // underneath it — the no-phantom-pan property this test protects.
+        inertia.cancel_zoom();
+        let settled = camera.pose().centre;
+        let still_active = inertia.tick(&mut camera, 0.02);
+        assert!(
+            !still_active,
+            "plain pinch must not leave any non-zoom channel flinging"
+        );
+        assert_eq!(
+            camera.pose().centre,
+            settled,
+            "no phantom pan after cancelling the zoom fling"
+        );
     }
 
     /// Pinch-with-rotation past lock-in, lift one finger (rotate would fling),
@@ -1199,10 +1232,12 @@ mod tests {
     }
 
     /// Quick staggered release of a plain pinch with the survivor still
-    /// moving: the downgrade-born pan is inside its fling hold, so nothing
-    /// flings — the map stops dead.
+    /// moving: the downgrade-born pan is inside its fling hold, so pan never
+    /// flings. A zoom fling is now the correct outcome (the survivor's
+    /// residue-driven spreading still builds zoom samples) — the property
+    /// under test is no-phantom-pan, not zoom-stillness.
     #[test]
-    fn transform_quick_stagger_release_with_moving_survivor_does_not_fling() {
+    fn transform_quick_stagger_release_with_moving_survivor_flings_zoom_without_phantom_pan() {
         let mut camera = test_camera();
         let mut inertia = Inertia::new();
         let mut touch = TouchController::new();
@@ -1222,10 +1257,32 @@ mod tests {
         touch.touch_move(2, DVec2::new(650.0, 300.0), 0.10, &mut camera, &mut inertia);
         touch.touch_up(2, 0.12, &mut camera, &mut inertia);
 
-        let pose_before = camera.pose();
+        let before = camera.pose();
         let active = inertia.tick(&mut camera, 0.02);
-        assert!(!active, "staggered pinch release must not fling");
-        assert_eq!(camera.pose().centre, pose_before.centre);
+        assert!(
+            active,
+            "expected a zoom fling after a fast staggered pinch release"
+        );
+        assert_eq!(
+            camera.pose().bearing,
+            before.bearing,
+            "bearing must stay locked - no rotate fling"
+        );
+
+        // Cancel the zoom fling and confirm no pan was riding along
+        // underneath it — the no-phantom-pan property this test protects.
+        inertia.cancel_zoom();
+        let settled = camera.pose().centre;
+        let still_active = inertia.tick(&mut camera, 0.02);
+        assert!(
+            !still_active,
+            "staggered pinch release must not leave any non-zoom channel flinging"
+        );
+        assert_eq!(
+            camera.pose().centre,
+            settled,
+            "no phantom pan after cancelling the zoom fling"
+        );
     }
 
     /// Survivor wiggle during a staggered rotate release keeps driving the
@@ -1289,5 +1346,99 @@ mod tests {
         let still_active = inertia.tick(&mut camera, 0.02);
         assert!(!still_active, "only the rotate fling may be active");
         assert_eq!(camera.pose().centre, centre);
+    }
+
+    /// A fast pinch (span change only, no rotation) released with both
+    /// fingers leaves a zoom fling active, pivoted on the episode's last
+    /// midpoint: the world point under that midpoint stays fixed as it ticks.
+    #[test]
+    fn pinch_release_leaves_zoom_fling_active_with_pivot_fixed() {
+        let mut camera = test_camera();
+        let mut inertia = Inertia::new();
+        let mut touch = TouchController::new();
+        let mid = DVec2::new(400.0, 300.0);
+
+        touch.touch_down(1, DVec2::new(350.0, 300.0), 0.0, &mut camera, &mut inertia);
+        touch.touch_down(2, DVec2::new(450.0, 300.0), 0.0, &mut camera, &mut inertia);
+
+        // First move classifies (consumes no delta); the following three
+        // keep spreading, giving the zoom channel samples to estimate a
+        // release velocity from. The pair stays centred on `mid` throughout.
+        touch.touch_move(1, DVec2::new(300.0, 300.0), 0.02, &mut camera, &mut inertia);
+        touch.touch_move(2, DVec2::new(500.0, 300.0), 0.02, &mut camera, &mut inertia);
+        touch.touch_move(1, DVec2::new(250.0, 300.0), 0.04, &mut camera, &mut inertia);
+        touch.touch_move(2, DVec2::new(550.0, 300.0), 0.04, &mut camera, &mut inertia);
+        touch.touch_move(1, DVec2::new(200.0, 300.0), 0.06, &mut camera, &mut inertia);
+        touch.touch_move(2, DVec2::new(600.0, 300.0), 0.06, &mut camera, &mut inertia);
+        touch.touch_move(1, DVec2::new(150.0, 300.0), 0.08, &mut camera, &mut inertia);
+        touch.touch_move(2, DVec2::new(650.0, 300.0), 0.08, &mut camera, &mut inertia);
+
+        touch.touch_up(1, 0.09, &mut camera, &mut inertia);
+        touch.touch_up(2, 0.09, &mut camera, &mut inertia);
+
+        let pivot_world_before = camera.screen_to_world(mid.x, mid.y);
+        let mut iterations = 0;
+        let mut ever_active = false;
+        while inertia.tick(&mut camera, 0.02) {
+            ever_active = true;
+            let pivot_world_now = camera.screen_to_world(mid.x, mid.y);
+            assert!(
+                (pivot_world_now - pivot_world_before).length() < 1e-7,
+                "pivot world point moved: {pivot_world_before:?} -> {pivot_world_now:?}"
+            );
+            iterations += 1;
+            assert!(iterations < 10_000, "fling never stopped");
+        }
+        assert!(
+            ever_active,
+            "expected a zoom fling after a fast pinch release"
+        );
+    }
+
+    /// Pinch (span change, not rotation) past enough drift to build zoom
+    /// samples, lift one finger, then drag the survivor: the drag's Pan-arm
+    /// inherited-fling cancellation must reach zoom (idempotent, same as
+    /// rotate/pitch), and release then flings pan from the survivor's own
+    /// samples only.
+    #[test]
+    fn transform_lift_one_then_drag_survivor_cancels_zoom_then_pans_fresh() {
+        let mut camera = test_camera();
+        let mut inertia = Inertia::new();
+        let mut touch = TouchController::new();
+
+        touch.touch_down(1, DVec2::new(350.0, 300.0), 0.0, &mut camera, &mut inertia);
+        touch.touch_down(2, DVec2::new(450.0, 300.0), 0.0, &mut camera, &mut inertia);
+        // Classify transform via a horizontal spread, keep spreading (builds
+        // zoom samples); bearing stays locked throughout.
+        touch.touch_move(1, DVec2::new(300.0, 300.0), 0.02, &mut camera, &mut inertia);
+        touch.touch_move(2, DVec2::new(500.0, 300.0), 0.02, &mut camera, &mut inertia);
+        touch.touch_move(1, DVec2::new(250.0, 300.0), 0.04, &mut camera, &mut inertia);
+        touch.touch_move(2, DVec2::new(550.0, 300.0), 0.04, &mut camera, &mut inertia);
+        touch.touch_move(1, DVec2::new(200.0, 300.0), 0.06, &mut camera, &mut inertia);
+        touch.touch_move(2, DVec2::new(600.0, 300.0), 0.06, &mut camera, &mut inertia);
+
+        // Lift finger 1; finger 2 survives into a fresh pan episode (residue).
+        touch.touch_up(1, 0.08, &mut camera, &mut inertia);
+
+        // Drag the survivor fast enough to fling on its own, releasing past
+        // the transform fling hold so the downgrade-born pan is
+        // fling-eligible.
+        touch.touch_move(2, DVec2::new(650.0, 350.0), 0.32, &mut camera, &mut inertia);
+        touch.touch_move(2, DVec2::new(700.0, 400.0), 0.34, &mut camera, &mut inertia);
+        touch.touch_up(2, 0.36, &mut camera, &mut inertia);
+
+        let before = camera.pose();
+        let active = inertia.tick(&mut camera, 0.02);
+        assert!(active, "expected the survivor's drag to leave a pan fling");
+        assert_eq!(
+            camera.pose().zoom,
+            before.zoom,
+            "zoom fling should have been cancelled by the survivor's drag"
+        );
+        assert_ne!(
+            camera.pose().centre,
+            before.centre,
+            "expected the fresh pan fling to move the camera"
+        );
     }
 }
