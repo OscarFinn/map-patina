@@ -68,6 +68,11 @@ class MapTexture(
                 result.success(null)
             }
 
+            "attach" -> {
+                attach()
+                result.success(null)
+            }
+
             else -> result.notImplemented()
         }
     }
@@ -124,6 +129,20 @@ class MapTexture(
         enginePtr = 0
         MapJni.nativeDestroy(ptr)
         initEngine(producer)
+    }
+
+    // Hot-restart recovery: Dart's handle was wiped by the restart but this
+    // object (and the native engine) survived -- re-send engineCreated so the
+    // fresh widget re-attaches to the live engine and its existing texture.
+    // No engine yet: reply success (already sent by the caller) and do nothing.
+    // Android main thread: guaranteed by the MethodChannel dispatch above.
+    private fun attach() {
+        val producer = this.producer
+        if (enginePtr == 0L || producer == null) return
+        channel.invokeMethod(
+            "engineCreated",
+            mapOf("enginePtr" to enginePtr, "textureId" to producer.id()),
+        )
     }
 
     // TextureRegistry.SurfaceProducer.Callback
