@@ -55,6 +55,8 @@ pub extern "system" fn Java_com_patina_map_PatinaMap_nativeInit<'local>(
     dpr: jdouble,
 ) -> jlong {
     error::ffi_guard_or(0, || {
+        crate::init_logging();
+
         // Safety: `env` is the live JNIEnv the JNI runtime handed this call, and
         // `surface` is a real `android.view.Surface` for the duration of the call.
         let native_window =
