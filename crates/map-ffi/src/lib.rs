@@ -2,6 +2,7 @@
 //! opaque pointer + plain scalar args only, no structs crossing the boundary.
 //! Translation only — all engine logic lives in `map-core`.
 
+mod camera;
 mod error;
 mod perf;
 

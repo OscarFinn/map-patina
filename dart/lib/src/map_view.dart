@@ -73,6 +73,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   bool _recreatePending = false;
 
   final MarkerProjectionBuffers _markerBuffers = MarkerProjectionBuffers();
+  final MapPoseBuffer _poseBuffer = MapPoseBuffer();
 
   // Two-slot delay buffer: ping-ponged each tick so the notifier can publish
   // the PREVIOUS tick's write without allocating a new list once both slots
@@ -85,10 +86,17 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     null,
   );
 
+  final ValueNotifier<MapPose?> _pose = ValueNotifier<MapPose?>(null);
+
   /// Previous tick's projected marker points, flat x/y pairs in logical px
   /// (NaN pair = behind camera). Null while there's no previous tick yet
   /// (fresh engine) or [MapPatina.markerPoints] is off.
   ValueListenable<Float64List?> get projections => _projections;
+
+  /// Current tick's camera pose -- live, no delay buffer (unlike
+  /// [projections], which is pixel-locked to the compositor). Null while
+  /// there's no engine.
+  ValueListenable<MapPose?> get pose => _pose;
 
   @override
   void initState() {
@@ -107,7 +115,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
         // Fires again after surface recreation, same textureId reused. Reset
         // the delay buffer -- stale projections from the dead engine must
         // never publish against the fresh one's pose.
-        _resetProjections();
+        _resetFrameOutputs();
         final args = (call.arguments as Map).cast<String, Object?>();
         final enginePtr = args['enginePtr']! as int;
         _enginePtr = enginePtr;
@@ -119,15 +127,16 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
         // returning -- Kotlin frees the native engine on this reply.
         _stopTicker();
         _enginePtr = null;
-        _resetProjections();
+        _resetFrameOutputs();
     }
   }
 
-  void _resetProjections() {
+  void _resetFrameOutputs() {
     _projections.value = null;
     _slotA = null;
     _slotB = null;
     _writeToA = true;
+    _pose.value = null;
   }
 
   void _startTicker() {
@@ -173,6 +182,8 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
       // since Dart's single-threaded callback ordering guarantees no
       // map_touch call can land in between.
       _projectMarkers(engine);
+      final pose = _poseBuffer.read(engine);
+      if (pose != null) _pose.value = pose;
       if (status == 1) return;
       _stopTicker();
       // Idle. If tile retries are still backed off, wake when the earliest
@@ -190,7 +201,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     );
     _stopTicker();
     _enginePtr = null;
-    _resetProjections(); // the engine is poisoned -- nothing more to publish
+    _resetFrameOutputs(); // the engine is poisoned -- nothing more to publish
     if (_recreatePending) return; // second consecutive failure: stop for good
     _recreatePending = true;
     unawaited(_channel.invokeMethod('recreateEngine'));
@@ -207,7 +218,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   void _projectMarkers(Pointer<Void> engine) {
     final points = widget.markerPoints;
     if (points == null || points.isEmpty) {
-      _resetProjections();
+      _resetFrameOutputs();
       return;
     }
 
@@ -311,6 +322,8 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     _channel.setMethodCallHandler(null);
     _markerBuffers.dispose();
     _projections.dispose();
+    _poseBuffer.dispose();
+    _pose.dispose();
     super.dispose();
   }
 

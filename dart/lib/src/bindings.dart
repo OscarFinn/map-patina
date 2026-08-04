@@ -99,6 +99,11 @@ typedef _MapProjectPointsDart =
 typedef _MapNextWakeMsNative = Int64 Function(Pointer<Void> engine);
 typedef _MapNextWakeMsDart = int Function(Pointer<Void> engine);
 
+typedef _MapGetPoseNative =
+    Int32 Function(Pointer<Void> engine, Pointer<Double> out);
+typedef _MapGetPoseDart =
+    int Function(Pointer<Void> engine, Pointer<Double> out);
+
 /// Hand-written bindings for the map engine's C ABI.
 /// Android: loads `libmap_ffi.so` (already resident via Kotlin's
 /// `System.loadLibrary`; `open` just resolves symbols in that image). iOS:
@@ -114,6 +119,9 @@ class MapBindings {
           .asFunction(),
       _mapNextWakeMs = lib
           .lookup<NativeFunction<_MapNextWakeMsNative>>('map_next_wake_ms')
+          .asFunction(),
+      _mapGetPose = lib
+          .lookup<NativeFunction<_MapGetPoseNative>>('map_get_pose')
           .asFunction(),
       _mapDestroy = lib
           .lookup<NativeFunction<_MapDestroyNative>>('map_destroy')
@@ -163,6 +171,7 @@ class MapBindings {
   final _MapRenderDart _mapRender;
   final _MapResizeDart _mapResize;
   final _MapNextWakeMsDart _mapNextWakeMs;
+  final _MapGetPoseDart _mapGetPose;
   final _MapDestroyDart _mapDestroy;
   final _MapLastErrorDart _mapLastError;
   final _MapSetTileSourceDart _mapSetTileSource;
@@ -177,6 +186,11 @@ class MapBindings {
       _mapResize(engine, width, height, dpr);
 
   int mapNextWakeMs(Pointer<Void> engine) => _mapNextWakeMs(engine);
+
+  /// Writes the current camera pose (5 doubles: lng/lat/zoom/bearing/pitch)
+  /// into [out]. See [MapPoseBuffer] for the reused-buffer wrapper.
+  int mapGetPose(Pointer<Void> engine, Pointer<Double> out) =>
+      _mapGetPose(engine, out);
 
   void mapDestroy(Pointer<Void> engine) => _mapDestroy(engine);
 
@@ -293,4 +307,51 @@ class MarkerProjectionBuffers {
     _capacityPoints = 0;
     _lastCount = 0;
   }
+}
+
+/// Camera pose snapshot: lng/lat/bearing/pitch in degrees, zoom as-is.
+final class MapPose {
+  const MapPose({
+    required this.lng,
+    required this.lat,
+    required this.zoom,
+    required this.bearing,
+    required this.pitch,
+  });
+
+  final double lng;
+  final double lat;
+  final double zoom;
+  final double bearing;
+  final double pitch;
+}
+
+/// The one place that knows `map_get_pose`'s 5-slot buffer layout --
+/// everywhere else reads [MapPose] by name.
+MapPose _poseFromBuffer(Pointer<Double> buf) {
+  final slots = buf.asTypedList(5);
+  return MapPose(
+    lng: slots[0],
+    lat: slots[1],
+    zoom: slots[2],
+    bearing: slots[3],
+    pitch: slots[4],
+  );
+}
+
+/// Reusable native buffer for `map_get_pose`: allocated once, freed in
+/// [dispose] -- a per-tick read allocates nothing.
+class MapPoseBuffer {
+  final Pointer<Double> _buf = malloc<Double>(5);
+
+  /// Reads `engine`'s current pose into the native buffer, returning it as a
+  /// [MapPose], or null on failure (see [MapBindings.lastError]).
+  MapPose? read(Pointer<Void> engine) {
+    final status = MapBindings.instance.mapGetPose(engine, _buf);
+    if (status != MapStatus.ok) return null;
+    return _poseFromBuffer(_buf);
+  }
+
+  /// Releases the native buffer. Call once, when the owner is torn down.
+  void dispose() => malloc.free(_buf);
 }
