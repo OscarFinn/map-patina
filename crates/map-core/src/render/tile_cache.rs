@@ -20,6 +20,18 @@ struct Retry {
     not_before: Instant,
 }
 
+/// Tile-load activity over a resident set — whether anything is worth staying
+/// awake for. Computed per frame by `activity`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Activity {
+    /// Every resident tile is cached or tombstoned; nothing left to wait for.
+    Settled,
+    /// At least one tile is in flight or requestable right now.
+    Loading,
+    /// Only backed-off tiles remain; the earliest `not_before` among them.
+    RetryAt(Instant),
+}
+
 struct Entry<V> {
     value: V,
     /// The cache's own `tick` as of the last frame this tile was resident.
@@ -186,6 +198,30 @@ impl<V> TileCache<V> {
             }
         }
         evicted
+    }
+
+    /// Per-frame load activity over `resident`: loading now, quiet until a
+    /// backoff expires, or fully settled.
+    /// A retry whose backoff has already passed counts as `Loading` — only
+    /// strictly-future `not_before`s produce `RetryAt`.
+    pub fn activity(&self, resident: &[TileId], now: Instant) -> Activity {
+        let mut earliest: Option<Instant> = None;
+        let unresolved_residents = resident
+            .iter()
+            .copied()
+            .filter(|&id| !self.contains(id) && !self.is_absent(id));
+        for id in unresolved_residents {
+            if self.is_in_flight(id) {
+                return Activity::Loading;
+            }
+            match self.retry.get(&id) {
+                Some(r) if r.not_before > now => {
+                    earliest = Some(earliest.map_or(r.not_before, |e| e.min(r.not_before)))
+                }
+                _ => return Activity::Loading,
+            }
+        }
+        earliest.map_or(Activity::Settled, Activity::RetryAt)
     }
 
     #[cfg(test)]
@@ -480,6 +516,64 @@ mod tests {
             cache.missing(&[id], 10, t0),
             vec![id],
             "insert must clear retry state, not just membership"
+        );
+    }
+
+    #[test]
+    fn activity_is_settled_when_every_resident_tile_is_cached_or_absent() {
+        let mut cache: TileCache<u32> = TileCache::new();
+        let resident = vec![tile(1, 1), tile(2, 2)];
+        cache.begin_frame(&resident);
+        cache.insert(tile(1, 1), 1);
+        cache.mark_absent(tile(2, 2));
+
+        assert_eq!(cache.activity(&resident, Instant::now()), Activity::Settled);
+    }
+
+    #[test]
+    fn activity_is_loading_while_any_tile_is_unattempted_or_in_flight() {
+        let mut cache: TileCache<u32> = TileCache::new();
+        let resident = vec![tile(1, 1), tile(2, 2)];
+        cache.begin_frame(&resident);
+        cache.insert(tile(2, 2), 2);
+
+        // Never attempted: requestable right now.
+        assert_eq!(cache.activity(&resident, Instant::now()), Activity::Loading);
+
+        cache.mark_in_flight(tile(1, 1));
+        assert_eq!(cache.activity(&resident, Instant::now()), Activity::Loading);
+    }
+
+    #[test]
+    fn activity_treats_a_due_retry_as_loading() {
+        let mut cache: TileCache<u32> = TileCache::new();
+        let flaky = tile(7, 7);
+        let t0 = Instant::now();
+        cache.begin_frame(&[flaky]);
+        cache.mark_transient(flaky, t0);
+
+        // First backoff is 2s (base 1s * 2^1): pending until then, due after.
+        assert_eq!(
+            cache.activity(&[flaky], t0 + Duration::from_secs(2)),
+            Activity::Loading,
+            "an expired backoff is requestable, not a future wake"
+        );
+    }
+
+    #[test]
+    fn activity_reports_the_earliest_pending_retry() {
+        let mut cache: TileCache<u32> = TileCache::new();
+        let sooner = tile(1, 1);
+        let later = tile(2, 2);
+        let t0 = Instant::now();
+        cache.begin_frame(&[sooner, later]);
+        cache.mark_transient(sooner, t0); // not_before = t0 + 2s
+        cache.mark_transient(later, t0 + Duration::from_secs(1)); // not_before = t0 + 3s
+
+        assert_eq!(
+            cache.activity(&[later, sooner], t0),
+            Activity::RetryAt(t0 + Duration::from_secs(2)),
+            "the earliest not_before must win regardless of resident order"
         );
     }
 

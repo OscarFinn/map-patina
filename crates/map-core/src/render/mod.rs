@@ -59,6 +59,8 @@ use crate::tiles::{self, FillVertex, LineVertex, LoadOutcome, TileId, TileSource
 use gpu_tile::GpuTile;
 use tile_cache::TileCache;
 
+pub use tile_cache::Activity;
+
 /// Colour behind everything: what shows through the void beyond loaded tiles /
 /// the checkerboard's finite extent.
 const CLEAR_COLOR: wgpu::Color = wgpu::Color {
@@ -309,6 +311,8 @@ pub struct Engine {
     /// loaded, and the engine draws void (plus the checkerboard, if enabled).
     tile_source: Option<Box<dyn TileSource>>,
     tile_cache: TileCache<GpuTile>,
+    /// Tile-load activity as of the last `prepare_frame`; `Settled` until then.
+    content_activity: Activity,
 }
 
 /// Every device-resident pipeline/buffer that doesn't depend on the render
@@ -883,6 +887,7 @@ impl Engine {
 
             tile_source: None,
             tile_cache: TileCache::new(),
+            content_activity: Activity::Settled,
         }
     }
 
@@ -943,6 +948,11 @@ impl Engine {
             surface.configure(&self.device, config);
         }
         self.stencil_view = create_stencil_view(&self.device, width, height);
+    }
+
+    /// Tile-load activity as of the last `prepare_frame`.
+    pub fn content_activity(&self) -> Activity {
+        self.content_activity
     }
 
     /// Draws one frame with `camera`'s current pose. Returns `true` if the caller
@@ -1069,6 +1079,10 @@ impl Engine {
                 source.request(id);
                 self.tile_cache.mark_in_flight(id);
             }
+            self.content_activity = self.tile_cache.activity(&resident, now);
+        } else {
+            // No source: nothing will ever arrive, so never worth staying awake for.
+            self.content_activity = Activity::Settled;
         }
         // Evicted `GpuTile`s drop here, freeing their GPU buffers.
         self.tile_cache
