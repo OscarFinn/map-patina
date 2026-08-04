@@ -267,6 +267,12 @@ impl TouchController {
         }
     }
 
+    /// Whether any pointer is currently down -- read-only gesture-in-progress
+    /// check for arbitration (an eased camera write must not fight a live touch).
+    pub fn has_pointer_down(&self) -> bool {
+        !self.pointers.is_empty()
+    }
+
     /// A new pointer touched down. `pos` is logical px. Cancels any active
     /// fling — a touch during a fling stops map movement.
     pub fn touch_down(

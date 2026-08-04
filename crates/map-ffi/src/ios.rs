@@ -27,6 +27,7 @@ use objc2_metal::{
 };
 
 use map_core::camera::{Camera, Pose, Viewport};
+use map_core::ease::CameraAnimator;
 use map_core::inertia::Inertia;
 use map_core::input::TouchController;
 use map_core::render::Engine;
@@ -255,6 +256,7 @@ pub unsafe extern "C" fn map_init_ios_texture(
             last_pose: None,
             last_pose_change: std::time::Instant::now(),
             inertia: Inertia::new(),
+            animator: CameraAnimator::new(),
             touch: TouchController::new(),
             last_tick: None,
             clock_zero: std::time::Instant::now(),

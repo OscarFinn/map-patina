@@ -171,6 +171,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
             zoom: pose.zoom,
             bearing: pose.bearing,
             pitch: pose.pitch,
+            durationS: 0.0,
           );
         }
         final insets = _lastSetInsets;
@@ -229,13 +230,15 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
 
   // Null fields keep their current value at the FFI edge (see
   // MapBindings.mapSetCamera). No engine, no-op -- callers already guard on
-  // _enginePtr where that distinction matters.
+  // _enginePtr where that distinction matters. durationS is required at
+  // every call site -- no default instant/eased choice hides here.
   void _writeCamera({
     double? lng,
     double? lat,
     double? zoom,
     double? bearing,
     double? pitch,
+    required double durationS,
   }) {
     final address = _enginePtr;
     if (address == null) return;
@@ -247,6 +250,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
       zoom: zoom,
       bearing: bearing,
       pitch: pitch,
+      durationS: durationS,
     );
     if (status != MapStatus.ok) {
       debugPrint(
@@ -256,22 +260,28 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   }
 
   /// Writes a partial camera pose: null fields keep their current value.
-  /// The app's write path for dial streams and programmatic moves (e.g.
-  /// centre-on-user, drill-to-fit).
+  /// [ease] null -- instant; otherwise eases over that duration. The app's
+  /// write path for dial streams (null) and programmatic moves (e.g.
+  /// centre-on-user, drill-to-fit, or a genuine eased pan).
   void setCamera({
     double? lng,
     double? lat,
     double? zoom,
     double? bearing,
     double? pitch,
+    required Duration? ease,
   }) {
     if (_enginePtr == null) return;
+    final durationS = ease == null
+        ? 0.0
+        : ease.inMicroseconds / Duration.microsecondsPerSecond;
     _writeCamera(
       lng: lng,
       lat: lat,
       zoom: zoom,
       bearing: bearing,
       pitch: pitch,
+      durationS: durationS,
     );
     // A camera write is a wake path like any other -- same guard as touch.
     if (_ticker == null) _startTicker();

@@ -1,6 +1,7 @@
 //! map-core: the engine — camera, render, tiles, content, input.
 
 pub mod camera;
+pub mod ease;
 pub mod inertia;
 pub mod input;
 pub mod render;

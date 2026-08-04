@@ -18,6 +18,7 @@ use core::ffi::c_char;
 use glam::DVec2;
 
 use map_core::camera::{Camera, Pose, Viewport, lng_lat_to_world};
+use map_core::ease::CameraAnimator;
 use map_core::inertia::Inertia;
 use map_core::input::TouchController;
 use map_core::render::{Activity, Engine};
@@ -36,6 +37,7 @@ pub struct MapEngine {
     engine: Engine,
     camera: Camera,
     inertia: Inertia,
+    animator: CameraAnimator,
     touch: TouchController,
     last_tick: Option<Instant>,
     // Harness's single monotonic timebase: touch timestamps are
@@ -70,13 +72,13 @@ impl MapEngine {
     // Outlasts input-event gaps during continuous pan
     const POSE_IDLE_GRACE: Duration = Duration::from_millis(100);
 
-    /// Ticks the harness clock/inertia, then renders one frame — the
-    /// offscreen route (iOS external-texture) or the surface route,
+    /// Ticks the harness clock/inertia/animator, then renders one frame —
+    /// the offscreen route (iOS external-texture) or the surface route,
     /// whichever this engine was built for — and, on the offscreen route,
     /// fires the registered frame-ready callback with the rendered buffer
     /// index. Returns `map_render`'s tri-state status: pose still active
-    /// (flinging or within `POSE_IDLE_GRACE`), pose stable but tiles still
-    /// loading, or idle.
+    /// (flinging, easing, or within `POSE_IDLE_GRACE`), pose stable but
+    /// tiles still loading, or idle.
     fn render_and_notify(&mut self) -> i32 {
         let now = Instant::now();
         let dt = self
@@ -85,6 +87,7 @@ impl MapEngine {
         self.last_tick = Some(now);
 
         let flinging = self.inertia.tick(&mut self.camera, dt);
+        let animating = self.animator.tick(&mut self.camera, dt);
 
         let current = (self.camera.pose(), self.camera.viewport());
         let pose_changed = self.last_pose != Some(current);
@@ -101,9 +104,15 @@ impl MapEngine {
             self.engine.render(&self.camera);
         }
 
-        let pose_active = flinging || now - self.last_pose_change < Self::POSE_IDLE_GRACE;
+        let pose_active =
+            flinging || animating || now - self.last_pose_change < Self::POSE_IDLE_GRACE;
         let loading = matches!(self.engine.content_activity(), Activity::Loading);
-        render_status(pose_active, loading)
+        let status = render_status(pose_active, loading);
+        // Sleep stops the clock: the next wake's dt must not include the gap.
+        if status == 0 {
+            self.last_tick = None
+        }
+        status
     }
 
     #[cfg(target_os = "ios")]
@@ -222,7 +231,8 @@ pub unsafe extern "C" fn map_next_wake_ms(engine: *mut MapEngine) -> i64 {
 /// Phases: 0=down 1=move 2=up 3=cancel; any other value -> InvalidArgument.
 /// x/y pass straight through to the camera — no dpr math (locked; the camera
 /// is logical-native). up/cancel ignore x/y (accepted and discarded so the C
-/// signature stays uniform across phases).
+/// signature stays uniform across phases). Phase 0 also cancels any active
+/// camera ease — one pose driver at a time, touch wins.
 ///
 /// # Safety
 /// `engine` must be null or a pointer previously returned by an init fn and
@@ -253,9 +263,12 @@ pub unsafe extern "C" fn map_touch(
         let pos = DVec2::new(x, y);
 
         match phase {
-            0 => e
-                .touch
-                .touch_down(id, pos, t, &mut e.camera, &mut e.inertia),
+            0 => {
+                // Touch wins: a finger going down cancels any active ease.
+                e.animator.cancel_all();
+                e.touch
+                    .touch_down(id, pos, t, &mut e.camera, &mut e.inertia);
+            }
             1 => e
                 .touch
                 .touch_move(id, pos, t, &mut e.camera, &mut e.inertia),

@@ -241,7 +241,7 @@ class MapBindings {
   /// Overlays a partial pose write onto [engine]'s camera. Null fields keep
   /// their current value -- NaN only at this edge, app code never types the
   /// sentinel. Degrees for lng/lat/bearing/pitch, matching [mapGetPose].
-  /// Duration is always instant (`0.0`) at this point.
+  /// [durationS] seconds: `0.0` writes instantly, `> 0` eases.
   int mapSetCamera(
     Pointer<Void> engine, {
     double? lng,
@@ -249,6 +249,7 @@ class MapBindings {
     double? zoom,
     double? bearing,
     double? pitch,
+    required double durationS,
   }) => _mapSetCamera(
     engine,
     lng ?? double.nan,
@@ -256,7 +257,7 @@ class MapBindings {
     zoom ?? double.nan,
     bearing ?? double.nan,
     pitch ?? double.nan,
-    0.0,
+    durationS,
   );
 
   /// Sets [engine]'s content insets, logical px -- always a full set, no

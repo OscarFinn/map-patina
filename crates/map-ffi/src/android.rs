@@ -8,6 +8,7 @@
 use jni::sys::{jdouble, jint, jlong};
 use jni::{JNIEnv, objects::JObject};
 use map_core::camera::Camera;
+use map_core::ease::CameraAnimator;
 use map_core::inertia::Inertia;
 use map_core::{
     camera::{Pose, Viewport},
@@ -87,6 +88,7 @@ pub extern "system" fn Java_com_patina_map_MapJni_nativeInit<'local>(
             last_pose: None,
             last_pose_change: std::time::Instant::now(),
             inertia: Inertia::new(),
+            animator: CameraAnimator::new(),
             touch: map_core::input::TouchController::new(),
             last_tick: None,
             clock_zero: std::time::Instant::now(),
