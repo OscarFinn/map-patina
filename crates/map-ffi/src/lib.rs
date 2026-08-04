@@ -74,10 +74,10 @@ impl MapEngine {
     /// offscreen route (iOS external-texture) or the surface route,
     /// whichever this engine was built for — and, on the offscreen route,
     /// fires the registered frame-ready callback with the rendered buffer
-    /// index. Returns whether the caller should keep scheduling frames:
-    /// still flinging, the camera moved within `POSE_IDLE_GRACE`, or tiles
-    /// are still loading.
-    fn render_and_notify(&mut self) -> bool {
+    /// index. Returns `map_render`'s tri-state status: pose still active
+    /// (flinging or within `POSE_IDLE_GRACE`), pose stable but tiles still
+    /// loading, or idle.
+    fn render_and_notify(&mut self) -> i32 {
         let now = Instant::now();
         let dt = self
             .last_tick
@@ -101,9 +101,9 @@ impl MapEngine {
             self.engine.render(&self.camera);
         }
 
-        matches!(self.engine.content_activity(), Activity::Loading)
-            || flinging
-            || now - self.last_pose_change < Self::POSE_IDLE_GRACE
+        let pose_active = flinging || now - self.last_pose_change < Self::POSE_IDLE_GRACE;
+        let loading = matches!(self.engine.content_activity(), Activity::Loading);
+        render_status(pose_active, loading)
     }
 
     #[cfg(target_os = "ios")]
@@ -114,6 +114,19 @@ impl MapEngine {
     }
     #[cfg(not(target_os = "ios"))]
     fn notify_frame_ready(&self, _index: usize) {}
+}
+
+/// Maps this tick's pose-activity and content-loading state to `map_render`'s
+/// tri-state status. Pose activity wins over loading: a moving pose is
+/// status 1 even while tiles load.
+fn render_status(pose_active: bool, loading: bool) -> i32 {
+    if pose_active {
+        1
+    } else if loading {
+        2
+    } else {
+        0
+    }
 }
 
 /// Destroys a `MapEngine`, releasing everything it owns. Null is a no-op
@@ -136,10 +149,11 @@ pub unsafe extern "C" fn map_destroy(engine: *mut MapEngine) {
 
 /// Renders one frame with the current camera pose, after ticking any active
 /// inertia fling forward by the harness clock's elapsed dt.
-/// Returns 1 while another frame is needed (a fling still decaying, the camera
-/// moved within the pose-stillness grace, or tiles still loading), 0 when idle — the
-/// Dart ticker stops, consulting `map_next_wake_ms` for a scheduled resume —
-/// or a negative status code on failure.
+/// Returns a tri-state status: 1 = pose active (a fling still decaying, or
+/// the camera moved within the pose-stillness grace), 2 = pose stable but
+/// tiles still loading, 0 = idle (pose stable and content settled) — the
+/// Dart ticker stops only on 0, consulting `map_next_wake_ms` for a
+/// scheduled resume — or a negative status code on failure.
 ///
 /// # Safety
 /// `engine` must be null or a pointer previously returned by an init fn and
@@ -167,7 +181,7 @@ pub unsafe extern "C" fn map_render(engine: *mut MapEngine) -> i32 {
         }
         e.last_render_at = Some(start);
 
-        let result = if e.render_and_notify() { 1 } else { 0 };
+        let result = e.render_and_notify();
 
         // metric=map_render: entry -> return (tick + render/render_offscreen
         // dispatch + frame-ready notify).
@@ -471,6 +485,22 @@ mod tests {
     #[test]
     fn destroy_null_is_a_no_op() {
         unsafe { map_destroy(std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn render_status_active_pose_ignores_loading() {
+        assert_eq!(render_status(true, true), 1);
+        assert_eq!(render_status(true, false), 1);
+    }
+
+    #[test]
+    fn render_status_stable_pose_still_loading_is_two() {
+        assert_eq!(render_status(false, true), 2);
+    }
+
+    #[test]
+    fn render_status_stable_pose_not_loading_is_idle() {
+        assert_eq!(render_status(false, false), 0);
     }
 
     #[test]

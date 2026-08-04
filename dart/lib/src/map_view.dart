@@ -94,6 +94,12 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   );
 
   final ValueNotifier<MapPose?> _pose = ValueNotifier<MapPose?>(null);
+  final ValueNotifier<MapPose?> _settledPose = ValueNotifier<MapPose?>(null);
+
+  // Previous tick's pose-activity (map_render status == 1), for the
+  // active-to-stable edge that fires a settle. Starts true so a fresh or
+  // recreated engine fires one settle the first time it comes to rest.
+  bool _wasPoseActive = true;
 
   // Last pose a live engine published, captured in _resetFrameOutputs before
   // it nulls _pose -- so a recreated engine resumes where the dead one was.
@@ -115,6 +121,14 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   /// [projections], which is pixel-locked to the compositor). Null while
   /// there's no engine.
   ValueListenable<MapPose?> get pose => _pose;
+
+  /// Pose at the most recent settle -- the camera coming to rest, from a
+  /// gesture ending, a fling decaying, or a programmatic write landing.
+  /// Tiles may still be loading when a settle fires; this is pose
+  /// stability, not full idle. A new value is published per settle event --
+  /// the listener notification IS the signal, not the value alone. Null
+  /// until the first settle and after engine death.
+  ValueListenable<MapPose?> get settledPose => _settledPose;
 
   @override
   void initState() {
@@ -174,6 +188,8 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     _slotB = null;
     _writeToA = true;
     _pose.value = null;
+    _settledPose.value = null;
+    _wasPoseActive = true;
   }
 
   void _startTicker() {
@@ -304,7 +320,14 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
       _projectMarkers(engine);
       final pose = _poseBuffer.read(engine);
       if (pose != null) _pose.value = pose;
-      if (status == 1) return;
+      // Settle edge: active (1) last tick, pose-stable (2 or 0) this tick.
+      // No re-fire on 2 -> 0 -- tiles finishing is not a settle.
+      if (_wasPoseActive && status != 1 && pose != null) {
+        _settledPose.value = pose;
+      }
+      _wasPoseActive = status == 1;
+      // 1 = pose active, 2 = pose stable, tiles loading -- keep ticking.
+      if (status != 0) return;
       _stopTicker();
       // Idle. If tile retries are still backed off, wake when the earliest
       // one is due; the fire-time guard makes a stale timer a no-op.
@@ -444,6 +467,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     _projections.dispose();
     _poseBuffer.dispose();
     _pose.dispose();
+    _settledPose.dispose();
     super.dispose();
   }
 
