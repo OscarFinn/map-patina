@@ -48,10 +48,16 @@ class MapPatina extends StatefulWidget {
 
 /// Public so the host can reach [projections] via a `GlobalKey<MapPatinaState>`
 /// -- the widget itself takes no controller/callback param for this.
-class MapPatinaState extends State<MapPatina>
-    with SingleTickerProviderStateMixin {
+class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   late final MethodChannel _channel;
+
+  // Ticker is disposed and created across sleep/wake cycles therefore
+  // TickerProviderStateMixin rather than Single variant
   Ticker? _ticker;
+
+  // One-shot wake for idle-with-a-pending-tile-retry (see _onTick's idle
+  // path); any other wake path cancels it via _startTicker/_stopTicker.
+  Timer? _wakeTimer;
 
   // Engine handle as the raw address Kotlin sent; converted to a Pointer
   // only at each ffi call edge (locked boundary style).
@@ -125,11 +131,15 @@ class MapPatinaState extends State<MapPatina>
   }
 
   void _startTicker() {
+    _wakeTimer?.cancel();
+    _wakeTimer = null;
     _ticker?.dispose();
     _ticker = createTicker(_onTick)..start();
   }
 
   void _stopTicker() {
+    _wakeTimer?.cancel();
+    _wakeTimer = null;
     _ticker?.dispose();
     _ticker = null;
   }
@@ -165,6 +175,14 @@ class MapPatinaState extends State<MapPatina>
       _projectMarkers(engine);
       if (status == 1) return;
       _stopTicker();
+      // Idle. If tile retries are still backed off, wake when the earliest
+      // one is due; the fire-time guard makes a stale timer a no-op.
+      final wakeMs = MapBindings.instance.mapNextWakeMs(engine);
+      if (wakeMs >= 0) {
+        _wakeTimer = Timer(Duration(milliseconds: wakeMs), () {
+          if (_enginePtr != null && _ticker == null) _startTicker();
+        });
+      }
       return;
     }
     debugPrint(
@@ -238,17 +256,21 @@ class MapPatinaState extends State<MapPatina>
   }
 
   void _onPointerDown(PointerDownEvent event) {
-    // Third restart path alongside engineCreated and resize (see
-    // _maybeSendSetSize) -- a touch on an idle, engine-live map must wake
-    // the ticker back up.
+    // A touch on an idle, engine-live map must wake the ticker back up.
     if (_enginePtr != null && _ticker == null) {
       _startTicker();
     }
     _sendTouch(TouchPhase.down, event);
   }
 
-  void _onPointerMove(PointerMoveEvent event) =>
-      _sendTouch(TouchPhase.move, event);
+  void _onPointerMove(PointerMoveEvent event) {
+    // Not just down: idle can set in under a resting finger (pose stable,
+    // tiles settled), and the next move must resume rendering.
+    if (_enginePtr != null && _ticker == null) {
+      _startTicker();
+    }
+    _sendTouch(TouchPhase.move, event);
+  }
 
   void _onPointerUp(PointerUpEvent event) => _sendTouch(TouchPhase.up, event);
 
@@ -275,9 +297,8 @@ class MapPatinaState extends State<MapPatina>
         'dpr': dpr,
       }),
     );
-    // A stopped ticker restarts only via engineCreated, a resize, or a
-    // pointer-down (see _onPointerDown); tiles landing while idle do not
-    // wake it.
+    // A stopped ticker restarts via engineCreated, a touch, the retry wake
+    // timer, or this resize path.
     if (_enginePtr != null && _ticker == null) {
       _startTicker();
     }

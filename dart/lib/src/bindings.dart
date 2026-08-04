@@ -96,6 +96,9 @@ typedef _MapProjectPointsDart =
       Pointer<Double> out,
     );
 
+typedef _MapNextWakeMsNative = Int64 Function(Pointer<Void> engine);
+typedef _MapNextWakeMsDart = int Function(Pointer<Void> engine);
+
 /// Hand-written bindings for the map engine's C ABI.
 /// Android: loads `libmap_ffi.so` (already resident via Kotlin's
 /// `System.loadLibrary`; `open` just resolves symbols in that image). iOS:
@@ -108,6 +111,9 @@ class MapBindings {
           .asFunction(),
       _mapResize = lib
           .lookup<NativeFunction<_MapResizeNative>>('map_resize')
+          .asFunction(),
+      _mapNextWakeMs = lib
+          .lookup<NativeFunction<_MapNextWakeMsNative>>('map_next_wake_ms')
           .asFunction(),
       _mapDestroy = lib
           .lookup<NativeFunction<_MapDestroyNative>>('map_destroy')
@@ -156,6 +162,7 @@ class MapBindings {
 
   final _MapRenderDart _mapRender;
   final _MapResizeDart _mapResize;
+  final _MapNextWakeMsDart _mapNextWakeMs;
   final _MapDestroyDart _mapDestroy;
   final _MapLastErrorDart _mapLastError;
   final _MapSetTileSourceDart _mapSetTileSource;
@@ -168,6 +175,8 @@ class MapBindings {
 
   int mapResize(Pointer<Void> engine, int width, int height, double dpr) =>
       _mapResize(engine, width, height, dpr);
+
+  int mapNextWakeMs(Pointer<Void> engine) => _mapNextWakeMs(engine);
 
   void mapDestroy(Pointer<Void> engine) => _mapDestroy(engine);
 
