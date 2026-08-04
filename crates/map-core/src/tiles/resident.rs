@@ -455,9 +455,8 @@ mod tests {
 
     #[test]
     fn nearest_cached_ancestor_finds_a_padding_tile_when_nothing_else_is_cached() {
-        // Mirrors render::nearest_cached_ancestor's parent walk, reproduced
-        // locally: that fn is private to render/mod.rs, which is out of
-        // scope for this change.
+        // Local copy of render::nearest_cached_ancestor's parent walk —
+        // the real fn is private to render/mod.rs.
         fn nearest_cached_ancestor(
             id: TileId,
             is_cached: &impl Fn(TileId) -> bool,

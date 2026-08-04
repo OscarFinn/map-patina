@@ -49,7 +49,7 @@ pub struct MapEngine {
     last_render_at: Option<Instant>,
     #[cfg(target_os = "android")]
     native_window: ndk::native_window::NativeWindow,
-    // iOS external-texture route only (job 8 point 7): the callback
+    // iOS external-texture route only: the callback
     // `map_render` invokes after a successful offscreen render, with the
     // buffer index just rendered, plus the opaque context Swift's
     // `Unmanaged` recovers `self` from. `None`/null until
@@ -315,7 +315,7 @@ pub unsafe extern "C" fn map_set_perf_logging(engine: *mut MapEngine, enabled: i
 
 /// Redirects every per-frame `PATINA_PERF` line into the file at `path`,
 /// truncating it — file-only output, one file per run (never console; see
-/// `perf`'s module doc). The sink is process-global (mirrors the spike),
+/// `perf`'s module doc). The sink is process-global,
 /// not per-`engine`; `engine` is validated only, for the usual null-pointer
 /// convention.
 ///

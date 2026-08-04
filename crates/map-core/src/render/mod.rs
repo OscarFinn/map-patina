@@ -1576,19 +1576,13 @@ mod fallback_ancestor_tests {
     }
 }
 
-// Offscreen route (job 8 point 7, Run A): construction + round-robin index
-// cycling on a real headless wgpu device (Metal backend, no window/surface —
-// `new_offscreen` requests `compatible_surface: None`). Runs wherever a
-// headless adapter is available (confirmed on macOS/Metal in this repo's
-// dev environment); harmless to skip elsewhere since no CI wires this crate
-// up yet.
+// Offscreen path: construction + round-robin target cycling on a real
+// headless wgpu device (`compatible_surface: None`). Requires a working
+// adapter — CI installs lavapipe (mesa-vulkan-drivers) to provide one.
 //
-// NOT covered here: a "surface path unchanged" regression test. Unlike the
-// offscreen device, `Target::Surface` needs a real `wgpu::Surface`, which
-// needs a real window/layer handle (winit, `ANativeWindow`, `CAMetalLayer`)
-// — there's no headless way to construct one, so this is flagged rather
-// than faked. The 124 pre-existing map-core tests passing unmodified after
-// this refactor is the behaviour-preservation evidence for that path.
+// The surface path has no equivalent test: `Target::Surface` needs a real
+// window/layer handle (winit, `ANativeWindow`, `CAMetalLayer`), which
+// can't be constructed headlessly.
 #[cfg(test)]
 mod offscreen_tests {
     use super::*;

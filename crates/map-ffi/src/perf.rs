@@ -1,8 +1,8 @@
 //! File-only sink for per-frame `PATINA_PERF` lines. Global rather than
 //! per-`MapEngine`: one process runs one sink, and it must survive an
 //! engine destroy/recreate cycle (engine-death recovery) unbroken.
-//! Never falls back to the logger — Oscar's standing rule: per-frame
-//! console prints are unusable volume, only a file is analysable.
+//! Never falls back to the logger: per-frame console prints are unusable
+//! volume, only a file is analysable.
 
 use std::fs::File;
 use std::io::{self, BufWriter, Write};

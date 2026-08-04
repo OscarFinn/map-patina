@@ -4,7 +4,7 @@
 //! `recompute_gesture`) classify once as pitch or pan+zoom+rotate ("transform"),
 //! latched until the count changes. Any pointer-count change re-anchors every
 //! gesture from scratch (`recompute_gesture`, called nowhere else) so no delta
-//! ever spans a transition — same invariant as the spike's `TouchController`.
+//! ever spans a transition.
 
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
@@ -58,9 +58,7 @@ fn centroid_y(a: DVec2, b: DVec2) -> f64 {
     (a.y + b.y) / 2.0
 }
 
-/// One active gesture. `Idle`/`Pan` mirror the spike; `TwoFinger` replaces its
-/// two-finger arm and three-finger pitch stand-in (deleted — see the module
-/// doc and the parent brief's gate).
+/// One active gesture.
 enum Gesture {
     Idle,
     /// One finger: anchored pan.
@@ -104,7 +102,7 @@ enum TwoFingerMode {
     Classifying,
     /// Parallel vertical drag: drives pitch only.
     Pitch { centroid_from: f64 },
-    /// Pan + zoom live immediately (spike's single-pin two-finger arm);
+    /// Pan + zoom live immediately;
     /// bearing frozen until `cumulative_angle` crosses the lock-in threshold,
     /// then live (one-way) for the rest of the episode.
     Transform {
@@ -231,8 +229,7 @@ impl TwoFingerState {
                     inertia.record_rotate(camera.pose().bearing, mid, t);
                 }
 
-                // Re-pin: makes zoom/rotate read as "about the midpoint",
-                // same trick as the spike's single `drag_to` call.
+                // Re-pin: makes zoom/rotate read as "about the midpoint".
                 camera.drag_to(mid.x, mid.y, *anchor);
                 inertia.record_pan(camera.pose().centre, t);
 
