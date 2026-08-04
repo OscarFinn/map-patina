@@ -130,6 +130,10 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   /// until the first settle and after engine death.
   ValueListenable<MapPose?> get settledPose => _settledPose;
 
+  /// Whether the frame ticker is currently running (false = engine asleep).
+  /// Debug/diagnostic read for dev tooling; not a change signal.
+  bool get isTicking => _ticker != null;
+
   @override
   void initState() {
     super.initState();
