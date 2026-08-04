@@ -33,8 +33,8 @@ winit = "0.30.13"
 pollster = "1.0.1"
 env_logger = "0.11.11"
 
-# iOS external-texture route (job 8 point 7): imports Swift-owned
-# IOSurface-backed CVPixelBuffers as MTLTextures for wgpu's hal import path.
+# iOS external-texture route: imports Swift-owned IOSurface-backed
+# CVPixelBuffers as MTLTextures for wgpu's hal import path.
 # Pinned to the exact versions wgpu-hal 30's own (internal) objc2-metal
 # dependency uses (see wgpu-hal-30.0.0/Cargo.toml) — Cargo unifies features
 # across a single (crate, version) build, so enabling "objc2-io-surface"
