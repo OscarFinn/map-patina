@@ -104,6 +104,27 @@ typedef _MapGetPoseNative =
 typedef _MapGetPoseDart =
     int Function(Pointer<Void> engine, Pointer<Double> out);
 
+typedef _MapSetCameraNative =
+    Int32 Function(
+      Pointer<Void> engine,
+      Double lng,
+      Double lat,
+      Double zoom,
+      Double bearing,
+      Double pitch,
+      Double durationS,
+    );
+typedef _MapSetCameraDart =
+    int Function(
+      Pointer<Void> engine,
+      double lng,
+      double lat,
+      double zoom,
+      double bearing,
+      double pitch,
+      double durationS,
+    );
+
 /// Hand-written bindings for the map engine's C ABI.
 /// Android: loads `libmap_ffi.so` (already resident via Kotlin's
 /// `System.loadLibrary`; `open` just resolves symbols in that image). iOS:
@@ -122,6 +143,9 @@ class MapBindings {
           .asFunction(),
       _mapGetPose = lib
           .lookup<NativeFunction<_MapGetPoseNative>>('map_get_pose')
+          .asFunction(),
+      _mapSetCamera = lib
+          .lookup<NativeFunction<_MapSetCameraNative>>('map_set_camera')
           .asFunction(),
       _mapDestroy = lib
           .lookup<NativeFunction<_MapDestroyNative>>('map_destroy')
@@ -172,6 +196,7 @@ class MapBindings {
   final _MapResizeDart _mapResize;
   final _MapNextWakeMsDart _mapNextWakeMs;
   final _MapGetPoseDart _mapGetPose;
+  final _MapSetCameraDart _mapSetCamera;
   final _MapDestroyDart _mapDestroy;
   final _MapLastErrorDart _mapLastError;
   final _MapSetTileSourceDart _mapSetTileSource;
@@ -191,6 +216,27 @@ class MapBindings {
   /// into [out]. See [MapPoseBuffer] for the reused-buffer wrapper.
   int mapGetPose(Pointer<Void> engine, Pointer<Double> out) =>
       _mapGetPose(engine, out);
+
+  /// Overlays a partial pose write onto [engine]'s camera. Null fields keep
+  /// their current value -- NaN only at this edge, app code never types the
+  /// sentinel. Degrees for lng/lat/bearing/pitch, matching [mapGetPose].
+  /// Duration is always instant (`0.0`) at this point.
+  int mapSetCamera(
+    Pointer<Void> engine, {
+    double? lng,
+    double? lat,
+    double? zoom,
+    double? bearing,
+    double? pitch,
+  }) => _mapSetCamera(
+    engine,
+    lng ?? double.nan,
+    lat ?? double.nan,
+    zoom ?? double.nan,
+    bearing ?? double.nan,
+    pitch ?? double.nan,
+    0.0,
+  );
 
   void mapDestroy(Pointer<Void> engine) => _mapDestroy(engine);
 

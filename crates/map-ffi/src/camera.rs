@@ -1,9 +1,80 @@
 //! Camera entry points crossing the FFI boundary.
 
-use map_core::camera::world_to_lng_lat;
+use map_core::camera::{Pose, lng_lat_to_world, world_to_lng_lat};
 
 use crate::MapEngine;
 use crate::error::{self, MapStatus};
+
+/// Longitude validation bound (deg): the full range.
+const LNG_MAX_DEG: f64 = 180.0;
+/// Latitude validation bound (deg): Web Mercator's own limit.
+const LAT_MAX_DEG: f64 = 85.05113;
+
+/// Overlays a `map_set_camera` call's args onto `current`: NaN keeps that
+/// field, lng/lat convert to world via `lng_lat_to_world`, bearing/pitch
+/// degrees -> radians. Zoom/bearing are not range-validated here — `zoom`
+/// clamps in `Camera::set_pose`, `bearing` is unclamped. Pure function (no
+/// engine) so it unit-tests standalone; `Err` carries the
+/// `map_set_camera: ...` message.
+fn overlay_pose(
+    current: Pose,
+    lng: f64,
+    lat: f64,
+    zoom: f64,
+    bearing: f64,
+    pitch: f64,
+    duration_s: f64,
+) -> Result<Pose, String> {
+    for (name, v) in [
+        ("lng", lng),
+        ("lat", lat),
+        ("zoom", zoom),
+        ("bearing", bearing),
+        ("pitch", pitch),
+        ("duration_s", duration_s),
+    ] {
+        if v.is_infinite() {
+            return Err(format!("map_set_camera: infinite {name}"));
+        }
+    }
+
+    if lng.is_nan() != lat.is_nan() {
+        return Err("map_set_camera: lng/lat must be both-or-neither".to_string());
+    }
+
+    let centre = if lng.is_nan() {
+        current.centre
+    } else {
+        if !(-LNG_MAX_DEG..=LNG_MAX_DEG).contains(&lng) {
+            return Err("map_set_camera: lng out of range".to_string());
+        }
+        if !(-LAT_MAX_DEG..=LAT_MAX_DEG).contains(&lat) {
+            return Err("map_set_camera: lat out of range".to_string());
+        }
+        lng_lat_to_world(lng, lat)
+    };
+
+    // Catches NaN too (NaN != 0.0 is true) — a NaN duration is invalid,
+    // same as any other nonzero value.
+    if duration_s != 0.0 {
+        return Err("map_set_camera: nonzero duration unsupported".to_string());
+    }
+
+    Ok(Pose {
+        centre,
+        zoom: if zoom.is_nan() { current.zoom } else { zoom },
+        bearing: if bearing.is_nan() {
+            current.bearing
+        } else {
+            bearing.to_radians()
+        },
+        pitch: if pitch.is_nan() {
+            current.pitch
+        } else {
+            pitch.to_radians()
+        },
+    })
+}
 
 /// Writes the current camera pose as 5 doubles into `out`:
 /// `[lng, lat, zoom, bearing, pitch]`. lng/lat/bearing/pitch are degrees,
@@ -39,9 +110,51 @@ pub unsafe extern "C" fn map_get_pose(engine: *mut MapEngine, out: *mut f64) -> 
     })
 }
 
+/// Overlays a partial pose write onto the camera: NaN args keep that
+/// field's current value, per field. lng/lat convert through
+/// `lng_lat_to_world`; bearing/pitch degrees -> radians -- same units as
+/// `map_get_pose`, both directions. Applied via `Camera::set_pose`, so zoom
+/// clamps to the engine's range and pitch to its max; bearing is
+/// unclamped. A successful write cancels any active fling, the same
+/// mechanism touch-down uses -- one pose driver at a time.
+///
+/// `duration_s` must be `0.0`; nonzero is reserved for eased moves.
+///
+/// # Safety
+/// `engine` must be null or a pointer previously returned by an init fn and
+/// not yet passed to `map_destroy`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn map_set_camera(
+    engine: *mut MapEngine,
+    lng: f64,
+    lat: f64,
+    zoom: f64,
+    bearing: f64,
+    pitch: f64,
+    duration_s: f64,
+) -> i32 {
+    error::ffi_guard(|| {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return MapStatus::NullPointer.fail("map_set_camera: null engine pointer");
+        };
+
+        let pose = match overlay_pose(e.camera.pose(), lng, lat, zoom, bearing, pitch, duration_s) {
+            Ok(pose) => pose,
+            Err(msg) => return MapStatus::InvalidArgument.fail(&msg),
+        };
+
+        e.camera.set_pose(pose);
+        e.inertia.cancel_all();
+
+        MapStatus::Ok as i32
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::CStr;
+
+    use glam::DVec2;
 
     use super::*;
 
@@ -54,5 +167,139 @@ mod tests {
             let msg = CStr::from_ptr(error::map_last_error());
             assert_eq!(msg.to_str().unwrap(), "map_get_pose: null engine pointer");
         }
+    }
+
+    #[test]
+    fn set_camera_null_engine_fails() {
+        let status = unsafe { map_set_camera(std::ptr::null_mut(), 0.0, 0.0, 15.0, 0.0, 0.0, 0.0) };
+        assert_eq!(status, error::MapStatus::NullPointer as i32);
+        unsafe {
+            let msg = CStr::from_ptr(error::map_last_error());
+            assert_eq!(msg.to_str().unwrap(), "map_set_camera: null engine pointer");
+        }
+    }
+
+    fn base_pose() -> Pose {
+        Pose {
+            centre: DVec2::new(0.5, 0.5),
+            zoom: 15.0,
+            bearing: 0.1,
+            pitch: 0.2,
+        }
+    }
+
+    #[test]
+    fn overlay_pose_all_nan_keeps_current_pose() {
+        let current = base_pose();
+        let result = overlay_pose(
+            current,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(result, current);
+    }
+
+    #[test]
+    fn overlay_pose_each_field_nan_keeps_only_that_field() {
+        let current = base_pose();
+
+        let zoom_kept = overlay_pose(current, 10.0, 20.0, f64::NAN, 0.3, 0.1, 0.0).unwrap();
+        assert_eq!(zoom_kept.zoom, current.zoom);
+
+        let bearing_kept = overlay_pose(current, 10.0, 20.0, 16.0, f64::NAN, 0.1, 0.0).unwrap();
+        assert_eq!(bearing_kept.bearing, current.bearing);
+
+        let pitch_kept = overlay_pose(current, 10.0, 20.0, 16.0, 0.3, f64::NAN, 0.0).unwrap();
+        assert_eq!(pitch_kept.pitch, current.pitch);
+
+        let centre_kept = overlay_pose(current, f64::NAN, f64::NAN, 16.0, 0.3, 0.1, 0.0).unwrap();
+        assert_eq!(centre_kept.centre, current.centre);
+    }
+
+    #[test]
+    fn overlay_pose_lng_without_lat_is_rejected() {
+        let err = overlay_pose(base_pose(), 10.0, f64::NAN, 15.0, 0.0, 0.0, 0.0).unwrap_err();
+        assert_eq!(err, "map_set_camera: lng/lat must be both-or-neither");
+
+        let err = overlay_pose(base_pose(), f64::NAN, 10.0, 15.0, 0.0, 0.0, 0.0).unwrap_err();
+        assert_eq!(err, "map_set_camera: lng/lat must be both-or-neither");
+    }
+
+    #[test]
+    fn overlay_pose_infinite_argument_is_rejected() {
+        let template = [10.0_f64, 20.0, 15.0, 0.0, 0.0, 0.0];
+        for i in 0..template.len() {
+            let mut args = template;
+            args[i] = f64::INFINITY;
+            let err = overlay_pose(
+                base_pose(),
+                args[0],
+                args[1],
+                args[2],
+                args[3],
+                args[4],
+                args[5],
+            )
+            .unwrap_err();
+            assert!(
+                err.starts_with("map_set_camera: infinite"),
+                "arg index {i}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlay_pose_out_of_range_lat_is_rejected() {
+        let err = overlay_pose(base_pose(), 10.0, 90.0, 15.0, 0.0, 0.0, 0.0).unwrap_err();
+        assert_eq!(err, "map_set_camera: lat out of range");
+    }
+
+    #[test]
+    fn overlay_pose_out_of_range_lng_is_rejected() {
+        let err = overlay_pose(base_pose(), 200.0, 10.0, 15.0, 0.0, 0.0, 0.0).unwrap_err();
+        assert_eq!(err, "map_set_camera: lng out of range");
+    }
+
+    #[test]
+    fn overlay_pose_converts_degrees_to_radians() {
+        let result = overlay_pose(base_pose(), 90.0, 0.0, 15.0, 45.0, 30.0, 0.0).unwrap();
+        assert!((result.bearing - 45.0_f64.to_radians()).abs() < 1e-12);
+        assert!((result.pitch - 30.0_f64.to_radians()).abs() < 1e-12);
+        assert_eq!(result.centre, lng_lat_to_world(90.0, 0.0));
+    }
+
+    #[test]
+    fn overlay_pose_nonzero_duration_is_rejected() {
+        let err = overlay_pose(
+            base_pose(),
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            1.0,
+        )
+        .unwrap_err();
+        assert_eq!(err, "map_set_camera: nonzero duration unsupported");
+    }
+
+    #[test]
+    fn overlay_pose_nan_duration_is_rejected() {
+        let err = overlay_pose(
+            base_pose(),
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+        )
+        .unwrap_err();
+        assert_eq!(err, "map_set_camera: nonzero duration unsupported");
     }
 }

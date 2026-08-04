@@ -131,6 +131,17 @@ impl Camera {
         self.viewport = viewport;
     }
 
+    /// Overwrites the pose, clamping zoom/pitch to the same ranges gesture
+    /// input enforces (`zoom_at`/`pitch_by`'s clamps). Centre and bearing
+    /// pass through unchanged.
+    pub fn set_pose(&mut self, pose: Pose) {
+        self.pose = Pose {
+            zoom: pose.zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM),
+            pitch: pose.pitch.clamp(0.0, Self::MAX_PITCH_DEG.to_radians()),
+            ..pose
+        };
+    }
+
     /// Pixels per world unit at this zoom: `512 * 2^zoom` (512px-tile convention).
     pub fn scale(&self) -> f64 {
         512.0 * 2f64.powf(self.pose.zoom)
@@ -664,6 +675,92 @@ mod tests {
         let mut saturated = base;
         saturated.pitch_by(-1e12);
         assert!((saturated.pose().pitch - max_pitch).abs() < 1e-9);
+    }
+
+    #[test]
+    fn set_pose_clamps_zoom_below_floor() {
+        let mut cam = camera(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom: 18.0,
+                bearing: 0.0,
+                pitch: 0.0,
+            },
+            1000.0,
+            800.0,
+        );
+        cam.set_pose(Pose {
+            centre: DVec2::new(0.2, 0.3),
+            zoom: Camera::MIN_ZOOM - 5.0,
+            bearing: 1.0,
+            pitch: 0.0,
+        });
+        assert_eq!(cam.pose().zoom, Camera::MIN_ZOOM);
+    }
+
+    #[test]
+    fn set_pose_clamps_zoom_above_cap() {
+        let mut cam = camera(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom: 18.0,
+                bearing: 0.0,
+                pitch: 0.0,
+            },
+            1000.0,
+            800.0,
+        );
+        cam.set_pose(Pose {
+            centre: DVec2::new(0.2, 0.3),
+            zoom: Camera::MAX_ZOOM + 5.0,
+            bearing: 1.0,
+            pitch: 0.0,
+        });
+        assert_eq!(cam.pose().zoom, Camera::MAX_ZOOM);
+    }
+
+    #[test]
+    fn set_pose_clamps_pitch_at_max() {
+        let mut cam = camera(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom: 15.0,
+                bearing: 0.0,
+                pitch: 0.0,
+            },
+            1000.0,
+            800.0,
+        );
+        let max_pitch = Camera::MAX_PITCH_DEG.to_radians();
+        cam.set_pose(Pose {
+            centre: DVec2::new(0.2, 0.3),
+            zoom: 15.0,
+            bearing: 1.0,
+            pitch: max_pitch + 1.0,
+        });
+        assert_eq!(cam.pose().pitch, max_pitch);
+    }
+
+    #[test]
+    fn set_pose_stores_in_range_pose_exactly() {
+        let mut cam = camera(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom: 15.0,
+                bearing: 0.0,
+                pitch: 0.0,
+            },
+            1000.0,
+            800.0,
+        );
+        let in_range = Pose {
+            centre: DVec2::new(0.33, 0.77),
+            zoom: 16.5,
+            bearing: 2.1,
+            pitch: 0.5,
+        };
+        cam.set_pose(in_range);
+        assert_eq!(cam.pose(), in_range);
     }
 
     /// The point of the cos-space remap: the same screen-space drag produces

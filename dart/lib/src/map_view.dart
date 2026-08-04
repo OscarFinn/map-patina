@@ -29,6 +29,7 @@ class MapPatina extends StatefulWidget {
     required this.cacheDir,
     required this.apiKey,
     this.markerPoints,
+    this.initialPose,
   });
 
   /// Tile cache directory -- resolved and owned by the host app.
@@ -41,6 +42,12 @@ class MapPatina extends StatefulWidget {
   /// ...]`. Null or empty -- feature off, zero overhead. See
   /// [MapPatinaState.projections] for the projected result.
   final Float64List? markerPoints;
+
+  /// Pose applied on a truly fresh first engine only -- a recreated engine
+  /// instead resumes the last pose the dead one published. Null means the
+  /// engine boots with no pose write from this widget (see
+  /// [MapPatinaState._writeCamera]'s callers).
+  final MapPose? initialPose;
 
   @override
   MapPatinaState createState() => MapPatinaState();
@@ -88,6 +95,12 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
 
   final ValueNotifier<MapPose?> _pose = ValueNotifier<MapPose?>(null);
 
+  // Last pose a live engine published, captured in _resetFrameOutputs before
+  // it nulls _pose -- so a recreated engine resumes where the dead one was.
+  // Only a truly fresh first engine (this still null) falls back to
+  // widget.initialPose.
+  MapPose? _restorePose;
+
   /// Previous tick's projected marker points, flat x/y pairs in logical px
   /// (NaN pair = behind camera). Null while there's no previous tick yet
   /// (fresh engine) or [MapPatina.markerPoints] is off.
@@ -121,6 +134,22 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
         _enginePtr = enginePtr;
         setState(() => _textureId = args['textureId']! as int);
         _sendTileSource(enginePtr);
+        // Hot-restart guard: engineCreated before this widget ever sent
+        // setSize means the engine predates the widget (attach re-announce)
+        // and its live pose must not be stomped with initialPose. A cold
+        // engine can only exist after a setSize.
+        final pose = _lastSentWidth == null
+            ? _restorePose
+            : (_restorePose ?? widget.initialPose);
+        if (pose != null) {
+          _writeCamera(
+            lng: pose.lng,
+            lat: pose.lat,
+            zoom: pose.zoom,
+            bearing: pose.bearing,
+            pitch: pose.pitch,
+          );
+        }
         _startTicker();
       case 'surfaceDestroyed':
         // TEARDOWN CONTRACT: stop the ticker and drop the handle before
@@ -132,6 +161,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   }
 
   void _resetFrameOutputs() {
+    if (_pose.value != null) _restorePose = _pose.value;
     _projections.value = null;
     _slotA = null;
     _slotB = null;
@@ -168,6 +198,56 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
         '${MapBindings.instance.lastError()}',
       );
     }
+  }
+
+  // Null fields keep their current value at the FFI edge (see
+  // MapBindings.mapSetCamera). No engine, no-op -- callers already guard on
+  // _enginePtr where that distinction matters.
+  void _writeCamera({
+    double? lng,
+    double? lat,
+    double? zoom,
+    double? bearing,
+    double? pitch,
+  }) {
+    final address = _enginePtr;
+    if (address == null) return;
+    final engine = Pointer<Void>.fromAddress(address);
+    final status = MapBindings.instance.mapSetCamera(
+      engine,
+      lng: lng,
+      lat: lat,
+      zoom: zoom,
+      bearing: bearing,
+      pitch: pitch,
+    );
+    if (status != MapStatus.ok) {
+      debugPrint(
+        'MapPatina: map_set_camera failed: ${MapBindings.instance.lastError()}',
+      );
+    }
+  }
+
+  /// Writes a partial camera pose: null fields keep their current value.
+  /// The app's write path for dial streams and programmatic moves (e.g.
+  /// centre-on-user, drill-to-fit).
+  void setCamera({
+    double? lng,
+    double? lat,
+    double? zoom,
+    double? bearing,
+    double? pitch,
+  }) {
+    if (_enginePtr == null) return;
+    _writeCamera(
+      lng: lng,
+      lat: lat,
+      zoom: zoom,
+      bearing: bearing,
+      pitch: pitch,
+    );
+    // A camera write is a wake path like any other -- same guard as touch.
+    if (_ticker == null) _startTicker();
   }
 
   void _onTick(Duration elapsed) {
