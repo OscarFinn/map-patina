@@ -253,9 +253,19 @@ pub unsafe extern "C" fn map_touch(
     })
 }
 
+/// Rebuilds a viewport for a new surface size, carrying `current`'s insets
+/// forward. Resize is a surface-size change only; insets are the app's own
+/// panel interpretation of that surface and must survive it unchanged.
+fn resized_viewport(current: Viewport, width: u32, height: u32, dpr: f64) -> Viewport {
+    let mut viewport = Viewport::new(width as f64 / dpr, height as f64 / dpr);
+    viewport.insets = current.insets;
+    viewport
+}
+
 /// Reconfigures the render surface and camera viewport for a new size, e.g.
 /// rotation or fold/unfold. `width`/`height` are physical px; `dpr` refreshes
 /// the stored ratio because a fold can change panel density without teardown.
+/// Preserves the camera's current insets across the resize.
 ///
 /// # Safety
 /// `engine` must be null or a pointer previously returned by an init fn and
@@ -273,7 +283,7 @@ pub unsafe extern "C" fn map_resize(
         };
         e.engine.resize(width, height);
         e.camera
-            .set_viewport(Viewport::new(width as f64 / dpr, height as f64 / dpr));
+            .set_viewport(resized_viewport(e.camera.viewport(), width, height, dpr));
         e.dpr = dpr;
         error::MapStatus::Ok as i32
     })
@@ -454,11 +464,40 @@ pub unsafe extern "C" fn map_project_points(
 mod tests {
     use std::ffi::CStr;
 
+    use map_core::camera::Insets;
+
     use super::*;
 
     #[test]
     fn destroy_null_is_a_no_op() {
         unsafe { map_destroy(std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn resized_viewport_preserves_current_insets() {
+        let insets = Insets {
+            top: 100.0,
+            right: 40.0,
+            bottom: 20.0,
+            left: 200.0,
+        };
+        let current = Viewport {
+            size: DVec2::new(500.0, 400.0),
+            insets,
+            dpr: 1.0,
+        };
+
+        let resized = resized_viewport(current, 2000, 1600, 2.0);
+
+        assert_eq!(resized.insets, insets);
+        assert_eq!(resized.size, DVec2::new(1000.0, 800.0));
+    }
+
+    #[test]
+    fn resized_viewport_zero_insets_matches_viewport_new() {
+        let current = Viewport::new(500.0, 400.0);
+        let resized = resized_viewport(current, 2000, 1600, 2.0);
+        assert_eq!(resized, Viewport::new(1000.0, 800.0));
     }
 
     #[test]

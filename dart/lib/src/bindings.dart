@@ -125,6 +125,23 @@ typedef _MapSetCameraDart =
       double durationS,
     );
 
+typedef _MapSetInsetsNative =
+    Int32 Function(
+      Pointer<Void> engine,
+      Double top,
+      Double right,
+      Double bottom,
+      Double left,
+    );
+typedef _MapSetInsetsDart =
+    int Function(
+      Pointer<Void> engine,
+      double top,
+      double right,
+      double bottom,
+      double left,
+    );
+
 /// Hand-written bindings for the map engine's C ABI.
 /// Android: loads `libmap_ffi.so` (already resident via Kotlin's
 /// `System.loadLibrary`; `open` just resolves symbols in that image). iOS:
@@ -146,6 +163,9 @@ class MapBindings {
           .asFunction(),
       _mapSetCamera = lib
           .lookup<NativeFunction<_MapSetCameraNative>>('map_set_camera')
+          .asFunction(),
+      _mapSetInsets = lib
+          .lookup<NativeFunction<_MapSetInsetsNative>>('map_set_insets')
           .asFunction(),
       _mapDestroy = lib
           .lookup<NativeFunction<_MapDestroyNative>>('map_destroy')
@@ -197,6 +217,7 @@ class MapBindings {
   final _MapNextWakeMsDart _mapNextWakeMs;
   final _MapGetPoseDart _mapGetPose;
   final _MapSetCameraDart _mapSetCamera;
+  final _MapSetInsetsDart _mapSetInsets;
   final _MapDestroyDart _mapDestroy;
   final _MapLastErrorDart _mapLastError;
   final _MapSetTileSourceDart _mapSetTileSource;
@@ -237,6 +258,16 @@ class MapBindings {
     pitch ?? double.nan,
     0.0,
   );
+
+  /// Sets [engine]'s content insets, logical px -- always a full set, no
+  /// nullable semantics (unlike [mapSetCamera]'s partial-write fields).
+  int mapSetInsets(
+    Pointer<Void> engine, {
+    required double top,
+    required double right,
+    required double bottom,
+    required double left,
+  }) => _mapSetInsets(engine, top, right, bottom, left);
 
   void mapDestroy(Pointer<Void> engine) => _mapDestroy(engine);
 

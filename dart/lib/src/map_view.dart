@@ -101,6 +101,11 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // widget.initialPose.
   MapPose? _restorePose;
 
+  // Last insets the app set, reapplied on engineCreated -- a recreated
+  // engine boots with zero insets, but the app's own panel state hasn't
+  // changed. Null means the app has never called setInsets: zero is correct.
+  EdgeInsets? _lastSetInsets;
+
   /// Previous tick's projected marker points, flat x/y pairs in logical px
   /// (NaN pair = behind camera). Null while there's no previous tick yet
   /// (fresh engine) or [MapPatina.markerPoints] is off.
@@ -150,6 +155,8 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
             pitch: pose.pitch,
           );
         }
+        final insets = _lastSetInsets;
+        if (insets != null) _writeInsets(insets);
         _startTicker();
       case 'surfaceDestroyed':
         // TEARDOWN CONTRACT: stop the ticker and drop the handle before
@@ -247,6 +254,39 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
       pitch: pitch,
     );
     // A camera write is a wake path like any other -- same guard as touch.
+    if (_ticker == null) _startTicker();
+  }
+
+  // No engine, no-op -- callers already guard on _enginePtr where that
+  // distinction matters (matches _writeCamera).
+  void _writeInsets(EdgeInsets insets) {
+    final address = _enginePtr;
+    if (address == null) return;
+    final engine = Pointer<Void>.fromAddress(address);
+    final status = MapBindings.instance.mapSetInsets(
+      engine,
+      top: insets.top,
+      right: insets.right,
+      bottom: insets.bottom,
+      left: insets.left,
+    );
+    if (status != MapStatus.ok) {
+      debugPrint(
+        'MapPatina: map_set_insets failed: ${MapBindings.instance.lastError()}',
+      );
+    }
+  }
+
+  /// Sets the map's content insets (logical px, matching [EdgeInsets]'
+  /// units): the app's panel/overlay chrome, expressed so the camera centre
+  /// moves off the surface centre rather than the widget shrinking. Remembered
+  /// and reapplied across engine recreation.
+  void setInsets(EdgeInsets insets) {
+    _lastSetInsets = insets;
+    if (_enginePtr == null) return;
+    _writeInsets(insets);
+    // An inset change moves the rendered centre -- same wake guard as
+    // setCamera; the engine's pose/viewport snapshot keeps ticking through it.
     if (_ticker == null) _startTicker();
   }
 

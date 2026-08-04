@@ -200,7 +200,22 @@ impl Camera {
         let cam_z = DMat4::from_translation(dvec3(0.0, 0.0, -d));
         let cam_perspective = perspective(cam_fov, vx / vy, d / 10.0, d * 50.0);
 
-        cam_perspective * cam_z * cam_pitch * cam_bearing * y_flip * cam_translation
+        // Post-projection NDC translation moving the pose centre off clip-space
+        // origin, onto the inset-reduced viewport's centre. A 4x4 translation
+        // matrix scales its offset by the input's w, so applied here (after the
+        // perspective divide's w is set) it's a depth-independent NDC shift, not
+        // a world-space one. Screen space is Y-down, clip space is Y-up, so a
+        // bottom-heavier inset (more bottom than top) must push the centre up in
+        // NDC (+y) to land lower on screen -- opposite sign to the x axis, where
+        // NDC and screen agree in direction.
+        let insets = self.viewport.insets;
+        let ndc_shift = DMat4::from_translation(dvec3(
+            (insets.left - insets.right) / vx,
+            (insets.bottom - insets.top) / vy,
+            0.0,
+        ));
+
+        ndc_shift * cam_perspective * cam_z * cam_pitch * cam_bearing * y_flip * cam_translation
     }
 
     /// Zoom in/out about a screen point: the world point under `(cx, cy)` is
@@ -409,6 +424,17 @@ mod tests {
 
     fn camera(pose: Pose, w: f64, h: f64) -> Camera {
         Camera::new(pose, Viewport::new(w, h))
+    }
+
+    fn camera_with_insets(pose: Pose, w: f64, h: f64, insets: Insets) -> Camera {
+        Camera::new(
+            pose,
+            Viewport {
+                size: DVec2::new(w, h),
+                insets,
+                dpr: 1.0,
+            },
+        )
     }
 
     /// Drives pitch to an exact angle through `pitch_by` (no private-field access):
@@ -1003,6 +1029,102 @@ mod tests {
         assert!(
             (ratio - 2.0).abs() < 1e-9,
             "one zoom level in must halve centre depth, ratio {ratio}"
+        );
+    }
+
+    #[test]
+    fn world_to_screen_lands_pose_centre_on_inset_reduced_viewport_centre() {
+        let (w, h) = (1000.0, 800.0);
+        let insets = Insets {
+            top: 120.0,
+            right: 40.0,
+            bottom: 20.0,
+            left: 200.0,
+        };
+        let usable_centre = DVec2::new(
+            insets.left + (w - insets.left - insets.right) / 2.0,
+            insets.top + (h - insets.top - insets.bottom) / 2.0,
+        );
+
+        // (pitch_deg, bearing_deg) -- centre projection must hold at every tilt/rotation.
+        for (pitch_deg, bearing_deg) in
+            [(0.0_f64, 0.0_f64), (0.0, 137.0), (45.0, 0.0), (55.0, 210.0)]
+        {
+            let mut cam = camera_with_insets(
+                Pose {
+                    centre: DVec2::new(0.37, 0.62),
+                    zoom: 12.0,
+                    bearing: 0.0,
+                    pitch: 0.0,
+                },
+                w,
+                h,
+                insets,
+            );
+            set_pitch_deg(&mut cam, pitch_deg);
+            cam.rotate_by(bearing_deg.to_radians());
+
+            let screen = cam.world_to_screen(cam.pose().centre).unwrap();
+            assert!(
+                (screen - usable_centre).length() < 1e-6,
+                "pitch={pitch_deg} bearing={bearing_deg}: expected {usable_centre:?}, got {screen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn screen_to_world_of_usable_centre_returns_pose_centre() {
+        let (w, h) = (1000.0, 800.0);
+        let insets = Insets {
+            top: 120.0,
+            right: 40.0,
+            bottom: 20.0,
+            left: 200.0,
+        };
+        let usable_centre = DVec2::new(
+            insets.left + (w - insets.left - insets.right) / 2.0,
+            insets.top + (h - insets.top - insets.bottom) / 2.0,
+        );
+
+        let mut cam = camera_with_insets(
+            Pose {
+                centre: DVec2::new(0.37, 0.62),
+                zoom: 12.0,
+                bearing: 0.0,
+                pitch: 0.0,
+            },
+            w,
+            h,
+            insets,
+        );
+        set_pitch_deg(&mut cam, 30.0);
+        cam.rotate_by(80.0_f64.to_radians());
+
+        let world = cam.screen_to_world(usable_centre.x, usable_centre.y);
+        assert!(
+            (world - cam.pose().centre).length() < 1e-9,
+            "expected pose centre {:?}, got {world:?}",
+            cam.pose().centre
+        );
+    }
+
+    #[test]
+    fn zero_insets_project_pose_centre_to_surface_centre() {
+        let (w, h) = (1000.0, 800.0);
+        let cam = camera(
+            Pose {
+                centre: DVec2::new(0.4, 0.3),
+                zoom: 14.0,
+                bearing: 25.0_f64.to_radians(),
+                pitch: 0.0,
+            },
+            w,
+            h,
+        );
+        let screen = cam.world_to_screen(cam.pose().centre).unwrap();
+        assert!(
+            (screen - DVec2::new(w / 2.0, h / 2.0)).length() < 1e-9,
+            "expected surface centre, got {screen:?}"
         );
     }
 }

@@ -1,6 +1,6 @@
 //! Camera entry points crossing the FFI boundary.
 
-use map_core::camera::{Pose, lng_lat_to_world, world_to_lng_lat};
+use map_core::camera::{Insets, Pose, Viewport, lng_lat_to_world, world_to_lng_lat};
 
 use crate::MapEngine;
 use crate::error::{self, MapStatus};
@@ -150,6 +150,79 @@ pub unsafe extern "C" fn map_set_camera(
     })
 }
 
+/// Validates a `map_set_insets` call's args against the current viewport size:
+/// non-finite or negative -> per-field error; an inset pair leaving no usable
+/// rect (`left + right >=` width or `top + bottom >=` height) -> error. Pure
+/// function (no engine) so it unit-tests standalone; `Err` carries the
+/// `map_set_insets: ...` message.
+fn validate_insets(
+    viewport_size: glam::DVec2,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    left: f64,
+) -> Result<Insets, String> {
+    for (name, v) in [
+        ("top", top),
+        ("right", right),
+        ("bottom", bottom),
+        ("left", left),
+    ] {
+        if !v.is_finite() {
+            return Err(format!("map_set_insets: non-finite {name}"));
+        }
+        if v < 0.0 {
+            return Err(format!("map_set_insets: negative {name}"));
+        }
+    }
+
+    if left + right >= viewport_size.x {
+        return Err("map_set_insets: left + right leaves no usable width".to_string());
+    }
+    if top + bottom >= viewport_size.y {
+        return Err("map_set_insets: top + bottom leaves no usable height".to_string());
+    }
+
+    Ok(Insets {
+        top,
+        right,
+        bottom,
+        left,
+    })
+}
+
+/// Sets the camera's content insets (logical px): the pose centre projects to
+/// the centre of the inset-reduced viewport rather than the surface centre.
+/// Applied via `Camera::set_viewport`, keeping the current size/dpr.
+///
+/// # Safety
+/// `engine` must be null or a pointer previously returned by an init fn and
+/// not yet passed to `map_destroy`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn map_set_insets(
+    engine: *mut MapEngine,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    left: f64,
+) -> i32 {
+    error::ffi_guard(|| {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return MapStatus::NullPointer.fail("map_set_insets: null engine pointer");
+        };
+
+        let viewport = e.camera.viewport();
+        let insets = match validate_insets(viewport.size, top, right, bottom, left) {
+            Ok(insets) => insets,
+            Err(msg) => return MapStatus::InvalidArgument.fail(&msg),
+        };
+
+        e.camera.set_viewport(Viewport { insets, ..viewport });
+
+        MapStatus::Ok as i32
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::CStr;
@@ -177,6 +250,61 @@ mod tests {
             let msg = CStr::from_ptr(error::map_last_error());
             assert_eq!(msg.to_str().unwrap(), "map_set_camera: null engine pointer");
         }
+    }
+
+    #[test]
+    fn set_insets_null_engine_fails() {
+        let status = unsafe { map_set_insets(std::ptr::null_mut(), 0.0, 0.0, 0.0, 0.0) };
+        assert_eq!(status, error::MapStatus::NullPointer as i32);
+        unsafe {
+            let msg = CStr::from_ptr(error::map_last_error());
+            assert_eq!(msg.to_str().unwrap(), "map_set_insets: null engine pointer");
+        }
+    }
+
+    #[test]
+    fn validate_insets_non_finite_is_rejected() {
+        let size = DVec2::new(1000.0, 800.0);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = validate_insets(size, bad, 0.0, 0.0, 0.0).unwrap_err();
+            assert_eq!(err, "map_set_insets: non-finite top");
+        }
+    }
+
+    #[test]
+    fn validate_insets_negative_is_rejected() {
+        let size = DVec2::new(1000.0, 800.0);
+        let err = validate_insets(size, 0.0, -1.0, 0.0, 0.0).unwrap_err();
+        assert_eq!(err, "map_set_insets: negative right");
+    }
+
+    #[test]
+    fn validate_insets_rejects_zero_usable_width() {
+        let size = DVec2::new(1000.0, 800.0);
+        let err = validate_insets(size, 0.0, 500.0, 0.0, 500.0).unwrap_err();
+        assert_eq!(err, "map_set_insets: left + right leaves no usable width");
+    }
+
+    #[test]
+    fn validate_insets_rejects_zero_usable_height() {
+        let size = DVec2::new(1000.0, 800.0);
+        let err = validate_insets(size, 400.0, 0.0, 400.0, 0.0).unwrap_err();
+        assert_eq!(err, "map_set_insets: top + bottom leaves no usable height");
+    }
+
+    #[test]
+    fn validate_insets_accepts_a_valid_set() {
+        let size = DVec2::new(1000.0, 800.0);
+        let insets = validate_insets(size, 100.0, 40.0, 20.0, 200.0).unwrap();
+        assert_eq!(
+            insets,
+            Insets {
+                top: 100.0,
+                right: 40.0,
+                bottom: 20.0,
+                left: 200.0,
+            }
+        );
     }
 
     fn base_pose() -> Pose {
