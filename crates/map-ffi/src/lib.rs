@@ -10,16 +10,16 @@ mod android;
 #[cfg(target_os = "ios")]
 mod ios;
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use core::ffi::c_char;
 
 use glam::DVec2;
 
-use map_core::camera::{Camera, Viewport, lng_lat_to_world};
+use map_core::camera::{Camera, Pose, Viewport, lng_lat_to_world};
 use map_core::inertia::Inertia;
 use map_core::input::TouchController;
-use map_core::render::Engine;
+use map_core::render::{Activity, Engine};
 use map_core::tiles::HttpTileSource;
 
 use crate::error::MapStatus;
@@ -47,6 +47,11 @@ pub struct MapEngine {
     // render_interval line — `None` until the first render.
     perf_logging: bool,
     last_render_at: Option<Instant>,
+    // Previous frame's camera snapshot — the did-anything-move input to
+    // `render_and_notify`'s keep-ticking result. `None` until the first frame.
+    last_pose: Option<(Pose, Viewport)>,
+    // When `last_pose` last changed; creation time until then.
+    last_pose_change: Instant,
     #[cfg(target_os = "android")]
     native_window: ndk::native_window::NativeWindow,
     // iOS external-texture route only: the callback
@@ -61,12 +66,16 @@ pub struct MapEngine {
 }
 
 impl MapEngine {
+    // Outlasts input-event gaps during continuous pan
+    const POSE_IDLE_GRACE: Duration = Duration::from_millis(100);
+
     /// Ticks the harness clock/inertia, then renders one frame — the
     /// offscreen route (iOS external-texture) or the surface route,
     /// whichever this engine was built for — and, on the offscreen route,
     /// fires the registered frame-ready callback with the rendered buffer
-    /// index. Returns whether the caller should keep scheduling frames
-    /// (rendered-and-visible, or still flinging).
+    /// index. Returns whether the caller should keep scheduling frames:
+    /// still flinging, the camera moved within `POSE_IDLE_GRACE`, or tiles
+    /// are still loading.
     fn render_and_notify(&mut self) -> bool {
         let now = Instant::now();
         let dt = self
@@ -76,19 +85,24 @@ impl MapEngine {
 
         let flinging = self.inertia.tick(&mut self.camera, dt);
 
-        let rendered = if self.engine.is_offscreen() {
-            match self.engine.render_offscreen(&self.camera) {
-                Some(index) => {
-                    self.notify_frame_ready(index);
-                    true
-                }
-                None => false,
+        let current = (self.camera.pose(), self.camera.viewport());
+        let pose_changed = self.last_pose != Some(current);
+        if pose_changed {
+            self.last_pose_change = now;
+        }
+        self.last_pose = Some(current);
+
+        if self.engine.is_offscreen() {
+            if let Some(index) = self.engine.render_offscreen(&self.camera) {
+                self.notify_frame_ready(index);
             }
         } else {
-            self.engine.render(&self.camera)
-        };
+            self.engine.render(&self.camera);
+        }
 
-        rendered || flinging
+        matches!(self.engine.content_activity(), Activity::Loading)
+            || flinging
+            || now - self.last_pose_change < Self::POSE_IDLE_GRACE
     }
 
     #[cfg(target_os = "ios")]
@@ -121,9 +135,10 @@ pub unsafe extern "C" fn map_destroy(engine: *mut MapEngine) {
 
 /// Renders one frame with the current camera pose, after ticking any active
 /// inertia fling forward by the harness clock's elapsed dt.
-/// Returns 1 if the engine is visible or animating (content still loading, or
-/// a fling still decaying), 0 when idle — the Dart ticker uses this to stop
-/// scheduling frames — or a negative status code on failure.
+/// Returns 1 while another frame is needed (a fling still decaying, the camera
+/// moved within the pose-stillness grace, or tiles still loading), 0 when idle — the
+/// Dart ticker stops, consulting `map_next_wake_ms` for a scheduled resume —
+/// or a negative status code on failure.
 ///
 /// # Safety
 /// `engine` must be null or a pointer previously returned by an init fn and
@@ -163,6 +178,27 @@ pub unsafe extern "C" fn map_render(engine: *mut MapEngine) -> i32 {
         }
 
         result
+    })
+}
+
+/// Milliseconds until the earliest pending tile-retry backoff expires, or -1
+/// when nothing is scheduled (sleep until input). Meaningful right after
+/// `map_render` returns 0 — the caller sets a one-shot timer to resume ticking.
+///
+/// # Safety
+/// `engine` must be null or a pointer previously returned by an init fn and
+/// not yet passed to `map_destroy`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn map_next_wake_ms(engine: *mut MapEngine) -> i64 {
+    error::ffi_guard_or(-1, || {
+        let Some(e) = (unsafe { engine.as_ref() }) else {
+            error::MapStatus::NullPointer.fail("map_next_wake_ms: null engine pointer");
+            return -1;
+        };
+        match e.engine.content_activity() {
+            Activity::RetryAt(t) => t.saturating_duration_since(Instant::now()).as_millis() as i64,
+            _ => -1,
+        }
     })
 }
 

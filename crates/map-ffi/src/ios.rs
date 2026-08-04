@@ -252,6 +252,8 @@ pub unsafe extern "C" fn map_init_ios_texture(
         let map_engine = Box::new(MapEngine {
             engine,
             camera,
+            last_pose: None,
+            last_pose_change: std::time::Instant::now(),
             inertia: Inertia::new(),
             touch: TouchController::new(),
             last_tick: None,
