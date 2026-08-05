@@ -4,5 +4,6 @@ pub mod camera;
 pub mod ease;
 pub mod inertia;
 pub mod input;
+pub mod oklab;
 pub mod render;
 pub mod tiles;

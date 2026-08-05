@@ -1,4 +1,5 @@
 mod app;
+mod palette;
 
 use app::App;
 use winit::event_loop::EventLoop;

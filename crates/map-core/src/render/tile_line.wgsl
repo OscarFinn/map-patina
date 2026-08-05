@@ -1,18 +1,19 @@
 // Per-tile placement transform, same contract as tile_fill.wgsl's.
 var<immediate> transform: mat4x4f;
 
-// Half-width per `style::LineClass` width-class index, in tile-local (normalized
-// mercator) units, re-evaluated and re-uploaded once per frame from
-// `style::width_px` at the camera's current zoom — see `render::mod`'s doc.
+// Half-width per `style::Paint` row (line rows 0-10 + the debug row; fill-row
+// slots stay zero, never indexed), in tile-local (normalized mercator) units,
+// re-evaluated and re-uploaded once per frame from `style::width_px` at the
+// camera's current zoom — see `render::mod`'s doc.
 // Only `.x` of each slot is used; array-of-vec4 (not array<f32>) sidesteps
 // WGSL's 16-byte-stride rule for scalar arrays in uniform buffers.
-// 11: must match `style::LineClass`'s variant count.
+// 21: must match `Paint::COUNT`.
 @group(0) @binding(0)
-var<uniform> half_widths: array<vec4f, 11>;
+var<uniform> half_widths: array<vec4f, 21>;
 
-// One row per `style::Paint` variant. 17: must match `Paint::COUNT`.
+// One row per `style::Paint` variant. 21: must match `Paint::COUNT`.
 @group(1) @binding(0)
-var<uniform> palette: array<vec4f, 17>;
+var<uniform> palette: array<vec4f, 21>;
 
 struct VsOut {
     @builtin(position) pos: vec4f,

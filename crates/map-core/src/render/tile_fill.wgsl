@@ -3,9 +3,9 @@
 // tile's draw call (see `render::mod`'s doc on why immediates, not a bind group).
 var<immediate> transform: mat4x4f;
 
-// One row per `style::Paint` variant. 17: must match `Paint::COUNT`.
+// One row per `style::Paint` variant. 21: must match `Paint::COUNT`.
 @group(0) @binding(0)
-var<uniform> palette: array<vec4f, 17>;
+var<uniform> palette: array<vec4f, 21>;
 
 struct VsOut {
     @builtin(position) pos: vec4f,

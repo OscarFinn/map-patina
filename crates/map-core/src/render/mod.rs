@@ -169,10 +169,16 @@ fn create_stencil_view(device: &Device, width: u32, height: u32) -> TextureView 
     texture.create_view(&Default::default())
 }
 
-/// One uniform slot per `tiles::LineClass` variant (currently 11, including
-/// `Waterway`) — must track that enum's variant count; `LINE_DRAW_ORDER` lists
-/// every variant exactly once, so its length is the authoritative source.
-const WIDTH_CLASS_COUNT: usize = tiles::LINE_DRAW_ORDER.len();
+/// One uniform slot per `tiles::Paint` row — line vertices index the width
+/// uniform by their paint row (rows 0-10 = `LineClass`), and sizing it to the
+/// full palette keeps the debug row's index in bounds too. Fill-row slots stay
+/// zero, never read.
+const WIDTH_CLASS_COUNT: usize = Paint::COUNT;
+
+/// On-screen width of `Paint::Debug` lines (unclassified features surfaced by
+/// `tessellate`'s debug flag), logical px. Fixed: debug geometry has no zoom
+/// curve of its own.
+const DEBUG_LINE_WIDTH_PX: f32 = 2.0;
 
 /// Unit-quad vertex: mesh-local position only. Shared by the band overlay
 /// (colour rides its immediate block, see `BandOverlayImmediate`) and the
@@ -298,7 +304,11 @@ pub struct Engine {
     last_band_log: Option<Instant>,
 
     fill_pipeline: RenderPipeline,
+
+    palette_buffer: Buffer,
     palette_bind_group: BindGroup,
+    palette_srgb_target: bool,
+
     line_pipeline: RenderPipeline,
     /// Per-`LineClass` half-width, tile-local units, re-evaluated from
     /// `tiles::width_px` at the camera's zoom and rewritten once per frame —
@@ -337,7 +347,11 @@ struct Pipelines {
     band_overlay_pipeline: RenderPipeline,
 
     fill_pipeline: RenderPipeline,
+
+    palette_buffer: Buffer,
     palette_bind_group: BindGroup,
+    palette_srgb_target: bool,
+
     line_pipeline: RenderPipeline,
     line_widths_buffer: Buffer,
     line_widths_bind_group: BindGroup,
@@ -485,15 +499,15 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
         label: Some("Tile Fill Shader"),
         source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("tile_fill.wgsl"))),
     });
-    let mut palette = [[0.0f32; 4]; Paint::COUNT];
+    let mut colors = [[0.0f32; 3]; Paint::COUNT];
     for paint in Paint::ALL {
-        let [r, g, b] = paint.color();
-        palette[paint as usize] = [r, g, b, 1.0];
+        colors[paint as usize] = paint.color();
     }
+    let palette_srgb_target = color_format.is_srgb();
     let palette_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("Palette Buffer"),
-        contents: bytemuck::bytes_of(&palette),
-        usage: wgpu::BufferUsages::UNIFORM,
+        contents: bytemuck::bytes_of(&pad_palette(&colors, palette_srgb_target)),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
     });
     let palette_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
         label: Some("Palette Bind Group Layout"),
@@ -758,7 +772,11 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
         band_overlay_pipeline,
 
         fill_pipeline,
+
+        palette_buffer,
         palette_bind_group,
+        palette_srgb_target,
+
         line_pipeline,
         line_widths_buffer,
         line_widths_bind_group,
@@ -866,6 +884,7 @@ impl Engine {
         let stencil_view = create_stencil_view(&device, config.width, config.height);
         let pipelines = build_pipelines(&device, config.format);
 
+        log::info!("config format: {:?}", config.format);
         Self::from_parts(
             Target::Surface { surface, config },
             device,
@@ -912,7 +931,11 @@ impl Engine {
             last_band_log: None,
 
             fill_pipeline: pipelines.fill_pipeline,
+
+            palette_buffer: pipelines.palette_buffer,
             palette_bind_group: pipelines.palette_bind_group,
+            palette_srgb_target: pipelines.palette_srgb_target,
+
             line_pipeline: pipelines.line_pipeline,
             line_widths_buffer: pipelines.line_widths_buffer,
             line_widths_bind_group: pipelines.line_widths_bind_group,
@@ -962,6 +985,16 @@ impl Engine {
             } else {
                 "off"
             }
+        );
+    }
+
+    /// Replaces every palette row's colour — takes effect from the next frame.
+    /// Row order is `Paint`'s (see `Paint::ALL`).
+    pub fn set_palette(&mut self, colors: &[[f32; 3]; Paint::COUNT]) {
+        self.queue.write_buffer(
+            &self.palette_buffer,
+            0,
+            bytemuck::bytes_of(&pad_palette(colors, self.palette_srgb_target)),
         );
     }
 
@@ -1150,8 +1183,10 @@ impl Engine {
             // px -> tile-local is exactly the camera's px-per-world-unit scale;
             // no further per-tile conversion is needed at draw time.
             let half_width_local = (width_px(class, zoom) as f64 * 0.5 / camera.scale()) as f32;
-            widths[class.width_class_index() as usize][0] = half_width_local;
+            widths[class.paint() as usize][0] = half_width_local;
         }
+        widths[Paint::Debug as usize][0] =
+            (DEBUG_LINE_WIDTH_PX as f64 * 0.5 / camera.scale()) as f32;
         self.queue
             .write_buffer(&self.line_widths_buffer, 0, bytemuck::bytes_of(&widths));
 
@@ -1306,6 +1341,22 @@ impl Engine {
         }
         encoder.finish()
     }
+}
+
+/// Pads per-row RGB to the vec4 layout the palette uniform holds. Authored
+/// values are sRGB-encoded; an sRGB target expects linear shader output, so
+/// they decode here — a non-sRGB target (iOS offscreen) takes them raw.
+fn pad_palette(colors: &[[f32; 3]; Paint::COUNT], srgb_target: bool) -> [[f32; 4]; Paint::COUNT] {
+    let mut padded = [[0.0f32; 4]; Paint::COUNT];
+    for (slot, &rgb) in padded.iter_mut().zip(colors) {
+        let [r, g, b] = if srgb_target {
+            rgb.map(crate::oklab::srgb_channel_to_linear)
+        } else {
+            rgb
+        };
+        *slot = [r, g, b, 1.0];
+    }
+    padded
 }
 
 /// Per-frame tile-cache/mask-ownership state computed once by

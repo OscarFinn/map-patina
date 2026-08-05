@@ -152,6 +152,7 @@ impl ApplicationHandler for App {
         if let Some(source) = build_tile_source() {
             engine.set_tile_source(source);
         }
+        engine.set_palette(&crate::palette::load());
 
         let logical = physical_to_logical(
             window.scale_factor(),
@@ -294,7 +295,7 @@ impl ApplicationHandler for App {
                     && event.state == ElementState::Pressed
                     && let Some(engine) = &mut self.engine
                 {
-                    let toggled = match event.physical_key {
+                    let needs_redraw = match event.physical_key {
                         PhysicalKey::Code(KeyCode::KeyB) => {
                             engine.toggle_checkerboard();
                             true
@@ -303,9 +304,13 @@ impl ApplicationHandler for App {
                             engine.toggle_band_overlay();
                             true
                         }
+                        PhysicalKey::Code(KeyCode::KeyP) => {
+                            engine.set_palette(&crate::palette::load());
+                            true
+                        }
                         _ => false,
                     };
-                    if toggled && let Some(window) = &self.window {
+                    if needs_redraw && let Some(window) = &self.window {
                         window.request_redraw();
                     }
                 }

@@ -40,6 +40,13 @@ const DEFAULT_EXTENT: u32 = 4096;
 /// module doc), and neither depends on this value, so it never needs retuning.
 const NOMINAL_STROKE_WIDTH: f32 = 1.0;
 
+/// Debug aid: when `true`, transportation-layer line features no `LineClass`
+/// covers (track, transit, pier, construction, ...) tessellate anyway, painted
+/// `Paint::Debug` (magenta) and drawn on top, so coverage gaps are visible on
+/// the live map. Keep `false` for real builds — absence of a class is normally
+/// a deliberate style decision, not an error.
+const DEBUG_UNCLASSIFIED_LINES: bool = false;
+
 /// Linear map from a tile's raw MVT local coordinates (`0..extent`, origin at the
 /// tile's north-west corner) to that tile's local frame: same origin, scaled to
 /// span the tile's world-rect size. This is the coordinate space `TileMesh`
@@ -276,11 +283,11 @@ const LINE_SOURCE_LAYERS: &[LineLayerRule] = &[
 fn tessellate_lines(reader: &Reader, layer_metadata: &[Layer], rect: Rect) -> LineMesh {
     let mut buffers: VertexBuffers<LineVertex, u32> = VertexBuffers::new();
 
-    // Bucket by class first (one pass over each source layer's features) rather
-    // than one full scan per `LINE_DRAW_ORDER` entry: these layers can carry a
-    // lot of features and this is on the hot per-tile-load path. Each class maps
-    // to exactly one source layer, so a shared map keyed by width class (paired
-    // with that layer's own extent/frame) is safe across layers.
+    // Bucket by paint row first (one pass over each source layer's features)
+    // rather than one full scan per `LINE_DRAW_ORDER` entry: these layers can
+    // carry a lot of features and this is on the hot per-tile-load path. Each
+    // row maps to exactly one source layer, so a shared map keyed by paint row
+    // (paired with that layer's own extent/frame) is safe across layers.
     let mut paths: HashMap<u32, (LyonPathBuilder, TileFrame)> = HashMap::new();
     for rule in LINE_SOURCE_LAYERS {
         let Some(layer) = layer_metadata.iter().find(|l| l.name == rule.layer) else {
@@ -294,11 +301,13 @@ fn tessellate_lines(reader: &Reader, layer_metadata: &[Layer], rect: Rect) -> Li
         for feature in &features {
             let class = feature_tag(feature.properties.as_ref(), "class");
             let subclass = feature_tag(feature.properties.as_ref(), "subclass");
-            let Some(road_class) = (rule.classify)(class, subclass) else {
-                continue;
+            let paint = match (rule.classify)(class, subclass) {
+                Some(road_class) => road_class.paint(),
+                None if DEBUG_UNCLASSIFIED_LINES => style::Paint::Debug,
+                None => continue,
             };
             let (builder, _) = paths
-                .entry(road_class.width_class_index())
+                .entry(paint as u32)
                 .or_insert_with(|| (Path::builder(), frame));
             add_line_geometry(&feature.geometry, builder);
         }
@@ -306,13 +315,18 @@ fn tessellate_lines(reader: &Reader, layer_metadata: &[Layer], rect: Rect) -> Li
 
     let mut stroke_tess = StrokeTessellator::new();
     let options = StrokeOptions::default().with_line_width(NOMINAL_STROKE_WIDTH);
-    for &road_class in style::LINE_DRAW_ORDER {
-        let Some((builder, frame)) = paths.remove(&road_class.width_class_index()) else {
+    // Debug bucket last: unclassified features draw over every real class.
+    let draw_order = style::LINE_DRAW_ORDER
+        .iter()
+        .map(|&class| class.paint())
+        .chain(std::iter::once(style::Paint::Debug));
+    for paint in draw_order {
+        let Some((builder, frame)) = paths.remove(&(paint as u32)) else {
             continue;
         };
         let path = builder.build();
         let ctor = LineCtor {
-            paint: road_class.paint() as u32,
+            paint: paint as u32,
             frame,
         };
         let _ = stroke_tess.tessellate_path(
