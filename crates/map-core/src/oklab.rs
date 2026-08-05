@@ -140,6 +140,16 @@ fn clamp_chroma_to_gamut(oklch: Oklch) -> Oklch {
     Oklch { c: lo, ..oklch }
 }
 
+/// Signed degrees to add to `from` to arrive at `to` the shortest way round
+/// the wheel, in `(-180, 180]`.
+pub fn shortest_arc_hue(from: f32, to: f32) -> f32 {
+    let mut delta = (to - from).rem_euclid(360.0);
+    if delta > 180.0 {
+        delta -= 360.0
+    };
+    delta
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,6 +208,14 @@ mod tests {
             back.h_deg
         );
         assert!(back.c < wild.c, "chroma not reduced: {}", back.c);
+    }
+
+    #[test]
+    fn shortest_arc_takes_the_direct_route_across_the_seam() {
+        assert_eq!(shortest_arc_hue(350.0, 10.0), 20.0);
+        assert_eq!(shortest_arc_hue(10.0, 350.0), -20.0);
+        assert_eq!(shortest_arc_hue(0.0, 180.0), 180.0);
+        assert_eq!(shortest_arc_hue(90.0, 90.0), 0.0);
     }
 
     #[test]

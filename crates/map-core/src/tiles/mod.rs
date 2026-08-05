@@ -20,4 +20,4 @@ pub use mesh::{FillMesh, FillVertex, LineMesh, LineVertex, TileMesh};
 pub(crate) use resident::RESIDENT_SET_CAP;
 pub use resident::resident_set;
 pub(crate) use resident::{LOD_BIAS, effective_zoom};
-pub use style::{LINE_DRAW_ORDER, LineClass, Paint, WidthStop, colors, width_px};
+pub use style::{LINE_DRAW_ORDER, LineClass, Paint, Stratum, WidthStop, colors, width_px};

@@ -16,6 +16,7 @@ use winit::window::{Window, WindowId};
 
 use map_core::camera::{Camera, Pose, Viewport};
 use map_core::inertia::Inertia;
+use map_core::patina::Theme;
 use map_core::render::Engine;
 use map_core::tiles::{DiskTileSource, HttpTileSource};
 
@@ -80,6 +81,19 @@ fn build_tile_source() -> Option<Box<dyn map_core::tiles::TileSource>> {
              map renders void until tiles are available"
         );
         None
+    }
+}
+
+/// Loads the palette file and applies it to `engine`: colours always;
+/// `set_theme` only if the file set a `theme` line — absent means the
+/// engine keeps whatever theme it already has, not a reset to default.
+fn apply_loaded_palette(engine: &mut Engine) {
+    let loaded = crate::palette::load();
+    engine.set_palette(&loaded.colors);
+    if let Some(hue) = loaded.theme_hue {
+        engine.set_theme(Theme {
+            target_hue_deg: hue,
+        });
     }
 }
 
@@ -155,7 +169,7 @@ impl ApplicationHandler for App {
         if let Some(source) = build_tile_source() {
             engine.set_tile_source(source);
         }
-        engine.set_palette(&crate::palette::load());
+        apply_loaded_palette(&mut engine);
 
         let logical = physical_to_logical(
             window.scale_factor(),
@@ -308,7 +322,7 @@ impl ApplicationHandler for App {
                             true
                         }
                         PhysicalKey::Code(KeyCode::KeyP) => {
-                            engine.set_palette(&crate::palette::load());
+                            apply_loaded_palette(engine);
                             true
                         }
                         PhysicalKey::Code(KeyCode::KeyC) => {

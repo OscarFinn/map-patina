@@ -1,5 +1,6 @@
 //! Harness palette file: parsing and OKLCH-derived rows. The engine only ever
-//! sees the resolved flat colour array (`Engine::set_palette`).
+//! sees the resolved flat colour array (`Engine::set_palette`) and, if given,
+//! a theme (`Engine::set_theme`).
 //!
 //! Line grammar (blank lines and `#` comments skipped); a colour source is a
 //! `#RRGGBB` literal or a base name, optionally followed by OKLCH deltas
@@ -7,6 +8,8 @@
 //! - `base <name> <source> [deltas]` — a named base. Bases resolve top to
 //!   bottom, so a base deriving from another sits below its parent.
 //! - `<class> <source> [deltas]` — one `style::Paint` row.
+//! - `theme <hue_deg | #RRGGBB>` — the patina end-state target hue, as a
+//!   bare OKLCH hue or a colour whose hue is measured.
 //!
 //! Retuning a base moves everything derived from it, transitively, while
 //! preserving every derived L/C/H contrast step.
@@ -19,22 +22,33 @@ use map_core::tiles::Paint;
 /// Palette file, reloaded on P — lives beside this crate.
 const PALETTE_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/palette.txt");
 
-/// The built-in defaults overlaid with whatever `PALETTE_FILE` holds; missing
-/// file or unparsable lines warn and fall back per row.
-pub fn load() -> [[f32; 3]; Paint::COUNT] {
-    let mut palette = Paint::ALL.map(|paint| paint.color());
-    match std::fs::read_to_string(PALETTE_FILE) {
-        Ok(text) => parse(&text, &mut palette),
-        Err(_) => log::warn!("{PALETTE_FILE} not found - using built in palette"),
-    }
-    palette
+/// One `load()` call's result: resolved palette rows plus, if the file set
+/// one, the theme hue line.
+pub struct LoadedPalette {
+    pub colors: [[f32; 3]; Paint::COUNT],
+    pub theme_hue: Option<f32>,
 }
 
-/// Overlays `palette` with every valid row in `text`, warning on (and
-/// skipping) anything invalid. Bases resolve first, top to bottom — a base
-/// deriving from another must sit below its parent — then rows resolve, so a
-/// row may reference a base defined anywhere in the file.
-fn parse(text: &str, palette: &mut [[f32; 3]; Paint::COUNT]) {
+/// The built-in defaults overlaid with whatever `PALETTE_FILE` holds; missing
+/// file or unparsable lines warn and fall back per row. `theme_hue` is `None`
+/// with no `theme` line — the caller then leaves the engine's current theme
+/// untouched rather than resetting it.
+pub fn load() -> LoadedPalette {
+    let mut colors = Paint::ALL.map(|paint| paint.color());
+    let mut theme_hue = None;
+    match std::fs::read_to_string(PALETTE_FILE) {
+        Ok(text) => parse(&text, &mut colors, &mut theme_hue),
+        Err(_) => log::warn!("{PALETTE_FILE} not found - using built in palette"),
+    }
+    LoadedPalette { colors, theme_hue }
+}
+
+/// Overlays `palette` with every valid row in `text` and sets `theme_hue` if
+/// a `theme` line parses, warning on (and skipping) anything invalid. Bases
+/// resolve first, top to bottom — a base deriving from another must sit below
+/// its parent — then rows resolve, so a row may reference a base defined
+/// anywhere in the file.
+fn parse(text: &str, palette: &mut [[f32; 3]; Paint::COUNT], theme_hue: &mut Option<f32>) {
     let lines = || {
         text.lines()
             .map(str::trim)
@@ -59,17 +73,22 @@ fn parse(text: &str, palette: &mut [[f32; 3]; Paint::COUNT]) {
     }
 
     for line in lines() {
-        if line.split_whitespace().next() == Some("base") {
-            continue; // resolved above
-        }
         let mut parts = line.split_whitespace();
-        let resolved = parts
-            .next()
-            .and_then(paint_by_name)
-            .and_then(|paint| Some((paint, resolve_color(parts, &bases)?)));
-        match resolved {
-            Some((paint, rgb)) => palette[paint as usize] = rgb,
-            None => log::warn!("Invalid line in {PALETTE_FILE}: '{line}'"),
+        match parts.next() {
+            Some("base") => continue, // resolved above
+            Some("theme") => match parts.next().and_then(parse_theme_hue) {
+                Some(hue) => *theme_hue = Some(hue),
+                None => log::warn!("Invalid theme line in {PALETTE_FILE}: '{line}'"),
+            },
+            Some(name) => {
+                let resolved = paint_by_name(name)
+                    .and_then(|paint| Some((paint, resolve_color(parts, &bases)?)));
+                match resolved {
+                    Some((paint, rgb)) => palette[paint as usize] = rgb,
+                    None => log::warn!("Invalid line in {PALETTE_FILE}: '{line}'"),
+                }
+            }
+            None => {}
         }
     }
 }
@@ -106,6 +125,15 @@ fn resolve_color<'a>(
     } else {
         Some(rgb)
     }
+}
+
+/// A theme token -> target hue: a bare OKLCH hue in degrees, or a `#RRGGBB`
+/// colour whose measured hue is taken.
+fn parse_theme_hue(token: &str) -> Option<f32> {
+    if let Some(rgb) = parse_hex_color(token) {
+        return Some(oklab::srgb_to_oklch(rgb).h_deg);
+    }
+    token.parse::<f32>().ok()
 }
 
 fn parse_hex_color(token: &str) -> Option<[f32; 3]> {
@@ -156,10 +184,16 @@ mod tests {
         Paint::ALL.map(|paint| paint.color())
     }
 
+    /// `parse` with the theme line ignored — most tests below only care
+    /// about palette rows.
+    fn parse_colors(text: &str, palette: &mut [[f32; 3]; Paint::COUNT]) {
+        parse(text, palette, &mut None);
+    }
+
     #[test]
     fn standalone_rows_overlay_and_bad_lines_leave_defaults() {
         let mut palette = defaults();
-        parse(
+        parse_colors(
             "# comment\nland #FF0000\nnot_a_class #00FF00\nwater #00FF00 junk\n",
             &mut palette,
         );
@@ -174,7 +208,7 @@ mod tests {
     #[test]
     fn derived_rows_apply_oklch_deltas_to_the_base() {
         let mut palette = defaults();
-        parse(
+        parse_colors(
             "minor road\nmotorway road L-0.1 C+0.05 H-40\nbase road #F0EDE6\n",
             &mut palette,
         );
@@ -203,7 +237,7 @@ mod tests {
         let mut palette = defaults();
         // Low-chroma base: every derived step stays well inside the sRGB
         // gamut, so no clamp interferes with the exact-delta assertions.
-        parse(
+        parse_colors(
             "base land #8C8585\nbase road land L+0.1 H-10\nminor road\nsecondary road C+0.02\n",
             &mut palette,
         );
@@ -233,7 +267,7 @@ mod tests {
     #[test]
     fn base_deriving_from_a_base_below_it_is_rejected() {
         let mut palette = defaults();
-        parse(
+        parse_colors(
             "base road land L+0.1\nbase land #E65828\nminor road\n",
             &mut palette,
         );
@@ -247,11 +281,44 @@ mod tests {
     #[test]
     fn unknown_base_and_bad_delta_are_rejected() {
         let mut palette = defaults();
-        parse(
+        parse_colors(
             "minor nosuchbase L-0.1\nbase road #F0EDE6\nrail road X+0.1\n",
             &mut palette,
         );
         assert_eq!(palette[Paint::Minor as usize], Paint::Minor.color());
         assert_eq!(palette[Paint::Rail as usize], Paint::Rail.color());
+    }
+
+    #[test]
+    fn theme_line_is_parsed() {
+        let mut palette = defaults();
+        let mut theme_hue = None;
+        parse("theme 160\n", &mut palette, &mut theme_hue);
+        assert_eq!(theme_hue, Some(160.0));
+    }
+
+    #[test]
+    fn theme_hex_colour_yields_its_measured_hue() {
+        let mut palette = defaults();
+        let mut theme_hue = None;
+        parse("theme #1AAA6A\n", &mut palette, &mut theme_hue);
+        let hue = theme_hue.expect("hex theme parsed");
+        assert!((hue - 157.1).abs() < 0.5, "measured hue {hue}");
+    }
+
+    #[test]
+    fn bad_theme_line_warns_and_is_skipped() {
+        let mut palette = defaults();
+        let mut theme_hue = None;
+        parse("theme not_a_number\n", &mut palette, &mut theme_hue);
+        assert_eq!(theme_hue, None);
+    }
+
+    #[test]
+    fn absent_theme_line_leaves_it_none() {
+        let mut palette = defaults();
+        let mut theme_hue = None;
+        parse("land #FF0000\n", &mut palette, &mut theme_hue);
+        assert_eq!(theme_hue, None);
     }
 }

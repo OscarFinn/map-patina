@@ -46,16 +46,19 @@ use wgpu::VertexFormat::{Float32x2, Float32x3, Uint32};
 use wgpu::util::DeviceExt;
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor,
-    BindGroupLayoutEntry, Buffer, ColorTargetState, CompareFunction, CurrentSurfaceTexture as Cst,
-    DepthStencilState, Device, DeviceDescriptor, Extent3d, FragmentState, Instance,
-    PipelineLayoutDescriptor, PowerPreference, Queue, RenderPassDepthStencilAttachment,
-    RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, ShaderModuleDescriptor,
-    ShaderSource, StencilFaceState, StencilOperation, StencilState, Surface, SurfaceConfiguration,
-    SurfaceTarget, SurfaceTargetUnsafe, TextureDescriptor, TextureDimension, TextureFormat,
-    TextureUsages, TextureView, VertexState,
+    BindGroupLayoutEntry, BindingResource, Buffer, ColorTargetState, CompareFunction,
+    CurrentSurfaceTexture as Cst, DepthStencilState, Device, DeviceDescriptor, Extent3d,
+    FragmentState, Instance, Origin3d, PipelineLayoutDescriptor, PowerPreference, Queue,
+    RenderPassDepthStencilAttachment, RenderPassDescriptor, RenderPipeline,
+    RenderPipelineDescriptor, ShaderModuleDescriptor, ShaderSource, StencilFaceState,
+    StencilOperation, StencilState, Surface, SurfaceConfiguration, SurfaceTarget,
+    SurfaceTargetUnsafe, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
+    TextureView, TextureViewDimension, VertexState,
 };
 
 use crate::camera::{Camera, world_y_to_lat};
+use crate::patina;
 use crate::tiles::{
     self, FillVertex, LineVertex, LoadOutcome, Paint, TileId, TileSource, width_px,
 };
@@ -94,6 +97,13 @@ const IN_FLIGHT_CAP: usize = 6;
 /// resident set is never partially evicted, with headroom so a tile that
 /// scrolls just off-screen isn't immediately re-fetched if it scrolls back.
 const GPU_TILE_CACHE_CAP: usize = 128;
+
+/// Patina LUT texture format: one RGBA8 texel per strength column, no
+/// precision needs beyond the palette's own 8-bit-per-channel source.
+const LUT_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
+
+/// LUT width: one column per strength value.
+const LUT_WIDTH: u32 = 256;
 
 /// Tile-ownership stencil attachment's format: 8-bit stencil, no depth. Every
 /// pipeline drawn in the tile pass carries a `depth_stencil` state against
@@ -324,9 +334,17 @@ pub struct Engine {
 
     fill_pipeline: RenderPipeline,
 
-    palette_buffer: Buffer,
-    palette_bind_group: BindGroup,
+    /// Patina LUT texture: fixed 256 x `Paint::COUNT`, rewritten wholesale by
+    /// `rebake_lut` on every palette/theme change. No resize interplay, unlike
+    /// the strength target.
+    lut_texture: Texture,
+    lut_bind_group: BindGroup,
     palette_srgb_target: bool,
+    /// Per-row flat colour the LUT bakes from — `set_palette`'s input, kept
+    /// CPU-side so a theme change alone can rebake without the caller
+    /// resupplying colours.
+    palette: [[f32; 3]; Paint::COUNT],
+    theme: patina::Theme,
 
     line_pipeline: RenderPipeline,
     /// Per-`LineClass` half-width, tile-local units, re-evaluated from
@@ -370,8 +388,8 @@ struct Pipelines {
 
     fill_pipeline: RenderPipeline,
 
-    palette_buffer: Buffer,
-    palette_bind_group: BindGroup,
+    lut_texture: Texture,
+    lut_bind_group: BindGroup,
     palette_srgb_target: bool,
 
     line_pipeline: RenderPipeline,
@@ -397,10 +415,11 @@ async fn request_adapter_and_device(
         .await
         .unwrap();
 
-    // Every shader here passes a single vec3 (flat colour) between vertex and
-    // fragment stages: the iOS Simulator's Metal device offers 15 inter-stage
-    // variables where wgpu's default request (16) gets refused outright, so
-    // ask for only what's used, with headroom for future locations.
+    // Every shader here passes a single flat u32 (the paint row) between
+    // vertex and fragment stages: the iOS Simulator's Metal device offers 15
+    // inter-stage variables where wgpu's default request (16) gets refused
+    // outright, so ask for only what's used, with headroom for future
+    // locations.
     let required_limits = wgpu::Limits {
         max_inter_stage_shader_variables: 4,
         max_immediate_size: BAND_OVERLAY_IMMEDIATE_BYTES,
@@ -524,42 +543,48 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
         label: Some("Tile Fill Shader"),
         source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("tile_fill.wgsl"))),
     });
-    let mut colors = [[0.0f32; 3]; Paint::COUNT];
-    for paint in Paint::ALL {
-        colors[paint as usize] = paint.color();
-    }
     let palette_srgb_target = color_format.is_srgb();
-    let palette_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("Palette Buffer"),
-        contents: bytemuck::bytes_of(&pad_palette(&colors, palette_srgb_target)),
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    let lut_texture = device.create_texture(&TextureDescriptor {
+        label: Some("Patina LUT Texture"),
+        size: Extent3d {
+            width: LUT_WIDTH,
+            height: Paint::COUNT as u32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: LUT_FORMAT,
+        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        view_formats: &[],
     });
-    let palette_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-        label: Some("Palette Bind Group Layout"),
+    let lut_view = lut_texture.create_view(&Default::default());
+    let lut_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("Patina LUT Bind Group Layout"),
         entries: &[BindGroupLayoutEntry {
             binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: TextureSampleType::Float { filterable: false },
+                view_dimension: TextureViewDimension::D2,
+                multisampled: false,
             },
             count: None,
         }],
     });
-    let palette_bind_group = device.create_bind_group(&BindGroupDescriptor {
-        label: Some("Palette Bind Group"),
-        layout: &palette_bgl,
+    let lut_bind_group = device.create_bind_group(&BindGroupDescriptor {
+        label: Some("Patina LUT Bind Group"),
+        layout: &lut_bgl,
         entries: &[BindGroupEntry {
             binding: 0,
-            resource: palette_buffer.as_entire_binding(),
+            resource: BindingResource::TextureView(&lut_view),
         }],
     });
     let fill_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
         label: Some("Tile Fill Pipeline"),
         layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Tile Fill Pipeline Layout"),
-            bind_group_layouts: &[Some(&palette_bgl), Some(&strength_bgl)],
+            bind_group_layouts: &[Some(&lut_bgl), Some(&strength_bgl)],
             immediate_size: TILE_TRANSFORM_IMMEDIATE_BYTES,
         })),
         vertex: VertexState {
@@ -635,11 +660,7 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
         label: Some("Tile Line Pipeline"),
         layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Tile Line Pipeline Layout"),
-            bind_group_layouts: &[
-                Some(&line_widths_bgl),
-                Some(&palette_bgl),
-                Some(&strength_bgl),
-            ],
+            bind_group_layouts: &[Some(&line_widths_bgl), Some(&lut_bgl), Some(&strength_bgl)],
             immediate_size: TILE_TRANSFORM_IMMEDIATE_BYTES,
         })),
         vertex: VertexState {
@@ -805,8 +826,8 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
 
         fill_pipeline,
 
-        palette_buffer,
-        palette_bind_group,
+        lut_texture,
+        lut_bind_group,
         palette_srgb_target,
 
         line_pipeline,
@@ -951,7 +972,7 @@ impl Engine {
         strength_bind_group: BindGroup,
         pipelines: Pipelines,
     ) -> Self {
-        Engine {
+        let engine = Engine {
             target,
             device,
             queue,
@@ -985,9 +1006,11 @@ impl Engine {
 
             fill_pipeline: pipelines.fill_pipeline,
 
-            palette_buffer: pipelines.palette_buffer,
-            palette_bind_group: pipelines.palette_bind_group,
+            lut_texture: pipelines.lut_texture,
+            lut_bind_group: pipelines.lut_bind_group,
             palette_srgb_target: pipelines.palette_srgb_target,
+            palette: Paint::ALL.map(|paint| paint.color()),
+            theme: patina::Theme::default(),
 
             line_pipeline: pipelines.line_pipeline,
             line_widths_buffer: pipelines.line_widths_buffer,
@@ -996,7 +1019,9 @@ impl Engine {
             tile_source: None,
             tile_cache: TileCache::new(),
             content_activity: Activity::Settled,
-        }
+        };
+        engine.rebake_lut();
+        engine
     }
 
     /// World position (normalized Web Mercator) the checkerboard mesh is anchored at.
@@ -1041,13 +1066,41 @@ impl Engine {
         );
     }
 
-    /// Replaces every palette row's colour — takes effect from the next frame.
-    /// Row order is `Paint`'s (see `Paint::ALL`).
+    /// Replaces every palette row's colour and rebakes the LUT — takes effect
+    /// from the next frame. Row order is `Paint`'s (see `Paint::ALL`).
     pub fn set_palette(&mut self, colors: &[[f32; 3]; Paint::COUNT]) {
-        self.queue.write_buffer(
-            &self.palette_buffer,
-            0,
-            bytemuck::bytes_of(&pad_palette(colors, self.palette_srgb_target)),
+        self.palette = *colors;
+        self.rebake_lut();
+    }
+
+    /// Replaces the active theme and rebakes the LUT — takes effect from the
+    /// next frame.
+    pub fn set_theme(&mut self, theme: patina::Theme) {
+        self.theme = theme;
+        self.rebake_lut();
+    }
+
+    /// Bakes the LUT from the current palette/theme and uploads it wholesale.
+    fn rebake_lut(&self) {
+        let lut = patina::bake_lut(&self.palette, &self.theme, self.palette_srgb_target);
+        self.queue.write_texture(
+            TexelCopyTextureInfo {
+                texture: &self.lut_texture,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            &lut,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(LUT_WIDTH * 4),
+                rows_per_image: Some(Paint::COUNT as u32),
+            },
+            Extent3d {
+                width: LUT_WIDTH,
+                height: Paint::COUNT as u32,
+                depth_or_array_layers: 1,
+            },
         );
     }
 
@@ -1379,7 +1432,7 @@ impl Engine {
             // All drawn fills before any drawn line — see the module
             // doc on why this is done across tiles, not per tile.
             pass.set_pipeline(&self.fill_pipeline);
-            pass.set_bind_group(0, Some(&self.palette_bind_group), &[]);
+            pass.set_bind_group(0, Some(&self.lut_bind_group), &[]);
             pass.set_bind_group(1, Some(&self.strength_bind_group), &[]);
             for &id in &setup.drawn {
                 let Some(gpu_tile) = self.tile_cache.get(id) else {
@@ -1398,7 +1451,7 @@ impl Engine {
 
             pass.set_pipeline(&self.line_pipeline);
             pass.set_bind_group(0, Some(&self.line_widths_bind_group), &[]);
-            pass.set_bind_group(1, Some(&self.palette_bind_group), &[]);
+            pass.set_bind_group(1, Some(&self.lut_bind_group), &[]);
             pass.set_bind_group(2, Some(&self.strength_bind_group), &[]);
             for &id in &setup.drawn {
                 let Some(gpu_tile) = self.tile_cache.get(id) else {
@@ -1447,22 +1500,6 @@ impl Engine {
         }
         encoder.finish()
     }
-}
-
-/// Pads per-row RGB to the vec4 layout the palette uniform holds. Authored
-/// values are sRGB-encoded; an sRGB target expects linear shader output, so
-/// they decode here — a non-sRGB target (iOS offscreen) takes them raw.
-fn pad_palette(colors: &[[f32; 3]; Paint::COUNT], srgb_target: bool) -> [[f32; 4]; Paint::COUNT] {
-    let mut padded = [[0.0f32; 4]; Paint::COUNT];
-    for (slot, &rgb) in padded.iter_mut().zip(colors) {
-        let [r, g, b] = if srgb_target {
-            rgb.map(crate::oklab::srgb_channel_to_linear)
-        } else {
-            rgb
-        };
-        *slot = [r, g, b, 1.0];
-    }
-    padded
 }
 
 /// Per-frame tile-cache/mask-ownership state computed once by

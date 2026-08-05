@@ -51,6 +51,15 @@ pub enum Paint {
     Debug = 20,
 }
 
+/// The three vertical strata the patina claims in order — ground first,
+/// then roads, then buildings — each gated by its own onset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stratum {
+    Ground,
+    Road,
+    Building,
+}
+
 impl Paint {
     /// Variant count — the palette uniform's array length.
     pub const COUNT: usize = 21;
@@ -105,6 +114,32 @@ impl Paint {
             Paint::Pier => colors::LAND,
             Paint::Track => colors::ROAD_PATH,
             Paint::Debug => colors::DEBUG_MAGENTA,
+        }
+    }
+
+    pub fn stratum(self) -> Option<Stratum> {
+        match self {
+            Paint::Motorway => Some(Stratum::Road),
+            Paint::Trunk => Some(Stratum::Road),
+            Paint::Primary => Some(Stratum::Road),
+            Paint::Secondary => Some(Stratum::Road),
+            Paint::Tertiary => Some(Stratum::Road),
+            Paint::Minor => Some(Stratum::Road),
+            Paint::Service => Some(Stratum::Road),
+            Paint::Path => Some(Stratum::Road),
+            Paint::PathPedestrian => Some(Stratum::Road),
+            Paint::Rail => Some(Stratum::Road),
+            Paint::Waterway => Some(Stratum::Ground),
+            Paint::Land => Some(Stratum::Ground),
+            Paint::Water => Some(Stratum::Ground),
+            Paint::Landcover => Some(Stratum::Ground),
+            Paint::Landuse => Some(Stratum::Ground),
+            Paint::Park => Some(Stratum::Ground),
+            Paint::Building => Some(Stratum::Building),
+            Paint::Bridge => Some(Stratum::Ground),
+            Paint::Pier => Some(Stratum::Ground),
+            Paint::Track => Some(Stratum::Road),
+            Paint::Debug => None,
         }
     }
 }
