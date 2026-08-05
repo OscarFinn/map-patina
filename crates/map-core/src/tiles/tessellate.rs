@@ -65,7 +65,7 @@ impl TileFrame {
 }
 
 struct FillCtor {
-    color: [f32; 3],
+    paint: u32,
     frame: TileFrame,
 }
 
@@ -74,14 +74,13 @@ impl FillVertexConstructor<FillVertex> for FillCtor {
         let p = vertex.position();
         FillVertex {
             pos: self.frame.to_local(p.x, p.y),
-            color: self.color,
+            paint: self.paint,
         }
     }
 }
 
 struct LineCtor {
-    color: [f32; 3],
-    width_class: u32,
+    paint: u32,
     frame: TileFrame,
 }
 
@@ -100,8 +99,7 @@ impl StrokeVertexConstructor<LineVertex> for LineCtor {
         LineVertex {
             pos: self.frame.to_local(p.x, p.y),
             normal: [n.x, n.y],
-            color: self.color,
-            width_class: self.width_class,
+            paint: self.paint,
         }
     }
 }
@@ -180,17 +178,17 @@ fn add_line_geometry(geometry: &geo_types::Geometry<f32>, builder: &mut LyonPath
 /// Appends the background/land quad covering the whole tile — always drawn
 /// first, underneath every styled fill.
 fn push_background(buffers: &mut VertexBuffers<FillVertex, u32>, frame: &TileFrame, extent: u32) {
-    let color = style::colors::LAND;
+    let paint = style::Paint::Land as u32;
     let base = buffers.vertices.len() as u32;
     let tl = frame.to_local(0.0, 0.0);
     let tr = frame.to_local(extent as f32, 0.0);
     let bl = frame.to_local(0.0, extent as f32);
     let br = frame.to_local(extent as f32, extent as f32);
     buffers.vertices.extend([
-        FillVertex { pos: tl, color },
-        FillVertex { pos: tr, color },
-        FillVertex { pos: bl, color },
-        FillVertex { pos: br, color },
+        FillVertex { pos: tl, paint },
+        FillVertex { pos: tr, paint },
+        FillVertex { pos: bl, paint },
+        FillVertex { pos: br, paint },
     ]);
     buffers
         .indices
@@ -240,7 +238,7 @@ fn tessellate_fills(reader: &Reader, layer_metadata: &[Layer], rect: Rect) -> Fi
             &mut BuffersBuilder::new(
                 &mut buffers,
                 FillCtor {
-                    color: rule.color,
+                    paint: rule.paint as u32,
                     frame,
                 },
             ),
@@ -314,8 +312,7 @@ fn tessellate_lines(reader: &Reader, layer_metadata: &[Layer], rect: Rect) -> Li
         };
         let path = builder.build();
         let ctor = LineCtor {
-            color: road_class.color(),
-            width_class: road_class.width_class_index(),
+            paint: road_class.paint() as u32,
             frame,
         };
         let _ = stroke_tess.tessellate_path(

@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use map_core::tiles::{DiskTileSource, LoadOutcome, TileId, TileMesh, TileSource, colors};
+use map_core::tiles::{DiskTileSource, LoadOutcome, Paint, TileId, TileMesh, TileSource, colors};
 use prost::Message;
 
 mod common;
@@ -271,14 +271,14 @@ fn fills_are_in_bounds_degenerate_free_and_per_class_coloured() {
         );
     }
 
-    // Per-class colours: only land (background) and water are present.
-    assert!(fill.vertices.iter().any(|v| v.color == colors::LAND));
-    assert!(fill.vertices.iter().any(|v| v.color == colors::WATER));
+    // Per-class paint rows: only land (background) and water are present.
+    assert!(fill.vertices.iter().any(|v| v.paint == Paint::Land as u32));
+    assert!(fill.vertices.iter().any(|v| v.paint == Paint::Water as u32));
     assert!(
         fill.vertices
             .iter()
-            .all(|v| v.color == colors::LAND || v.color == colors::WATER),
-        "every fill vertex should be land- or water-coloured"
+            .all(|v| v.paint == Paint::Land as u32 || v.paint == Paint::Water as u32),
+        "every fill vertex should be land- or water-painted"
     );
 }
 
@@ -308,11 +308,10 @@ fn line_vertices_sit_on_the_centreline_with_unit_perpendicular_normals() {
     }
 
     // The one road feature is class "primary" — every line vertex should carry
-    // its colour and width class.
+    // its paint row (which doubles as its width class).
     let primary = map_core::tiles::LineClass::Primary;
     for v in &line.vertices {
-        assert_eq!(v.color, primary.color());
-        assert_eq!(v.width_class, primary.width_class_index());
+        assert_eq!(v.paint, primary.paint() as u32);
     }
 
     // The road is a perfectly horizontal segment, so every normal must be a
@@ -420,20 +419,14 @@ fn waterway_lines_are_classified_water_coloured_and_drawn_under_roads() {
     assert!(
         line.vertices
             .iter()
-            .any(|v| v.width_class == waterway.width_class_index()),
+            .any(|v| v.paint == waterway.paint() as u32),
         "expected at least one waterway-classed line vertex"
     );
-    for v in line
-        .vertices
-        .iter()
-        .filter(|v| v.width_class == waterway.width_class_index())
-    {
-        assert_eq!(
-            v.color,
-            colors::WATER,
-            "waterway lines should be water-coloured"
-        );
-    }
+    assert_eq!(
+        Paint::Waterway.color(),
+        colors::WATER,
+        "waterway lines should be water-coloured"
+    );
 
     // `LINE_DRAW_ORDER` puts `Waterway` first (drawn under every road class), and
     // vertex-buffer order is exactly draw order (see `tessellate`'s doc) — so the
@@ -441,12 +434,12 @@ fn waterway_lines_are_classified_water_coloured_and_drawn_under_roads() {
     let first_waterway = line
         .vertices
         .iter()
-        .position(|v| v.width_class == waterway.width_class_index())
+        .position(|v| v.paint == waterway.paint() as u32)
         .expect("waterway vertex present");
     let first_primary = line
         .vertices
         .iter()
-        .position(|v| v.width_class == primary.width_class_index())
+        .position(|v| v.paint == primary.paint() as u32)
         .expect("primary road vertex present");
     assert!(
         first_waterway < first_primary,

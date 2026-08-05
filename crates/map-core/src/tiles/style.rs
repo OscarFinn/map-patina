@@ -18,15 +18,91 @@ pub mod colors {
     pub const ROAD_RAIL: [f32; 3] = [0.55, 0.52, 0.52];
 }
 
+/// Palette row index: which colour a feature draws with, resolved at draw time
+/// (vertices carry this id, never an RGB).
+/// Values 0-10 must equal `LineClass`'s, so a line vertex's one `paint` u32
+/// serves both the palette and width-curve lookups; fill rows append after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Paint {
+    Motorway = 0,
+    Trunk = 1,
+    Primary = 2,
+    Secondary = 3,
+    Tertiary = 4,
+    Minor = 5,
+    Service = 6,
+    Path = 7,
+    PathPedestrian = 8,
+    Rail = 9,
+    Waterway = 10,
+    Land = 11,
+    Water = 12,
+    Landcover = 13,
+    Landuse = 14,
+    Park = 15,
+    Building = 16,
+}
+
+impl Paint {
+    /// Variant count — the palette uniform's array length.
+    pub const COUNT: usize = 17;
+
+    /// Every variant in palette-row order (`ALL[i] as u32 == i`, tested) — the
+    /// iteration order the render layer builds the palette uniform in.
+    pub const ALL: [Paint; Self::COUNT] = [
+        Paint::Motorway,
+        Paint::Trunk,
+        Paint::Primary,
+        Paint::Secondary,
+        Paint::Tertiary,
+        Paint::Minor,
+        Paint::Service,
+        Paint::Path,
+        Paint::PathPedestrian,
+        Paint::Rail,
+        Paint::Waterway,
+        Paint::Land,
+        Paint::Water,
+        Paint::Landcover,
+        Paint::Landuse,
+        Paint::Park,
+        Paint::Building,
+    ];
+
+    /// Flat colour for this palette row.
+    pub fn color(self) -> [f32; 3] {
+        match self {
+            Paint::Motorway => colors::ROAD_MOTORWAY,
+            Paint::Trunk => colors::ROAD_MOTORWAY,
+            Paint::Primary => colors::ROAD_MAJOR,
+            Paint::Secondary => colors::ROAD_MAJOR,
+            Paint::Tertiary => colors::ROAD_MINOR,
+            Paint::Minor => colors::ROAD_MINOR,
+            Paint::Service => colors::ROAD_MINOR,
+            Paint::Path => colors::ROAD_PATH,
+            Paint::PathPedestrian => colors::ROAD_PATH,
+            Paint::Rail => colors::ROAD_RAIL,
+            Paint::Waterway => colors::WATER,
+            Paint::Land => colors::LAND,
+            Paint::Water => colors::WATER,
+            Paint::Landcover => colors::PARK,
+            Paint::Landuse => colors::PARK,
+            Paint::Park => colors::PARK,
+            Paint::Building => colors::BUILDING,
+        }
+    }
+}
+
 /// One fill rule: which MVT layer, optionally filtered by the feature's `class`
-/// tag, and the flat colour matched features are tessellated with.
+/// tag, and the palette row matched features are tessellated with.
 #[derive(Debug, Clone, Copy)]
 pub struct FillRule {
     pub layer: &'static str,
     /// `None` matches every feature in the layer; `Some(&[...])` matches only
     /// features whose `class` tag is one of the given values.
     pub classes: Option<&'static [&'static str]>,
-    pub color: [f32; 3],
+    pub paint: Paint,
 }
 
 impl FillRule {
@@ -49,32 +125,32 @@ pub const FILL_DRAW_ORDER: &[FillRule] = &[
     FillRule {
         layer: "water",
         classes: None,
-        color: colors::WATER,
+        paint: Paint::Water,
     },
     FillRule {
         layer: "landcover",
         classes: Some(&["wood", "grass", "forest"]),
-        color: colors::PARK,
+        paint: Paint::Landcover,
     },
     FillRule {
         layer: "landuse",
         classes: Some(&["park", "cemetery", "recreation_ground", "forest"]),
-        color: colors::PARK,
+        paint: Paint::Landuse,
     },
     FillRule {
         layer: "park",
         classes: None,
-        color: colors::PARK,
+        paint: Paint::Park,
     },
     FillRule {
         layer: "building",
         classes: None,
-        color: colors::BUILDING,
+        paint: Paint::Building,
     },
 ];
 
 /// Line classes the style table covers: roads, rail, waterways. Doubles as the
-/// `LineVertex::width_class` discriminant (`self as u32`).
+/// width-table slot index (`self as u32` — see `width_class_index`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum LineClass {
@@ -92,7 +168,7 @@ pub enum LineClass {
 }
 
 impl LineClass {
-    /// `LineVertex::width_class` value for this class.
+    /// Width-table slot for this class (`half_widths` uniform, `width_px`).
     pub fn width_class_index(self) -> u32 {
         self as u32
     }
@@ -122,15 +198,23 @@ impl LineClass {
         }
     }
 
-    /// Flat line colour for this class.
-    pub fn color(self) -> [f32; 3] {
+    /// This class's palette row. Same numeric value as `width_class_index`
+    /// by construction (see `Paint`'s doc) — line vertices carry the one u32
+    /// for both lookups; this mapping exists so the coincidence is testable
+    /// rather than assumed.
+    pub fn paint(self) -> Paint {
         match self {
-            LineClass::Motorway | LineClass::Trunk => colors::ROAD_MOTORWAY,
-            LineClass::Primary | LineClass::Secondary => colors::ROAD_MAJOR,
-            LineClass::Tertiary | LineClass::Minor | LineClass::Service => colors::ROAD_MINOR,
-            LineClass::Path | LineClass::PathPedestrian => colors::ROAD_PATH,
-            LineClass::Rail => colors::ROAD_RAIL,
-            LineClass::Waterway => colors::WATER,
+            LineClass::Motorway => Paint::Motorway,
+            LineClass::Trunk => Paint::Trunk,
+            LineClass::Primary => Paint::Primary,
+            LineClass::Secondary => Paint::Secondary,
+            LineClass::Tertiary => Paint::Tertiary,
+            LineClass::Minor => Paint::Minor,
+            LineClass::Service => Paint::Service,
+            LineClass::Path => Paint::Path,
+            LineClass::PathPedestrian => Paint::PathPedestrian,
+            LineClass::Rail => Paint::Rail,
+            LineClass::Waterway => Paint::Waterway,
         }
     }
 }
@@ -315,6 +399,20 @@ pub fn width_px(class: LineClass, zoom: f64) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paint_rows_are_dense_and_line_rows_match_line_class() {
+        for (i, paint) in Paint::ALL.iter().enumerate() {
+            assert_eq!(*paint as u32, i as u32, "{paint:?} out of row order");
+        }
+        for &class in LINE_DRAW_ORDER {
+            assert_eq!(
+                class.paint() as u32,
+                class.width_class_index(),
+                "{class:?}: width_class must double as its palette row"
+            );
+        }
+    }
 
     #[test]
     fn path_pedestrian_is_keyed_by_class_and_subclass_composite() {

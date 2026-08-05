@@ -55,7 +55,9 @@ use wgpu::{
 };
 
 use crate::camera::{Camera, world_y_to_lat};
-use crate::tiles::{self, FillVertex, LineVertex, LoadOutcome, TileId, TileSource, width_px};
+use crate::tiles::{
+    self, FillVertex, LineVertex, LoadOutcome, Paint, TileId, TileSource, width_px,
+};
 use gpu_tile::GpuTile;
 use tile_cache::TileCache;
 
@@ -296,6 +298,7 @@ pub struct Engine {
     last_band_log: Option<Instant>,
 
     fill_pipeline: RenderPipeline,
+    palette_bind_group: BindGroup,
     line_pipeline: RenderPipeline,
     /// Per-`LineClass` half-width, tile-local units, re-evaluated from
     /// `tiles::width_px` at the camera's zoom and rewritten once per frame —
@@ -334,6 +337,7 @@ struct Pipelines {
     band_overlay_pipeline: RenderPipeline,
 
     fill_pipeline: RenderPipeline,
+    palette_bind_group: BindGroup,
     line_pipeline: RenderPipeline,
     line_widths_buffer: Buffer,
     line_widths_bind_group: BindGroup,
@@ -481,11 +485,42 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
         label: Some("Tile Fill Shader"),
         source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("tile_fill.wgsl"))),
     });
+    let mut palette = [[0.0f32; 4]; Paint::COUNT];
+    for paint in Paint::ALL {
+        let [r, g, b] = paint.color();
+        palette[paint as usize] = [r, g, b, 1.0];
+    }
+    let palette_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Palette Buffer"),
+        contents: bytemuck::bytes_of(&palette),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let palette_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("Palette Bind Group Layout"),
+        entries: &[BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let palette_bind_group = device.create_bind_group(&BindGroupDescriptor {
+        label: Some("Palette Bind Group"),
+        layout: &palette_bgl,
+        entries: &[BindGroupEntry {
+            binding: 0,
+            resource: palette_buffer.as_entire_binding(),
+        }],
+    });
     let fill_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
         label: Some("Tile Fill Pipeline"),
         layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Tile Fill Pipeline Layout"),
-            bind_group_layouts: &[],
+            bind_group_layouts: &[Some(&palette_bgl)],
             immediate_size: TILE_TRANSFORM_IMMEDIATE_BYTES,
         })),
         vertex: VertexState {
@@ -501,8 +536,8 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
                         shader_location: 0,
                     },
                     wgpu::VertexAttribute {
-                        format: Float32x3,
-                        offset: std::mem::offset_of!(FillVertex, color) as u64,
+                        format: Uint32,
+                        offset: std::mem::offset_of!(FillVertex, paint) as u64,
                         shader_location: 1,
                     },
                 ],
@@ -561,7 +596,7 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
         label: Some("Tile Line Pipeline"),
         layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Tile Line Pipeline Layout"),
-            bind_group_layouts: &[Some(&line_widths_bgl)],
+            bind_group_layouts: &[Some(&line_widths_bgl), Some(&palette_bgl)],
             immediate_size: TILE_TRANSFORM_IMMEDIATE_BYTES,
         })),
         vertex: VertexState {
@@ -582,14 +617,9 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
                         shader_location: 1,
                     },
                     wgpu::VertexAttribute {
-                        format: Float32x3,
-                        offset: std::mem::offset_of!(LineVertex, color) as u64,
-                        shader_location: 2,
-                    },
-                    wgpu::VertexAttribute {
                         format: Uint32,
-                        offset: std::mem::offset_of!(LineVertex, width_class) as u64,
-                        shader_location: 3,
+                        offset: std::mem::offset_of!(LineVertex, paint) as u64,
+                        shader_location: 2,
                     },
                 ],
             })],
@@ -728,6 +758,7 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
         band_overlay_pipeline,
 
         fill_pipeline,
+        palette_bind_group,
         line_pipeline,
         line_widths_buffer,
         line_widths_bind_group,
@@ -881,6 +912,7 @@ impl Engine {
             last_band_log: None,
 
             fill_pipeline: pipelines.fill_pipeline,
+            palette_bind_group: pipelines.palette_bind_group,
             line_pipeline: pipelines.line_pipeline,
             line_widths_buffer: pipelines.line_widths_buffer,
             line_widths_bind_group: pipelines.line_widths_bind_group,
@@ -1208,6 +1240,7 @@ impl Engine {
             // All drawn fills before any drawn line — see the module
             // doc on why this is done across tiles, not per tile.
             pass.set_pipeline(&self.fill_pipeline);
+            pass.set_bind_group(0, Some(&self.palette_bind_group), &[]);
             for &id in &setup.drawn {
                 let Some(gpu_tile) = self.tile_cache.get(id) else {
                     continue; // drawn only ever holds cached ids; defensive.
@@ -1225,6 +1258,7 @@ impl Engine {
 
             pass.set_pipeline(&self.line_pipeline);
             pass.set_bind_group(0, Some(&self.line_widths_bind_group), &[]);
+            pass.set_bind_group(1, Some(&self.palette_bind_group), &[]);
             for &id in &setup.drawn {
                 let Some(gpu_tile) = self.tile_cache.get(id) else {
                     continue; // drawn only ever holds cached ids; defensive.
