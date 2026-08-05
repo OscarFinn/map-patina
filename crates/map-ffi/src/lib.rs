@@ -5,6 +5,7 @@
 mod camera;
 mod error;
 mod perf;
+mod style;
 
 #[cfg(target_os = "android")]
 mod android;

@@ -16,6 +16,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'bindings.dart';
+import 'style.dart';
 
 /// Cold-path only: engine handoff and surface lifecycle. Never per-frame.
 const String _lifecycleChannelName = 'patina-map/lifecycle';
@@ -112,6 +113,11 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // changed. Null means the app has never called setInsets: zero is correct.
   EdgeInsets? _lastSetInsets;
 
+  // Last style the app set, reapplied on engineCreated -- a recreated
+  // engine boots with the built-in default palette. Null means the app has
+  // never called setStyle: the default is correct.
+  MapStyle? _lastSetStyle;
+
   /// Previous tick's projected marker points, flat x/y pairs in logical px
   /// (NaN pair = behind camera). Null while there's no previous tick yet
   /// (fresh engine) or [MapPatina.markerPoints] is off.
@@ -176,6 +182,8 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
         }
         final insets = _lastSetInsets;
         if (insets != null) _writeInsets(insets);
+        final style = _lastSetStyle;
+        if (style != null) _writeStyle(style);
         _startTicker();
       case 'surfaceDestroyed':
         // TEARDOWN CONTRACT: stop the ticker and drop the handle before
@@ -317,6 +325,31 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     _writeInsets(insets);
     // An inset change moves the rendered centre -- same wake guard as
     // setCamera; the engine's pose/viewport snapshot keeps ticking through it.
+    if (_ticker == null) _startTicker();
+  }
+
+  // No engine, no-op -- callers already guard on _enginePtr where that
+  // distinction matters (matches _writeCamera/_writeInsets).
+  void _writeStyle(MapStyle style) {
+    final address = _enginePtr;
+    if (address == null) return;
+    final engine = Pointer<Void>.fromAddress(address);
+    final status = MapBindings.instance.mapSetStyle(engine, style.pack());
+    if (status != MapStatus.ok) {
+      debugPrint(
+        'MapPatina: map_set_style failed: ${MapBindings.instance.lastError()}',
+      );
+    }
+  }
+
+  /// Replaces the map's whole palette. Remembered and reapplied across
+  /// engine recreation -- see [_lastSetStyle].
+  void setStyle(MapStyle style) {
+    _lastSetStyle = style;
+    if (_enginePtr == null) return;
+    _writeStyle(style);
+    // A palette write only shows once a frame renders -- same wake guard as
+    // setCamera/setInsets.
     if (_ticker == null) _startTicker();
   }
 

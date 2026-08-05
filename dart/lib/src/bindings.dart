@@ -4,7 +4,7 @@ library;
 
 import 'dart:ffi';
 import 'dart:io';
-import 'dart:typed_data' show Float64List;
+import 'dart:typed_data' show Float32List, Float64List;
 
 import 'package:ffi/ffi.dart' show Utf8, Utf8Pointer, StringUtf8Pointer, malloc;
 
@@ -142,6 +142,11 @@ typedef _MapSetInsetsDart =
       double left,
     );
 
+typedef _MapSetStyleNative =
+    Int32 Function(Pointer<Void> engine, Pointer<Float> colors, IntPtr len);
+typedef _MapSetStyleDart =
+    int Function(Pointer<Void> engine, Pointer<Float> colors, int len);
+
 /// Hand-written bindings for the map engine's C ABI.
 /// Android: loads `libmap_ffi.so` (already resident via Kotlin's
 /// `System.loadLibrary`; `open` just resolves symbols in that image). iOS:
@@ -166,6 +171,9 @@ class MapBindings {
           .asFunction(),
       _mapSetInsets = lib
           .lookup<NativeFunction<_MapSetInsetsNative>>('map_set_insets')
+          .asFunction(),
+      _mapSetStyle = lib
+          .lookup<NativeFunction<_MapSetStyleNative>>('map_set_style')
           .asFunction(),
       _mapDestroy = lib
           .lookup<NativeFunction<_MapDestroyNative>>('map_destroy')
@@ -218,6 +226,7 @@ class MapBindings {
   final _MapGetPoseDart _mapGetPose;
   final _MapSetCameraDart _mapSetCamera;
   final _MapSetInsetsDart _mapSetInsets;
+  final _MapSetStyleDart _mapSetStyle;
   final _MapDestroyDart _mapDestroy;
   final _MapLastErrorDart _mapLastError;
   final _MapSetTileSourceDart _mapSetTileSource;
@@ -269,6 +278,21 @@ class MapBindings {
     required double bottom,
     required double left,
   }) => _mapSetInsets(engine, top, right, bottom, left);
+
+  /// Replaces [engine]'s palette wholesale. [colors] is `Paint::COUNT` flat
+  /// RGB triples, 0-1 floats, `Paint::ALL` row order -- see [MapStyle.pack],
+  /// the one place that builds it. Not a hot path (a style change, not a
+  /// per-tick call): mallocs a native buffer per call, unlike
+  /// [MarkerProjectionBuffers]'s reused ones.
+  int mapSetStyle(Pointer<Void> engine, Float32List colors) {
+    final buf = malloc<Float>(colors.length);
+    try {
+      buf.asTypedList(colors.length).setAll(0, colors);
+      return _mapSetStyle(engine, buf, colors.length);
+    } finally {
+      malloc.free(buf);
+    }
+  }
 
   void mapDestroy(Pointer<Void> engine) => _mapDestroy(engine);
 

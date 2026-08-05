@@ -3,3 +3,4 @@ library;
 
 export 'src/bindings.dart';
 export 'src/map_view.dart';
+export 'src/style.dart';
