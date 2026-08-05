@@ -1,5 +1,6 @@
 mod app;
 mod palette;
+mod patina_demo;
 
 use app::App;
 use winit::event_loop::EventLoop;

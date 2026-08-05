@@ -117,6 +117,9 @@ pub struct App {
     right_drag_mode: Option<RightDragMode>,
     rotate_pivot_from: Option<DVec2>,
     modifiers: ModifiersState,
+    // `C` keybind cycle state: off -> gradient -> noise -> off (see
+    // `patina_demo`).
+    patina_mode: crate::patina_demo::Mode,
 }
 
 impl App {
@@ -306,6 +309,12 @@ impl ApplicationHandler for App {
                         }
                         PhysicalKey::Code(KeyCode::KeyP) => {
                             engine.set_palette(&crate::palette::load());
+                            true
+                        }
+                        PhysicalKey::Code(KeyCode::KeyC) => {
+                            if let Some(camera) = &self.camera {
+                                crate::patina_demo::cycle(&mut self.patina_mode, engine, camera);
+                            }
                             true
                         }
                         _ => false,

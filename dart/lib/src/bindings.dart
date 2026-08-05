@@ -8,6 +8,8 @@ import 'dart:typed_data' show Float32List, Float64List;
 
 import 'package:ffi/ffi.dart' show Utf8, Utf8Pointer, StringUtf8Pointer, malloc;
 
+import 'patina.dart' show PatinaCell;
+
 /// Status codes returned across the FFI boundary.
 /// Mirror of `MapStatus` in map-ffi/src/error.rs -- append-only, kept in
 /// sync with error.rs by hand.
@@ -147,6 +149,25 @@ typedef _MapSetStyleNative =
 typedef _MapSetStyleDart =
     int Function(Pointer<Void> engine, Pointer<Float> colors, int len);
 
+typedef _MapSetPatinaCellsNative =
+    Int32 Function(
+      Pointer<Void> engine,
+      Pointer<Double> boundaries,
+      IntPtr boundariesLen,
+      Pointer<Uint32> pointCounts,
+      Pointer<Uint8> strengths,
+      IntPtr cellCount,
+    );
+typedef _MapSetPatinaCellsDart =
+    int Function(
+      Pointer<Void> engine,
+      Pointer<Double> boundaries,
+      int boundariesLen,
+      Pointer<Uint32> pointCounts,
+      Pointer<Uint8> strengths,
+      int cellCount,
+    );
+
 /// Hand-written bindings for the map engine's C ABI.
 /// Android: loads `libmap_ffi.so` (already resident via Kotlin's
 /// `System.loadLibrary`; `open` just resolves symbols in that image). iOS:
@@ -174,6 +195,11 @@ class MapBindings {
           .asFunction(),
       _mapSetStyle = lib
           .lookup<NativeFunction<_MapSetStyleNative>>('map_set_style')
+          .asFunction(),
+      _mapSetPatinaCells = lib
+          .lookup<NativeFunction<_MapSetPatinaCellsNative>>(
+            'map_set_patina_cells',
+          )
           .asFunction(),
       _mapDestroy = lib
           .lookup<NativeFunction<_MapDestroyNative>>('map_destroy')
@@ -227,6 +253,7 @@ class MapBindings {
   final _MapSetCameraDart _mapSetCamera;
   final _MapSetInsetsDart _mapSetInsets;
   final _MapSetStyleDart _mapSetStyle;
+  final _MapSetPatinaCellsDart _mapSetPatinaCells;
   final _MapDestroyDart _mapDestroy;
   final _MapLastErrorDart _mapLastError;
   final _MapSetTileSourceDart _mapSetTileSource;
@@ -291,6 +318,57 @@ class MapBindings {
       return _mapSetStyle(engine, buf, colors.length);
     } finally {
       malloc.free(buf);
+    }
+  }
+
+  /// Replaces [engine]'s patina strength field wholesale. [cells] packs
+  /// into three native arrays (flat lng/lat degree boundaries, point
+  /// counts, strengths) -- see [PatinaCell]. An empty list clears the
+  /// field. Not a hot path (content cadence, like [mapSetStyle]): mallocs
+  /// native buffers per call.
+  int mapSetPatinaCells(Pointer<Void> engine, List<PatinaCell> cells) {
+    if (cells.isEmpty) {
+      return _mapSetPatinaCells(
+        engine,
+        nullptr,
+        0,
+        nullptr,
+        nullptr,
+        0,
+      );
+    }
+
+    final totalPoints = cells.fold<int>(
+      0,
+      (sum, cell) => sum + cell.ring.length ~/ 2,
+    );
+    final boundariesBuf = malloc<Double>(totalPoints * 2);
+    final pointCountsBuf = malloc<Uint32>(cells.length);
+    final strengthsBuf = malloc<Uint8>(cells.length);
+    try {
+      final boundariesView = boundariesBuf.asTypedList(totalPoints * 2);
+      final pointCountsView = pointCountsBuf.asTypedList(cells.length);
+      final strengthsView = strengthsBuf.asTypedList(cells.length);
+      var offset = 0;
+      for (var i = 0; i < cells.length; i++) {
+        final cell = cells[i];
+        boundariesView.setAll(offset, cell.ring);
+        offset += cell.ring.length;
+        pointCountsView[i] = cell.ring.length ~/ 2;
+        strengthsView[i] = cell.strength;
+      }
+      return _mapSetPatinaCells(
+        engine,
+        boundariesBuf,
+        totalPoints * 2,
+        pointCountsBuf,
+        strengthsBuf,
+        cells.length,
+      );
+    } finally {
+      malloc.free(boundariesBuf);
+      malloc.free(pointCountsBuf);
+      malloc.free(strengthsBuf);
     }
   }
 

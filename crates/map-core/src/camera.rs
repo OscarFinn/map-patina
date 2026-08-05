@@ -14,6 +14,16 @@ use glam::{DMat3, DMat4, DVec2, DVec3, dvec3, dvec4};
 /// Both mercator conversions clamp to this range.
 const MAX_MERCATOR_LAT_DEG: f64 = 85.051_128_78;
 
+/// Web Mercator sphere radius (WGS84 semi-major axis), metres.
+const EARTH_RADIUS_M: f64 = 6_378_137.0;
+
+/// Web Mercator's local scale at `lat_deg`: normalized world units per metre
+/// of ground distance. Conformal projection, so this is uniform in x and y
+/// at a given latitude.
+pub fn world_units_per_metre(lat_deg: f64) -> f64 {
+    1.0 / (2.0 * PI * EARTH_RADIUS_M * lat_deg.to_radians().cos())
+}
+
 /// Longitude (deg) -> normalized world X in `[0, 1]`.
 pub fn lng_to_world_x(lng_deg: f64) -> f64 {
     (lng_deg + 180.0) / 360.0

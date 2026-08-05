@@ -4,11 +4,9 @@
 //! the same normalized Web Mercator units as world space, so placing the mesh is a
 //! translation, no scale.
 
-use std::f64::consts::PI;
-
 use glam::DVec2;
 
-use crate::camera::lng_lat_to_world;
+use crate::camera::{lng_lat_to_world, world_units_per_metre};
 
 /// Checkerboard anchor (WGS84 degrees): central London.
 pub const ANCHOR_LON_DEG: f64 = -0.1276;
@@ -19,9 +17,6 @@ pub const EXTENT_M: f64 = 10_000.0;
 /// Cell side length, metres.
 pub const CELL_SIZE_M: f64 = 100.0;
 
-/// Web Mercator sphere radius (WGS84 semi-major axis), metres.
-const EARTH_RADIUS_M: f64 = 6_378_137.0;
-
 /// Checkerboard tones.
 pub const COLOR_A: [f32; 3] = [50.0 / 255.0, 160.0 / 255.0, 120.0 / 255.0];
 pub const COLOR_B: [f32; 3] = [125.0 / 255.0, 63.0 / 255.0, 43.0 / 255.0];
@@ -29,12 +24,6 @@ pub const COLOR_B: [f32; 3] = [125.0 / 255.0, 63.0 / 255.0, 43.0 / 255.0];
 /// Cells per side of the grid.
 pub fn cells_per_side() -> usize {
     (EXTENT_M / CELL_SIZE_M).round() as usize
-}
-
-/// Web Mercator's local scale at `lat_deg`: normalized world units per metre of ground
-/// distance. Conformal projection, so this is uniform in x and y at a given latitude.
-fn world_units_per_metre(lat_deg: f64) -> f64 {
-    1.0 / (2.0 * PI * EARTH_RADIUS_M * lat_deg.to_radians().cos())
 }
 
 /// Cell side length in world units, at the anchor's latitude.

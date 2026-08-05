@@ -35,6 +35,7 @@
 
 mod gpu_tile;
 mod mesh;
+mod strength_field;
 mod tile_cache;
 
 use std::collections::{HashMap, HashSet};
@@ -59,8 +60,10 @@ use crate::tiles::{
     self, FillVertex, LineVertex, LoadOutcome, Paint, TileId, TileSource, width_px,
 };
 use gpu_tile::GpuTile;
+use strength_field::PatinaMesh;
 use tile_cache::TileCache;
 
+pub use strength_field::PatinaCell;
 pub use tile_cache::Activity;
 
 /// Colour behind everything: what shows through the void beyond loaded tiles /
@@ -278,6 +281,22 @@ pub struct Engine {
     /// Tile-ownership stencil attachment, screen-sized; recreated in `resize`.
     stencil_view: TextureView,
 
+    /// Patina strength field: R8 screen-sized target the strength pass
+    /// writes and the tile fill/line shaders sample. Layout is built once
+    /// (`build_pipelines`); the view + bind group are recreated together
+    /// wherever `stencil_view` is (init, resize, offscreen init) — see
+    /// `strength_field::create_strength_target`.
+    strength_bgl: wgpu::BindGroupLayout,
+    strength_view: TextureView,
+    strength_bind_group: BindGroup,
+    strength_pipeline: RenderPipeline,
+    /// Current cell set's GPU mesh, `None` when empty (`set_patina_cells`).
+    patina_mesh: Option<PatinaMesh>,
+    /// Shared f64 anchor `patina_mesh`'s vertices are relative to — the
+    /// centroid of the last-set cell set's ring points. Meaningless while
+    /// `patina_mesh` is `None`.
+    patina_anchor: DVec2,
+
     checkerboard_pipeline: RenderPipeline,
     checkerboard_vertex_buffer: Buffer,
     checkerboard_index_buffer: Buffer,
@@ -332,6 +351,9 @@ pub struct Engine {
 /// target (surface vs offscreen) — built once by `build_pipelines`, shared
 /// by every `Engine` constructor so the two paths can't drift apart.
 struct Pipelines {
+    strength_bgl: wgpu::BindGroupLayout,
+    strength_pipeline: RenderPipeline,
+
     checkerboard_pipeline: RenderPipeline,
     checkerboard_vertex_buffer: Buffer,
     checkerboard_index_buffer: Buffer,
@@ -402,6 +424,9 @@ async fn request_adapter_and_device(
 /// surface's own format for the on-screen path, `Bgra8Unorm` (matching the
 /// imported IOSurface textures) for the offscreen path.
 fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
+    let strength_bgl = strength_field::bind_group_layout(device);
+    let strength_pipeline = strength_field::build_pipeline(device);
+
     let checkerboard_shader = device.create_shader_module(ShaderModuleDescriptor {
         label: Some("Checkerboard Shader"),
         source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("shader.wgsl"))),
@@ -534,7 +559,7 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
         label: Some("Tile Fill Pipeline"),
         layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Tile Fill Pipeline Layout"),
-            bind_group_layouts: &[Some(&palette_bgl)],
+            bind_group_layouts: &[Some(&palette_bgl), Some(&strength_bgl)],
             immediate_size: TILE_TRANSFORM_IMMEDIATE_BYTES,
         })),
         vertex: VertexState {
@@ -610,7 +635,11 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
         label: Some("Tile Line Pipeline"),
         layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Tile Line Pipeline Layout"),
-            bind_group_layouts: &[Some(&line_widths_bgl), Some(&palette_bgl)],
+            bind_group_layouts: &[
+                Some(&line_widths_bgl),
+                Some(&palette_bgl),
+                Some(&strength_bgl),
+            ],
             immediate_size: TILE_TRANSFORM_IMMEDIATE_BYTES,
         })),
         vertex: VertexState {
@@ -757,6 +786,9 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
     });
 
     Pipelines {
+        strength_bgl,
+        strength_pipeline,
+
         checkerboard_pipeline,
         checkerboard_vertex_buffer,
         checkerboard_index_buffer,
@@ -824,6 +856,8 @@ impl Engine {
 
         let stencil_view = create_stencil_view(&device, width, height);
         let pipelines = build_pipelines(&device, TextureFormat::Bgra8Unorm);
+        let (strength_view, strength_bind_group) =
+            strength_field::create_strength_target(&device, width, height, &pipelines.strength_bgl);
 
         Self::from_parts(
             Target::Offscreen {
@@ -833,6 +867,8 @@ impl Engine {
             device,
             queue,
             stencil_view,
+            strength_view,
+            strength_bind_group,
             pipelines,
         )
     }
@@ -883,6 +919,12 @@ impl Engine {
 
         let stencil_view = create_stencil_view(&device, config.width, config.height);
         let pipelines = build_pipelines(&device, config.format);
+        let (strength_view, strength_bind_group) = strength_field::create_strength_target(
+            &device,
+            config.width,
+            config.height,
+            &pipelines.strength_bgl,
+        );
 
         log::info!("config format: {:?}", config.format);
         Self::from_parts(
@@ -890,6 +932,8 @@ impl Engine {
             device,
             queue,
             stencil_view,
+            strength_view,
+            strength_bind_group,
             pipelines,
         )
     }
@@ -903,6 +947,8 @@ impl Engine {
         device: Device,
         queue: Queue,
         stencil_view: TextureView,
+        strength_view: TextureView,
+        strength_bind_group: BindGroup,
         pipelines: Pipelines,
     ) -> Self {
         Engine {
@@ -911,6 +957,13 @@ impl Engine {
             queue,
 
             stencil_view,
+
+            strength_bgl: pipelines.strength_bgl,
+            strength_view,
+            strength_bind_group,
+            strength_pipeline: pipelines.strength_pipeline,
+            patina_mesh: None,
+            patina_anchor: DVec2::ZERO,
 
             checkerboard_pipeline: pipelines.checkerboard_pipeline,
             checkerboard_vertex_buffer: pipelines.checkerboard_vertex_buffer,
@@ -1013,6 +1066,22 @@ impl Engine {
             surface.configure(&self.device, config);
         }
         self.stencil_view = create_stencil_view(&self.device, width, height);
+        let (strength_view, strength_bind_group) =
+            strength_field::create_strength_target(&self.device, width, height, &self.strength_bgl);
+        self.strength_view = strength_view;
+        self.strength_bind_group = strength_bind_group;
+    }
+
+    /// Replaces the patina strength field wholesale: full replacement, not
+    /// incremental — every call rebuilds the whole GPU mesh from `cells`.
+    /// An empty slice clears it (no mesh; the strength pass then just
+    /// clears the R8 target to 0 every frame). `cells`' rings are trusted
+    /// as-is — the FFI boundary (or, in the desktop harness, the caller)
+    /// validates before this is reached.
+    pub fn set_patina_cells(&mut self, cells: &[PatinaCell]) {
+        let (mesh, anchor) = strength_field::build_patina_mesh(&self.device, cells);
+        self.patina_mesh = mesh;
+        self.patina_anchor = anchor;
     }
 
     /// Tile-load activity as of the last `prepare_frame`.
@@ -1220,6 +1289,41 @@ impl Engine {
     ) -> wgpu::CommandBuffer {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
+            // Strength pass: renders every frame, before the tile pass, so
+            // the tile shaders below read this frame's field, not a stale
+            // one — clears to 0 unconditionally (a set change or camera
+            // move must never leave last frame's texel behind), then draws
+            // the current cell mesh, if any.
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("Strength Field Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.strength_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 0.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+
+            if let Some(mesh) = &self.patina_mesh {
+                pass.set_pipeline(&self.strength_pipeline);
+                let transform = strength_field::patina_transform(camera, self.patina_anchor);
+                pass.set_immediates(0, bytemuck::bytes_of(&transform));
+                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            }
+        }
+        {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("Tile Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1276,6 +1380,7 @@ impl Engine {
             // doc on why this is done across tiles, not per tile.
             pass.set_pipeline(&self.fill_pipeline);
             pass.set_bind_group(0, Some(&self.palette_bind_group), &[]);
+            pass.set_bind_group(1, Some(&self.strength_bind_group), &[]);
             for &id in &setup.drawn {
                 let Some(gpu_tile) = self.tile_cache.get(id) else {
                     continue; // drawn only ever holds cached ids; defensive.
@@ -1294,6 +1399,7 @@ impl Engine {
             pass.set_pipeline(&self.line_pipeline);
             pass.set_bind_group(0, Some(&self.line_widths_bind_group), &[]);
             pass.set_bind_group(1, Some(&self.palette_bind_group), &[]);
+            pass.set_bind_group(2, Some(&self.strength_bind_group), &[]);
             for &id in &setup.drawn {
                 let Some(gpu_tile) = self.tile_cache.get(id) else {
                     continue; // drawn only ever holds cached ids; defensive.
@@ -1771,5 +1877,37 @@ mod offscreen_tests {
         let camera = test_camera();
 
         assert!(!engine.render(&camera));
+    }
+
+    #[test]
+    fn set_patina_cells_populates_then_clearing_empties_the_mesh() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        assert!(engine.patina_mesh.is_none(), "starts with no patina mesh");
+
+        let cell = PatinaCell {
+            ring: vec![[0.0, 0.0], [0.001, 0.0], [0.001, 0.001]],
+            strength: 200,
+        };
+        engine.set_patina_cells(&[cell]);
+        assert!(engine.patina_mesh.is_some(), "a real cell builds a mesh");
+
+        engine.set_patina_cells(&[]);
+        assert!(engine.patina_mesh.is_none(), "an empty set clears the mesh");
+    }
+
+    #[test]
+    fn render_offscreen_draws_fine_with_and_without_a_patina_mesh() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        engine.set_offscreen_targets(dummy_targets(&engine, 1));
+        let camera = test_camera();
+
+        // Empty-set frame: the strength pass still runs (clear only).
+        assert_eq!(engine.render_offscreen(&camera), Some(0));
+
+        engine.set_patina_cells(&[PatinaCell {
+            ring: vec![[0.5, 0.5], [0.501, 0.5], [0.501, 0.501]],
+            strength: 255,
+        }]);
+        assert_eq!(engine.render_offscreen(&camera), Some(0));
     }
 }

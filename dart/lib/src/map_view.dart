@@ -16,6 +16,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'bindings.dart';
+import 'patina.dart';
 import 'style.dart';
 
 /// Cold-path only: engine handoff and surface lifecycle. Never per-frame.
@@ -118,6 +119,11 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // never called setStyle: the default is correct.
   MapStyle? _lastSetStyle;
 
+  // Last patina cell set the app set, reapplied on engineCreated -- a
+  // recreated engine boots with an empty (cleared) field. Null means the
+  // app has never called setPatinaCells: empty is correct.
+  List<PatinaCell>? _lastSetCells;
+
   /// Previous tick's projected marker points, flat x/y pairs in logical px
   /// (NaN pair = behind camera). Null while there's no previous tick yet
   /// (fresh engine) or [MapPatina.markerPoints] is off.
@@ -184,6 +190,8 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
         if (insets != null) _writeInsets(insets);
         final style = _lastSetStyle;
         if (style != null) _writeStyle(style);
+        final cells = _lastSetCells;
+        if (cells != null) _writePatinaCells(cells);
         _startTicker();
       case 'surfaceDestroyed':
         // TEARDOWN CONTRACT: stop the ticker and drop the handle before
@@ -350,6 +358,33 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     _writeStyle(style);
     // A palette write only shows once a frame renders -- same wake guard as
     // setCamera/setInsets.
+    if (_ticker == null) _startTicker();
+  }
+
+  // No engine, no-op -- callers already guard on _enginePtr where that
+  // distinction matters (matches _writeStyle).
+  void _writePatinaCells(List<PatinaCell> cells) {
+    final address = _enginePtr;
+    if (address == null) return;
+    final engine = Pointer<Void>.fromAddress(address);
+    final status = MapBindings.instance.mapSetPatinaCells(engine, cells);
+    if (status != MapStatus.ok) {
+      debugPrint(
+        'MapPatina: map_set_patina_cells failed: '
+        '${MapBindings.instance.lastError()}',
+      );
+    }
+  }
+
+  /// Replaces the map's patina strength field wholesale. Remembered and
+  /// reapplied across engine recreation -- see [_lastSetCells]. An empty
+  /// list clears the field.
+  void setPatinaCells(List<PatinaCell> cells) {
+    _lastSetCells = cells;
+    if (_enginePtr == null) return;
+    _writePatinaCells(cells);
+    // A field write only shows once a frame renders -- same wake guard as
+    // setStyle/setCamera/setInsets.
     if (_ticker == null) _startTicker();
   }
 
