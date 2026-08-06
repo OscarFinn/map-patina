@@ -21,7 +21,6 @@ fn onset_for(stratum: Stratum) -> u8 {
 }
 
 /// The patina end-state target colour, measured OKLCH.
-/// Lightness is not read — rows keep their own L.
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub target: Oklch,
@@ -54,10 +53,14 @@ impl Default for Theme {
 /// linear-decoded (the render target re-encodes).
 pub fn bake_lut(palette: &[[f32; 3]; Paint::COUNT], theme: &Theme, srgb_target: bool) -> Vec<u8> {
     let mut lut: Vec<u8> = Vec::with_capacity(Paint::COUNT * 256 * 4);
-    let anchor_c = oklab::srgb_to_oklch(palette[Paint::Land as usize]).c;
-    // Chroma moves by the anchor (Land) row's shift to the target, so
-    // per-row chroma offsets are preserved.
-    let chroma_shift = theme.target.c - anchor_c;
+
+    let anchor = oklab::srgb_to_oklch(palette[Paint::Land as usize]);
+
+    // Chroma & Lightness move by the anchor (Land) row's delta to the target, so
+    // their offsets are preserved.
+    let dl = theme.target.l - anchor.l;
+    let dc = theme.target.c - anchor.c;
+
     for paint in Paint::ALL {
         let base = oklab::srgb_to_oklch(palette[paint as usize]);
         let hue_arc = oklab::shortest_arc_hue(base.h_deg, theme.target.h_deg);
@@ -74,8 +77,8 @@ pub fn bake_lut(palette: &[[f32; 3]; Paint::COUNT], theme: &Theme, srgb_target: 
                 }
             };
             let rgb = oklab::oklch_to_srgb(oklab::Oklch {
-                l: base.l,
-                c: (base.c + chroma_shift * t).max(0.0),
+                l: (base.l + dl * t).clamp(0.0, 1.0),
+                c: (base.c + dc * t).max(0.0),
                 h_deg: base.h_deg + hue_arc * t,
             });
             for channel in rgb {
@@ -98,11 +101,12 @@ mod tests {
 
     const TARGET_HUE: f32 = 160.0;
     const TARGET_C: f32 = 0.13;
+    const TARGET_L: f32 = 0.70;
 
     fn theme() -> Theme {
         Theme {
             target: oklab::Oklch {
-                l: 0.65,
+                l: TARGET_L,
                 c: TARGET_C,
                 h_deg: TARGET_HUE,
             },
@@ -180,17 +184,46 @@ mod tests {
         }
     }
 
+    /// Land + Water (same stratum) with a known L offset; in-gamut before
+    /// and after the shift, so the [0,1] clamp can't dilute the offset.
+    fn lightness_offset_palette() -> [[f32; 3]; Paint::COUNT] {
+        let mut palette = [[0.5, 0.5, 0.5]; Paint::COUNT];
+        palette[Paint::Land as usize] = oklab::oklch_to_srgb(oklab::Oklch {
+            l: 0.30,
+            c: 0.05,
+            h_deg: TARGET_HUE,
+        });
+        palette[Paint::Water as usize] = oklab::oklch_to_srgb(oklab::Oklch {
+            l: 0.20,
+            c: 0.06,
+            h_deg: TARGET_HUE,
+        });
+        palette
+    }
+
     #[test]
-    fn lightness_is_preserved_across_the_whole_ramp() {
-        let lut = bake();
-        let base_l = column_oklch(&lut, Paint::Land, 0).l;
-        for s in [32, 64, 128, 192, 255] {
-            let l = column_oklch(&lut, Paint::Land, s).l;
+    fn lightness_offsets_preserved() {
+        let lut = bake_lut(&lightness_offset_palette(), &theme(), false);
+        let offset_at =
+            |s| column_oklch(&lut, Paint::Water, s).l - column_oklch(&lut, Paint::Land, s).l;
+        let start = offset_at(0);
+        for s in [64, 128, 192, 255] {
+            let offset = offset_at(s);
             assert!(
-                (l - base_l).abs() < 0.02,
-                "L drifted to {l} (base {base_l}) at strength {s}"
+                (offset - start).abs() < 0.01,
+                "offset drifted to {offset} (base {start}) at strength {s}"
             );
         }
+    }
+
+    #[test]
+    fn anchor_row_lands_exactly_on_target_lightness() {
+        let lut = bake();
+        let l = column_oklch(&lut, Paint::Land, 255).l;
+        assert!(
+            (l - TARGET_L).abs() < 0.005,
+            "endpoint lightness {l} vs target {TARGET_L}"
+        );
     }
 
     #[test]
@@ -242,15 +275,18 @@ mod tests {
     }
 
     #[test]
-    fn per_row_chroma_offset_survives_the_shift() {
+    fn chroma_offsets_preserved() {
         let lut = bake_lut(&chroma_offset_palette(), &theme(), false);
         let offset_at =
             |s| column_oklch(&lut, Paint::Water, s).c - column_oklch(&lut, Paint::Land, s).c;
-        let (start, end) = (offset_at(0), offset_at(255));
-        assert!(
-            (end - start).abs() < 0.01,
-            "chroma offset drifted from {start} to {end}"
-        );
+        let start = offset_at(0);
+        for s in [64, 128, 192, 255] {
+            let offset = offset_at(s);
+            assert!(
+                (offset - start).abs() < 0.01,
+                "offset drifted to {offset} (base {start}) at strength {s}"
+            );
+        }
     }
 
     /// Land is a high-chroma anchor, Water a near-grey row; the target's zero
