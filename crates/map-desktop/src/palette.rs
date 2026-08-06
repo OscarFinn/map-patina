@@ -8,8 +8,7 @@
 //! - `base <name> <source> [deltas]` — a named base. Bases resolve top to
 //!   bottom, so a base deriving from another sits below its parent.
 //! - `<class> <source> [deltas]` — one `style::Paint` row.
-//! - `theme <hue_deg | #RRGGBB>` — the patina end-state target hue, as a
-//!   bare OKLCH hue or a colour whose hue is measured.
+//! - `theme <#RRGGBB>` — the patina end-state target colour.
 //!
 //! Retuning a base moves everything derived from it, transitively, while
 //! preserving every derived L/C/H contrast step.
@@ -23,10 +22,10 @@ use map_core::tiles::Paint;
 const PALETTE_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/palette.txt");
 
 /// One `load()` call's result: resolved palette rows plus, if the file set
-/// one, the theme hue line.
+/// one, the theme line.
 pub struct LoadedPalette {
     pub colors: [[f32; 3]; Paint::COUNT],
-    pub theme_hue: Option<f32>,
+    pub theme: Option<[f32; 3]>,
 }
 
 /// The built-in defaults overlaid with whatever `PALETTE_FILE` holds; missing
@@ -35,20 +34,20 @@ pub struct LoadedPalette {
 /// untouched rather than resetting it.
 pub fn load() -> LoadedPalette {
     let mut colors = Paint::ALL.map(|paint| paint.color());
-    let mut theme_hue = None;
+    let mut theme = None;
     match std::fs::read_to_string(PALETTE_FILE) {
-        Ok(text) => parse(&text, &mut colors, &mut theme_hue),
+        Ok(text) => parse(&text, &mut colors, &mut theme),
         Err(_) => log::warn!("{PALETTE_FILE} not found - using built in palette"),
     }
-    LoadedPalette { colors, theme_hue }
+    LoadedPalette { colors, theme }
 }
 
-/// Overlays `palette` with every valid row in `text` and sets `theme_hue` if
+/// Overlays `palette` with every valid row in `text` and sets `theme` if
 /// a `theme` line parses, warning on (and skipping) anything invalid. Bases
 /// resolve first, top to bottom — a base deriving from another must sit below
 /// its parent — then rows resolve, so a row may reference a base defined
 /// anywhere in the file.
-fn parse(text: &str, palette: &mut [[f32; 3]; Paint::COUNT], theme_hue: &mut Option<f32>) {
+fn parse(text: &str, palette: &mut [[f32; 3]; Paint::COUNT], theme: &mut Option<[f32; 3]>) {
     let lines = || {
         text.lines()
             .map(str::trim)
@@ -62,10 +61,11 @@ fn parse(text: &str, palette: &mut [[f32; 3]; Paint::COUNT], theme_hue: &mut Opt
             continue;
         }
         match parts.next().and_then(|name| {
-            let rgb = resolve_color(parts, &bases)?;
-            Some((name, rgb))
+            let (rgb, intended) = resolve_color(parts, &bases)?;
+            Some((name, rgb, intended))
         }) {
-            Some((name, rgb)) => {
+            Some((name, rgb, intended)) => {
+                warn_if_clamped(line, intended);
                 bases.insert(name, rgb);
             }
             None => log::warn!("Invalid base in {PALETTE_FILE}: '{line}'"),
@@ -76,15 +76,18 @@ fn parse(text: &str, palette: &mut [[f32; 3]; Paint::COUNT], theme_hue: &mut Opt
         let mut parts = line.split_whitespace();
         match parts.next() {
             Some("base") => continue, // resolved above
-            Some("theme") => match parts.next().and_then(parse_theme_hue) {
-                Some(hue) => *theme_hue = Some(hue),
+            Some("theme") => match parts.next().and_then(parse_hex_color) {
+                Some(rgb) => *theme = Some(rgb),
                 None => log::warn!("Invalid theme line in {PALETTE_FILE}: '{line}'"),
             },
             Some(name) => {
                 let resolved = paint_by_name(name)
                     .and_then(|paint| Some((paint, resolve_color(parts, &bases)?)));
                 match resolved {
-                    Some((paint, rgb)) => palette[paint as usize] = rgb,
+                    Some((paint, (rgb, intended))) => {
+                        warn_if_clamped(line, intended);
+                        palette[paint as usize] = rgb;
+                    }
                     None => log::warn!("Invalid line in {PALETTE_FILE}: '{line}'"),
                 }
             }
@@ -93,12 +96,37 @@ fn parse(text: &str, palette: &mut [[f32; 3]; Paint::COUNT], theme_hue: &mut Opt
     }
 }
 
+/// Warns when a resolved line's authored OKLCH intent got chroma-clamped by
+/// the sRGB gamut, so tuning can see it. No-op when `intended` is `None`
+/// (delta-less lines skip the OKLCH round trip entirely).
+fn warn_if_clamped(line: &str, intended: Option<oklab::Oklch>) {
+    if let Some((intended_c, measured_c)) = intended.and_then(clamped_chroma) {
+        log::warn!(
+            "{PALETTE_FILE} chroma clamped by sRGB gamut: '{line}' \
+             (intended C {intended_c:.3}, measured C {measured_c:.3})"
+        );
+    }
+}
+
+/// `Some((intended_c, measured_c))` when round-tripping `intended` through
+/// sRGB loses more than 0.005 chroma to gamut clamping, else `None`.
+fn clamped_chroma(intended: oklab::Oklch) -> Option<(f32, f32)> {
+    let measured = oklab::srgb_to_oklch(oklab::oklch_to_srgb(intended));
+    if intended.c - measured.c > 0.005 {
+        Some((intended.c, measured.c))
+    } else {
+        None
+    }
+}
+
 /// `<source> [L±x] [C±x] [H±x]` -> a colour: `source` is a `#RRGGBB` literal
 /// or the name of an already-resolved base, then OKLCH deltas apply in order.
+/// The second element of the result is the pre-clamp OKLCH intent when any
+/// delta applied, `None` for a delta-less (exact byte) source.
 fn resolve_color<'a>(
     mut parts: impl Iterator<Item = &'a str>,
     bases: &HashMap<&str, [f32; 3]>,
-) -> Option<[f32; 3]> {
+) -> Option<([f32; 3], Option<oklab::Oklch>)> {
     let source = parts.next()?;
     let rgb = match parse_hex_color(source) {
         Some(rgb) => rgb,
@@ -121,19 +149,10 @@ fn resolve_color<'a>(
     // A delta-less source skips the OKLCH round trip entirely: a hex line
     // means exactly those bytes.
     if any_delta {
-        Some(oklab::oklch_to_srgb(lch))
+        Some((oklab::oklch_to_srgb(lch), Some(lch)))
     } else {
-        Some(rgb)
+        Some((rgb, None))
     }
-}
-
-/// A theme token -> target hue: a bare OKLCH hue in degrees, or a `#RRGGBB`
-/// colour whose measured hue is taken.
-fn parse_theme_hue(token: &str) -> Option<f32> {
-    if let Some(rgb) = parse_hex_color(token) {
-        return Some(oklab::srgb_to_oklch(rgb).h_deg);
-    }
-    token.parse::<f32>().ok()
 }
 
 fn parse_hex_color(token: &str) -> Option<[f32; 3]> {
@@ -292,33 +311,52 @@ mod tests {
     #[test]
     fn theme_line_is_parsed() {
         let mut palette = defaults();
-        let mut theme_hue = None;
-        parse("theme 160\n", &mut palette, &mut theme_hue);
-        assert_eq!(theme_hue, Some(160.0));
-    }
-
-    #[test]
-    fn theme_hex_colour_yields_its_measured_hue() {
-        let mut palette = defaults();
-        let mut theme_hue = None;
-        parse("theme #1AAA6A\n", &mut palette, &mut theme_hue);
-        let hue = theme_hue.expect("hex theme parsed");
-        assert!((hue - 157.1).abs() < 0.5, "measured hue {hue}");
+        let mut theme = None;
+        parse("theme #1aaa6a\n", &mut palette, &mut theme);
+        assert_eq!(
+            theme,
+            Some([
+                0x1a as f32 / 255.0,
+                0xaa as f32 / 255.0,
+                0x6a as f32 / 255.0
+            ])
+        );
     }
 
     #[test]
     fn bad_theme_line_warns_and_is_skipped() {
         let mut palette = defaults();
-        let mut theme_hue = None;
-        parse("theme not_a_number\n", &mut palette, &mut theme_hue);
-        assert_eq!(theme_hue, None);
+        let mut theme = None;
+        parse("theme not_a_colour\ntheme 160\n", &mut palette, &mut theme);
+        assert_eq!(theme, None);
     }
 
     #[test]
     fn absent_theme_line_leaves_it_none() {
         let mut palette = defaults();
-        let mut theme_hue = None;
-        parse("land #FF0000\n", &mut palette, &mut theme_hue);
-        assert_eq!(theme_hue, None);
+        let mut theme = None;
+        parse("land #FF0000\n", &mut palette, &mut theme);
+        assert_eq!(theme, None);
+    }
+
+    #[test]
+    fn clamped_chroma_is_none_in_gamut() {
+        let intended = oklab::srgb_to_oklch([0.93, 0.66, 0.53]);
+        assert_eq!(clamped_chroma(intended), None);
+    }
+
+    #[test]
+    fn clamped_chroma_is_some_out_of_gamut() {
+        let intended = oklab::Oklch {
+            l: 0.65,
+            c: 0.4,
+            h_deg: 160.0,
+        };
+        let (intended_c, measured_c) = clamped_chroma(intended).expect("chroma should clamp");
+        assert_eq!(intended_c, intended.c);
+        assert!(
+            measured_c < intended_c,
+            "measured {measured_c} not below intended {intended_c}"
+        );
     }
 }

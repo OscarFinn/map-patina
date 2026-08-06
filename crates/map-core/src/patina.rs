@@ -2,7 +2,7 @@
 //! the tile shaders read. Pure colour math, no GPU.
 
 use crate::{
-    oklab,
+    oklab::{self, Oklch},
     tiles::{Paint, Stratum},
 };
 
@@ -20,30 +20,47 @@ fn onset_for(stratum: Stratum) -> u8 {
     }
 }
 
-/// v1 theme: where every hue ends up at strength 255.
+/// The patina end-state target colour, measured OKLCH.
+/// Lightness is not read — rows keep their own L.
 #[derive(Clone, Copy)]
 pub struct Theme {
-    pub target_hue_deg: f32,
+    pub target: Oklch,
 }
 
-/// Default target hue: verdigris, the patina end-state seed.
-const DEFAULT_TARGET_HUE_DEG: f32 = 160.0;
+/// Default theme target: verdigris land #1aaa6a.
+const DEFAULT_TARGET_SRGB: [f32; 3] = [
+    0x1a as f32 / 255.0,
+    0xaa as f32 / 255.0,
+    0x6a as f32 / 255.0,
+];
 
-impl Default for Theme {
-    fn default() -> Self {
+impl Theme {
+    /// Theme from its target colour (encoded sRGB).
+    pub fn from_srgb(rgb: [f32; 3]) -> Self {
         Theme {
-            target_hue_deg: DEFAULT_TARGET_HUE_DEG,
+            target: oklab::srgb_to_oklch(rgb),
         }
     }
 }
 
+impl Default for Theme {
+    fn default() -> Self {
+        Theme::from_srgb(DEFAULT_TARGET_SRGB)
+    }
+}
+
 /// Bakes the full class x strength LUT: RGBA8, Paint::COUNT rows of 256
-/// columns, row-major. `srgb_target` per pad_palette's convention.
+/// columns, row-major. When `srgb_target` is true, channels are stored
+/// linear-decoded (the render target re-encodes).
 pub fn bake_lut(palette: &[[f32; 3]; Paint::COUNT], theme: &Theme, srgb_target: bool) -> Vec<u8> {
     let mut lut: Vec<u8> = Vec::with_capacity(Paint::COUNT * 256 * 4);
+    let anchor_c = oklab::srgb_to_oklch(palette[Paint::Land as usize]).c;
+    // Chroma moves by the anchor (Land) row's shift to the target, so
+    // per-row chroma offsets are preserved.
+    let chroma_shift = theme.target.c - anchor_c;
     for paint in Paint::ALL {
         let base = oklab::srgb_to_oklch(palette[paint as usize]);
-        let hue_arc = oklab::shortest_arc_hue(base.h_deg, theme.target_hue_deg);
+        let hue_arc = oklab::shortest_arc_hue(base.h_deg, theme.target.h_deg);
         for s in 0..=255u8 {
             let t = match paint.stratum() {
                 None => 0.0,
@@ -58,7 +75,7 @@ pub fn bake_lut(palette: &[[f32; 3]; Paint::COUNT], theme: &Theme, srgb_target: 
             };
             let rgb = oklab::oklch_to_srgb(oklab::Oklch {
                 l: base.l,
-                c: base.c,
+                c: (base.c + chroma_shift * t).max(0.0),
                 h_deg: base.h_deg + hue_arc * t,
             });
             for channel in rgb {
@@ -79,7 +96,18 @@ pub fn bake_lut(palette: &[[f32; 3]; Paint::COUNT], theme: &Theme, srgb_target: 
 mod tests {
     use super::*;
 
-    const TARGET: f32 = 160.0;
+    const TARGET_HUE: f32 = 160.0;
+    const TARGET_C: f32 = 0.13;
+
+    fn theme() -> Theme {
+        Theme {
+            target: oklab::Oklch {
+                l: 0.65,
+                c: TARGET_C,
+                h_deg: TARGET_HUE,
+            },
+        }
+    }
 
     /// Uniform mid-chroma copper across every row — hue moves are cleanly
     /// measurable against it.
@@ -88,13 +116,7 @@ mod tests {
     }
 
     fn bake() -> Vec<u8> {
-        bake_lut(
-            &test_palette(),
-            &Theme {
-                target_hue_deg: TARGET,
-            },
-            false,
-        )
+        bake_lut(&test_palette(), &theme(), false)
     }
 
     /// One column's RGB bytes (alpha dropped).
@@ -132,8 +154,12 @@ mod tests {
     fn full_strength_lands_exactly_on_the_target_hue() {
         let lut = bake();
         let end = column_oklch(&lut, Paint::Land, 255);
-        let off = oklab::shortest_arc_hue(end.h_deg, TARGET).abs();
-        assert!(off < 2.0, "endpoint hue {} vs target {TARGET}", end.h_deg);
+        let off = oklab::shortest_arc_hue(end.h_deg, TARGET_HUE).abs();
+        assert!(
+            off < 2.0,
+            "endpoint hue {} vs target {TARGET_HUE}",
+            end.h_deg
+        );
     }
 
     #[test]
@@ -178,18 +204,103 @@ mod tests {
 
     #[test]
     fn srgb_target_stores_linear_channel_values() {
-        let linear = bake_lut(
-            &test_palette(),
-            &Theme {
-                target_hue_deg: TARGET,
-            },
-            true,
-        );
+        let linear = bake_lut(&test_palette(), &theme(), true);
         let expected =
             test_palette()[0].map(|c| (oklab::srgb_channel_to_linear(c) * 255.0).round() as u8);
         let got = column(&linear, Paint::Land, 0);
         for (g, e) in got.iter().zip(&expected) {
             assert!(g.abs_diff(*e) <= 1, "{got:?} vs linearised {expected:?}");
         }
+    }
+
+    #[test]
+    fn anchor_row_lands_exactly_on_target_chroma() {
+        let lut = bake();
+        let c = column_oklch(&lut, Paint::Land, 255).c;
+        assert!(
+            (c - TARGET_C).abs() < 0.005,
+            "endpoint chroma {c} vs target {TARGET_C}"
+        );
+    }
+
+    /// Land + Water (same stratum) at the target hue with a known chroma
+    /// offset between them; all values in-gamut before AND after the shift,
+    /// so the gamut clamp can't dilute the offset.
+    fn chroma_offset_palette() -> [[f32; 3]; Paint::COUNT] {
+        let mut palette = [[0.5, 0.5, 0.5]; Paint::COUNT];
+        palette[Paint::Land as usize] = oklab::oklch_to_srgb(oklab::Oklch {
+            l: 0.65,
+            c: 0.05,
+            h_deg: TARGET_HUE,
+        });
+        palette[Paint::Water as usize] = oklab::oklch_to_srgb(oklab::Oklch {
+            l: 0.65,
+            c: 0.06,
+            h_deg: TARGET_HUE,
+        });
+        palette
+    }
+
+    #[test]
+    fn per_row_chroma_offset_survives_the_shift() {
+        let lut = bake_lut(&chroma_offset_palette(), &theme(), false);
+        let offset_at =
+            |s| column_oklch(&lut, Paint::Water, s).c - column_oklch(&lut, Paint::Land, s).c;
+        let (start, end) = (offset_at(0), offset_at(255));
+        assert!(
+            (end - start).abs() < 0.01,
+            "chroma offset drifted from {start} to {end}"
+        );
+    }
+
+    /// Land is a high-chroma anchor, Water a near-grey row; the target's zero
+    /// chroma drives Water's shifted chroma negative.
+    fn zero_target_clamp_palette() -> [[f32; 3]; Paint::COUNT] {
+        let mut palette = [[0.5, 0.5, 0.5]; Paint::COUNT];
+        palette[Paint::Land as usize] = oklab::oklch_to_srgb(oklab::Oklch {
+            l: 0.65,
+            c: 0.13,
+            h_deg: TARGET_HUE,
+        });
+        palette[Paint::Water as usize] = oklab::oklch_to_srgb(oklab::Oklch {
+            l: 0.65,
+            c: 0.01,
+            h_deg: 30.0,
+        });
+        palette
+    }
+
+    #[test]
+    fn negative_chroma_shift_clamps_to_neutral_instead_of_flipping_hue() {
+        let zero_theme = Theme {
+            target: oklab::Oklch {
+                l: 0.65,
+                c: 0.0,
+                h_deg: TARGET_HUE,
+            },
+        };
+        let lut = bake_lut(&zero_target_clamp_palette(), &zero_theme, false);
+        let c = column_oklch(&lut, Paint::Water, 255).c;
+        assert!(c < 0.02, "clamped chroma {c} not near-neutral");
+    }
+
+    #[test]
+    fn from_srgb_measures_the_target_colour() {
+        let t = Theme::from_srgb([
+            0x1a as f32 / 255.0,
+            0xaa as f32 / 255.0,
+            0x6a as f32 / 255.0,
+        ]);
+        assert!(
+            (t.target.h_deg - 157.1).abs() < 0.5,
+            "hue {}",
+            t.target.h_deg
+        );
+        assert!((t.target.c - 0.149).abs() < 0.005, "chroma {}", t.target.c);
+        assert!(
+            (t.target.l - 0.652).abs() < 0.005,
+            "lightness {}",
+            t.target.l
+        );
     }
 }

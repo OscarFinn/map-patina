@@ -90,11 +90,9 @@ fn build_tile_source() -> Option<Box<dyn map_core::tiles::TileSource>> {
 fn apply_loaded_palette(engine: &mut Engine) {
     let loaded = crate::palette::load();
     engine.set_palette(&loaded.colors);
-    if let Some(hue) = loaded.theme_hue {
-        engine.set_theme(Theme {
-            target_hue_deg: hue,
-        });
-    }
+    if let Some(rgb) = loaded.theme {
+        engine.set_theme(Theme::from_srgb(rgb))
+    };
 }
 
 /// Right-drag behaviour: rotate unless Shift is held, then pitch.

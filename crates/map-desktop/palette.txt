@@ -8,14 +8,13 @@
 #                                    hue inherited unless offset
 #
 # Retune a base and every derived row follows, contrast steps intact.
-
 base debug #66ff00
 base land #b5582d
 base road land L+0.05 H+12.0
 base water land L-0.07 C+0.01 H-12.0
 
-# theme <hue_deg>                    patina end-state target hue
-theme 135
+# theme #hex                    patina end-state target hue
+theme #2abe8d
 
 motorway        road L+0.02  C-0.02  H+3.0
 trunk           road L+0.01  C-0.01  H+2.0
