@@ -91,7 +91,10 @@ fn apply_loaded_palette(engine: &mut Engine) {
     let loaded = crate::palette::load();
     engine.set_palette(&loaded.colors);
     if let Some(rgb) = loaded.theme {
-        engine.set_theme(Theme::from_srgb(rgb))
+        engine.set_theme(Theme::from_srgb(
+            rgb,
+            loaded.theme_contrast.unwrap_or_default(),
+        ))
     };
 }
 

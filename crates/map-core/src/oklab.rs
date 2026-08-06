@@ -150,6 +150,25 @@ pub fn shortest_arc_hue(from: f32, to: f32) -> f32 {
     delta
 }
 
+/// Max sRGB-representable chroma at this lightness and hue.
+/// Measured by round-tripping an over-asked chroma (0.5, beyond any sRGB
+/// chroma) through the gamut bisection in [`oklch_to_srgb`]; the clamped
+/// result IS the ceiling.
+pub fn c_max(l: f32, h_deg: f32) -> f32 {
+    srgb_to_oklch(oklch_to_srgb(Oklch { l, c: 0.5, h_deg })).c
+}
+
+/// `Some((intended_c, measured_c))` when round-tripping `intended` through
+/// sRGB loses more than 0.005 chroma to gamut clamping, else `None`.
+pub fn clamped_chroma(intended: Oklch) -> Option<(f32, f32)> {
+    let measured = srgb_to_oklch(oklch_to_srgb(intended));
+    if intended.c - measured.c > 0.005 {
+        Some((intended.c, measured.c))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,5 +241,46 @@ mod tests {
     fn hue_stays_in_degree_range() {
         let blue = srgb_to_oklch([0.1, 0.2, 0.9]);
         assert!((0.0..360.0).contains(&blue.h_deg), "H = {}", blue.h_deg);
+    }
+
+    #[test]
+    fn clamped_chroma_is_none_in_gamut() {
+        let intended = srgb_to_oklch([0.93, 0.66, 0.53]);
+        assert_eq!(clamped_chroma(intended), None);
+    }
+
+    #[test]
+    fn clamped_chroma_is_some_out_of_gamut() {
+        let intended = Oklch {
+            l: 0.65,
+            c: 0.4,
+            h_deg: 160.0,
+        };
+        let (intended_c, measured_c) = clamped_chroma(intended).expect("chroma should clamp");
+        assert_eq!(intended_c, intended.c);
+        assert!(
+            measured_c < intended_c,
+            "measured {measured_c} not below intended {intended_c}"
+        );
+    }
+
+    #[test]
+    fn c_max_matches_the_green_cusp() {
+        let c = c_max(0.866, 142.5);
+        assert!((c - 0.29).abs() < 0.015, "c_max = {c}");
+    }
+
+    #[test]
+    fn c_max_matches_a_known_ceiling_off_the_cusp() {
+        let c = c_max(0.65, 161.0);
+        assert!((c - 0.15).abs() < 0.015, "c_max = {c}");
+    }
+
+    #[test]
+    fn c_max_is_tiny_near_white() {
+        for h_deg in [0.0, 90.0, 180.0, 270.0] {
+            let c = c_max(0.99, h_deg);
+            assert!(c < 0.05, "c_max(0.99, {h_deg}) = {c}");
+        }
     }
 }

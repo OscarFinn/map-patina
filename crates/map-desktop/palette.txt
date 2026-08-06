@@ -6,27 +6,34 @@
 #   <class> <base> [L±x] [C±x] [H±x] row derived from a base: OKLCH deltas
 #                                    (lightness / chroma / hue degrees),
 #                                    hue inherited unless offset
+#   contrast <name> L<m> C<m> H<m>   named multiplier set; missing channels default to 1.0
+#   contrast base <name>             applies a set to scale base/row deltas
 #
 # Retune a base and every derived row follows, contrast steps intact.
+contrast start L1.0 C1.0 H1.0
+contrast euh L1.0 C1.0 H-1.0
+
+contrast base start
+
 base debug #66ff00
-base land #b5582d
+base land #af5f3b
 base road land L+0.05 H+12.0
-base water land L-0.07 C+0.01 H-12.0
+base water land L-0.07 C-0.05 H-12.0
 
-# theme #hex                    patina end-state target hue
-theme #1aaa6a
+# theme #hex [set]              patina end-state target colour, optional contrast set
+theme #20b059 euh
 
-motorway        road L+0.02  C-0.02  H+3.0
-trunk           road L+0.01  C-0.01  H+2.0
-primary         road 
-secondary       road L-0.01 C+0.01  H-2.0
-tertiary        road L-0.02 C+0.001 H-3.0
-minor           road L-0.02 C+0.0010 H-3.0
-service         road
-path            road L-0.03 C+0.0015 H-3.5
-path_pedestrian road L-0.04 C+0.002 H-4.0
-track           road L-0.04 C+0.002 H-3.5
-rail            road L-0.01 C+0.001 H+2.5
+motorway        road L+0.06 C-0.006  H+3.0
+trunk           road L+0.05 C-0.005  H+2.0
+primary         road L+0.04 C-0.004 
+secondary       road L+0.03 C-0.003 H-2.0
+tertiary        road L+0.02 C-0.002 H-3.0
+minor           road L+0.01 C-0.001 H-3.0
+service         road H-3.0
+path            road L-0.01 C+0.001 H-3.0
+path_pedestrian road L-0.02 C+0.002 H-3.0
+track           road L-0.03 C+0.003 H-3.0
+rail            road L-0.03 C+0.003 H+2.5
 waterway        water
 
 

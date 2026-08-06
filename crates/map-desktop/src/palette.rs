@@ -8,7 +8,11 @@
 //! - `base <name> <source> [deltas]` — a named base. Bases resolve top to
 //!   bottom, so a base deriving from another sits below its parent.
 //! - `<class> <source> [deltas]` — one `style::Paint` row.
-//! - `theme <#RRGGBB>` — the patina end-state target colour.
+//! - `contrast <name> L<m> C<m> H<m>` — named multiplier set; channel tokens
+//!   are optional, any order, missing ones default to 1.0.
+//! - `contrast base <name>` — applies a set to scale every base/row delta.
+//! - `theme <#RRGGBB> [<set-name>]` — the patina end-state target colour,
+//!   optionally scaled by a named contrast set.
 //!
 //! Retuning a base moves everything derived from it, transitively, while
 //! preserving every derived L/C/H contrast step.
@@ -16,16 +20,18 @@
 use std::collections::HashMap;
 
 use map_core::oklab;
+use map_core::patina::Contrast;
 use map_core::tiles::Paint;
 
 /// Palette file, reloaded on P — lives beside this crate.
 const PALETTE_FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/palette.txt");
 
 /// One `load()` call's result: resolved palette rows plus, if the file set
-/// one, the theme line.
+/// one, the theme line and its contrast set.
 pub struct LoadedPalette {
     pub colors: [[f32; 3]; Paint::COUNT],
     pub theme: Option<[f32; 3]>,
+    pub theme_contrast: Option<Contrast>,
 }
 
 /// The built-in defaults overlaid with whatever `PALETTE_FILE` holds; missing
@@ -35,33 +41,78 @@ pub struct LoadedPalette {
 pub fn load() -> LoadedPalette {
     let mut colors = Paint::ALL.map(|paint| paint.color());
     let mut theme = None;
+    let mut theme_contrast = None;
     match std::fs::read_to_string(PALETTE_FILE) {
-        Ok(text) => parse(&text, &mut colors, &mut theme),
+        Ok(text) => parse(&text, &mut colors, &mut theme, &mut theme_contrast),
         Err(_) => log::warn!("{PALETTE_FILE} not found - using built in palette"),
     }
-    LoadedPalette { colors, theme }
+    LoadedPalette {
+        colors,
+        theme,
+        theme_contrast,
+    }
 }
 
-/// Overlays `palette` with every valid row in `text` and sets `theme` if
-/// a `theme` line parses, warning on (and skipping) anything invalid. Bases
-/// resolve first, top to bottom — a base deriving from another must sit below
-/// its parent — then rows resolve, so a row may reference a base defined
-/// anywhere in the file.
-fn parse(text: &str, palette: &mut [[f32; 3]; Paint::COUNT], theme: &mut Option<[f32; 3]>) {
+type Rgb = [f32; 3];
+
+/// Overlays `palette` with every valid row in `text` and sets `theme`/
+/// `theme_contrast` if a `theme` line parses, warning on (and skipping)
+/// anything invalid. Contrast sets resolve first (position-independent, so
+/// `contrast base` may sit above its definition), then bases resolve top to
+/// bottom — a base deriving from another must sit below its parent — then
+/// rows resolve, so a row may reference a base defined anywhere in the file.
+fn parse(
+    text: &str,
+    palette: &mut [[f32; 3]; Paint::COUNT],
+    theme: &mut Option<[f32; 3]>,
+    theme_contrast: &mut Option<Contrast>,
+) {
     let lines = || {
         text.lines()
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
     };
 
-    let mut bases: HashMap<&str, [f32; 3]> = HashMap::new();
+    let mut contrasts: HashMap<&str, Contrast> = HashMap::new();
+    let mut base_contrast_name = None;
+    for line in lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() != Some("contrast") {
+            continue;
+        }
+        match parts.next() {
+            Some("base") => match parts.next() {
+                Some(name) => base_contrast_name = Some(name),
+                None => log::warn!("Invalid contrast line in {PALETTE_FILE}: '{line}'"),
+            },
+            Some(name) => match parse_contrast_set(parts) {
+                Some(set) => {
+                    contrasts.insert(name, set);
+                }
+                None => log::warn!("Invalid contrast line in {PALETTE_FILE}: '{line}'"),
+            },
+            None => log::warn!("Invalid contrast line in {PALETTE_FILE}: '{line}'"),
+        }
+    }
+    let base_contrast = match base_contrast_name {
+        Some(name) => match contrasts.get(name) {
+            Some(set) => *set,
+            None => {
+                log::warn!("Unknown contrast set in {PALETTE_FILE}: '{name}'");
+                Contrast::default()
+            }
+        },
+        None => Contrast::default(),
+    };
+
+    let mut bases: HashMap<&str, Rgb> = HashMap::new();
     for line in lines() {
         let mut parts = line.split_whitespace();
         if parts.next() != Some("base") {
             continue;
         }
         match parts.next().and_then(|name| {
-            let (rgb, intended) = resolve_color(parts, &bases)?;
+            let (rgb, intended) = resolve_color(parts, &bases, base_contrast)?;
             Some((name, rgb, intended))
         }) {
             Some((name, rgb, intended)) => {
@@ -75,14 +126,27 @@ fn parse(text: &str, palette: &mut [[f32; 3]; Paint::COUNT], theme: &mut Option<
     for line in lines() {
         let mut parts = line.split_whitespace();
         match parts.next() {
-            Some("base") => continue, // resolved above
+            Some("base") => continue,     // resolved above
+            Some("contrast") => continue, // resolved above
             Some("theme") => match parts.next().and_then(parse_hex_color) {
-                Some(rgb) => *theme = Some(rgb),
+                Some(rgb) => {
+                    *theme = Some(rgb);
+                    *theme_contrast = match parts.next() {
+                        Some(name) => match contrasts.get(name) {
+                            Some(set) => Some(relative_to_base(*set, base_contrast)),
+                            None => {
+                                log::warn!("Unknown contrast set in {PALETTE_FILE}: '{name}'");
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                }
                 None => log::warn!("Invalid theme line in {PALETTE_FILE}: '{line}'"),
             },
             Some(name) => {
                 let resolved = paint_by_name(name)
-                    .and_then(|paint| Some((paint, resolve_color(parts, &bases)?)));
+                    .and_then(|paint| Some((paint, resolve_color(parts, &bases, base_contrast)?)));
                 match resolved {
                     Some((paint, (rgb, intended))) => {
                         warn_if_clamped(line, intended);
@@ -96,11 +160,54 @@ fn parse(text: &str, palette: &mut [[f32; 3]; Paint::COUNT], theme: &mut Option<
     }
 }
 
+/// `L<m> C<m> H<m>` (any order, tokens optional) -> a multiplier set; missing
+/// channels default to 1.0. `None` on an unknown channel letter or bad float.
+fn parse_contrast_set<'a>(parts: impl Iterator<Item = &'a str>) -> Option<Contrast> {
+    let mut set = Contrast::default();
+    for token in parts {
+        let (channel, value) = token.split_at_checked(1)?;
+        let value: f32 = value.parse().ok()?;
+        match channel {
+            "L" => set.l = value,
+            "C" => set.c = value,
+            "H" => set.h = value,
+            _ => return None,
+        }
+    }
+    Some(set)
+}
+
+/// The channel magnitude below which a base contrast channel is treated as
+/// zero rather than divided into.
+const BASE_CONTRAST_EPSILON: f32 = 1e-3;
+
+/// Converts a theme contrast set (file-authored, absolute) into the engine's
+/// multiplier (relative to `base`, since `bake_lut`'s row offsets already
+/// carry the base contrast). Divides per channel; a channel with a near-zero
+/// base passes through undivided and warns, since it can't be recovered.
+fn relative_to_base(theme: Contrast, base: Contrast) -> Contrast {
+    let divide = |t: f32, b: f32, channel: &str| {
+        if b.abs() >= BASE_CONTRAST_EPSILON {
+            t / b
+        } else {
+            log::warn!(
+                "{PALETTE_FILE} base contrast zero on channel {channel} - offsets unrecoverable"
+            );
+            t
+        }
+    };
+    Contrast {
+        l: divide(theme.l, base.l, "L"),
+        c: divide(theme.c, base.c, "C"),
+        h: divide(theme.h, base.h, "H"),
+    }
+}
+
 /// Warns when a resolved line's authored OKLCH intent got chroma-clamped by
 /// the sRGB gamut, so tuning can see it. No-op when `intended` is `None`
 /// (delta-less lines skip the OKLCH round trip entirely).
 fn warn_if_clamped(line: &str, intended: Option<oklab::Oklch>) {
-    if let Some((intended_c, measured_c)) = intended.and_then(clamped_chroma) {
+    if let Some((intended_c, measured_c)) = intended.and_then(oklab::clamped_chroma) {
         log::warn!(
             "{PALETTE_FILE} chroma clamped by sRGB gamut: '{line}' \
              (intended C {intended_c:.3}, measured C {measured_c:.3})"
@@ -108,24 +215,15 @@ fn warn_if_clamped(line: &str, intended: Option<oklab::Oklch>) {
     }
 }
 
-/// `Some((intended_c, measured_c))` when round-tripping `intended` through
-/// sRGB loses more than 0.005 chroma to gamut clamping, else `None`.
-fn clamped_chroma(intended: oklab::Oklch) -> Option<(f32, f32)> {
-    let measured = oklab::srgb_to_oklch(oklab::oklch_to_srgb(intended));
-    if intended.c - measured.c > 0.005 {
-        Some((intended.c, measured.c))
-    } else {
-        None
-    }
-}
-
 /// `<source> [L±x] [C±x] [H±x]` -> a colour: `source` is a `#RRGGBB` literal
-/// or the name of an already-resolved base, then OKLCH deltas apply in order.
+/// or the name of an already-resolved base, then OKLCH deltas apply in order,
+/// each scaled by `contrast` before being added.
 /// The second element of the result is the pre-clamp OKLCH intent when any
 /// delta applied, `None` for a delta-less (exact byte) source.
 fn resolve_color<'a>(
     mut parts: impl Iterator<Item = &'a str>,
-    bases: &HashMap<&str, [f32; 3]>,
+    bases: &HashMap<&str, Rgb>,
+    contrast: Contrast,
 ) -> Option<([f32; 3], Option<oklab::Oklch>)> {
     let source = parts.next()?;
     let rgb = match parse_hex_color(source) {
@@ -140,9 +238,9 @@ fn resolve_color<'a>(
         let (channel, value) = delta.split_at_checked(1)?;
         let value: f32 = value.parse().ok()?;
         match channel {
-            "L" => lch.l = (lch.l + value).clamp(0.0, 1.0),
-            "C" => lch.c = (lch.c + value).max(0.0),
-            "H" => lch.h_deg += value,
+            "L" => lch.l = (lch.l + value * contrast.l).clamp(0.0, 1.0),
+            "C" => lch.c = (lch.c + value * contrast.c).max(0.0),
+            "H" => lch.h_deg += value * contrast.h,
             _ => return None,
         }
     }
@@ -206,7 +304,7 @@ mod tests {
     /// `parse` with the theme line ignored — most tests below only care
     /// about palette rows.
     fn parse_colors(text: &str, palette: &mut [[f32; 3]; Paint::COUNT]) {
-        parse(text, palette, &mut None);
+        parse(text, palette, &mut None, &mut None);
     }
 
     #[test]
@@ -312,7 +410,13 @@ mod tests {
     fn theme_line_is_parsed() {
         let mut palette = defaults();
         let mut theme = None;
-        parse("theme #1aaa6a\n", &mut palette, &mut theme);
+        let mut theme_contrast = None;
+        parse(
+            "theme #1aaa6a\n",
+            &mut palette,
+            &mut theme,
+            &mut theme_contrast,
+        );
         assert_eq!(
             theme,
             Some([
@@ -327,7 +431,13 @@ mod tests {
     fn bad_theme_line_warns_and_is_skipped() {
         let mut palette = defaults();
         let mut theme = None;
-        parse("theme not_a_colour\ntheme 160\n", &mut palette, &mut theme);
+        let mut theme_contrast = None;
+        parse(
+            "theme not_a_colour\ntheme 160\n",
+            &mut palette,
+            &mut theme,
+            &mut theme_contrast,
+        );
         assert_eq!(theme, None);
     }
 
@@ -335,28 +445,220 @@ mod tests {
     fn absent_theme_line_leaves_it_none() {
         let mut palette = defaults();
         let mut theme = None;
-        parse("land #FF0000\n", &mut palette, &mut theme);
+        let mut theme_contrast = None;
+        parse(
+            "land #FF0000\n",
+            &mut palette,
+            &mut theme,
+            &mut theme_contrast,
+        );
         assert_eq!(theme, None);
     }
 
     #[test]
-    fn clamped_chroma_is_none_in_gamut() {
-        let intended = oklab::srgb_to_oklch([0.93, 0.66, 0.53]);
-        assert_eq!(clamped_chroma(intended), None);
+    fn theme_line_with_contrast_set() {
+        let mut palette = defaults();
+        let mut theme = None;
+        let mut theme_contrast = None;
+        parse(
+            "contrast flip L1.0 C1.0 H-1.0\ntheme #1aaa6a flip\n",
+            &mut palette,
+            &mut theme,
+            &mut theme_contrast,
+        );
+        assert_eq!(
+            theme,
+            Some([
+                0x1a as f32 / 255.0,
+                0xaa as f32 / 255.0,
+                0x6a as f32 / 255.0
+            ])
+        );
+        assert_eq!(
+            theme_contrast,
+            Some(Contrast {
+                l: 1.0,
+                c: 1.0,
+                h: -1.0
+            })
+        );
     }
 
     #[test]
-    fn clamped_chroma_is_some_out_of_gamut() {
-        let intended = oklab::Oklch {
-            l: 0.65,
-            c: 0.4,
-            h_deg: 160.0,
-        };
-        let (intended_c, measured_c) = clamped_chroma(intended).expect("chroma should clamp");
-        assert_eq!(intended_c, intended.c);
+    fn theme_line_without_contrast_set_leaves_it_none() {
+        let mut palette = defaults();
+        let mut theme = None;
+        let mut theme_contrast = None;
+        parse(
+            "theme #1aaa6a\n",
+            &mut palette,
+            &mut theme,
+            &mut theme_contrast,
+        );
+        assert!(theme.is_some());
+        assert_eq!(theme_contrast, None);
+    }
+
+    #[test]
+    fn theme_line_with_unknown_contrast_set_still_applies_colour() {
+        let mut palette = defaults();
+        let mut theme = None;
+        let mut theme_contrast = None;
+        parse(
+            "theme #1aaa6a nosuchset\n",
+            &mut palette,
+            &mut theme,
+            &mut theme_contrast,
+        );
+        assert_eq!(
+            theme,
+            Some([
+                0x1a as f32 / 255.0,
+                0xaa as f32 / 255.0,
+                0x6a as f32 / 255.0
+            ])
+        );
+        assert_eq!(theme_contrast, None);
+    }
+
+    #[test]
+    fn parse_contrast_set_defaults_missing_channels_to_one() {
+        let set = parse_contrast_set("L2.0".split_whitespace()).expect("should parse");
+        assert_eq!(
+            set,
+            Contrast {
+                l: 2.0,
+                c: 1.0,
+                h: 1.0
+            }
+        );
+    }
+
+    #[test]
+    fn parse_contrast_set_rejects_unknown_channel() {
+        assert_eq!(parse_contrast_set("X2.0".split_whitespace()), None);
+    }
+
+    #[test]
+    fn malformed_contrast_definition_is_skipped_and_absent_from_lookup() {
+        let mut palette = defaults();
+        // "bad" never successfully defines, so applying it as the base
+        // contrast set falls back to identity (proving it's absent).
+        parse_colors(
+            "contrast bad X2.0\ncontrast base bad\nbase road #F0EDE6\nminor road L+0.05\n",
+            &mut palette,
+        );
+        let base = oklab::srgb_to_oklch([
+            0xF0 as f32 / 255.0,
+            0xED as f32 / 255.0,
+            0xE6 as f32 / 255.0,
+        ]);
+        let minor = oklab::srgb_to_oklch(palette[Paint::Minor as usize]);
         assert!(
-            measured_c < intended_c,
-            "measured {measured_c} not below intended {intended_c}"
+            (minor.l - (base.l + 0.05)).abs() < 1e-2,
+            "minor L {}",
+            minor.l
+        );
+    }
+
+    #[test]
+    fn contrast_base_scales_row_deltas() {
+        let mut palette = defaults();
+        // Low-chroma base keeps every derived step in-gamut so exact-delta
+        // assertions aren't disturbed by clamping.
+        parse_colors(
+            "contrast double L2.0 C2.0 H0.5\n\
+             contrast base double\n\
+             base land #8C8585\n\
+             minor land L+0.05 C+0.01 H+4.0\n",
+            &mut palette,
+        );
+        let land = oklab::srgb_to_oklch([
+            0x8C as f32 / 255.0,
+            0x85 as f32 / 255.0,
+            0x85 as f32 / 255.0,
+        ]);
+        let minor = oklab::srgb_to_oklch(palette[Paint::Minor as usize]);
+        assert!(
+            (minor.l - (land.l + 0.10)).abs() < 1e-2,
+            "minor L {} vs expected {}",
+            minor.l,
+            land.l + 0.10
+        );
+        assert!(
+            (minor.c - (land.c + 0.02)).abs() < 1e-2,
+            "minor C {} vs expected {}",
+            minor.c,
+            land.c + 0.02
+        );
+        let hue_delta = (minor.h_deg - (land.h_deg + 2.0) + 180.0).rem_euclid(360.0) - 180.0;
+        assert!(hue_delta.abs() < 1.0, "minor hue off by {hue_delta}");
+    }
+
+    #[test]
+    fn unknown_contrast_base_name_warns_and_uses_identity() {
+        let mut palette = defaults();
+        parse_colors(
+            "contrast base nosuchset\nbase road #F0EDE6\nminor road L+0.05\n",
+            &mut palette,
+        );
+        let base = oklab::srgb_to_oklch([
+            0xF0 as f32 / 255.0,
+            0xED as f32 / 255.0,
+            0xE6 as f32 / 255.0,
+        ]);
+        let minor = oklab::srgb_to_oklch(palette[Paint::Minor as usize]);
+        assert!(
+            (minor.l - (base.l + 0.05)).abs() < 1e-2,
+            "minor L {}",
+            minor.l
+        );
+    }
+
+    #[test]
+    fn theme_contrast_is_divided_by_the_active_base_contrast() {
+        let mut palette = defaults();
+        let mut theme = None;
+        let mut theme_contrast = None;
+        parse(
+            "contrast double L2.0 C2.0 H2.0\n\
+             contrast base double\n\
+             theme #1aaa6a double\n",
+            &mut palette,
+            &mut theme,
+            &mut theme_contrast,
+        );
+        assert_eq!(
+            theme_contrast,
+            Some(Contrast {
+                l: 1.0,
+                c: 1.0,
+                h: 1.0
+            })
+        );
+    }
+
+    #[test]
+    fn theme_contrast_channel_passes_through_undivided_when_base_channel_is_zero() {
+        let mut palette = defaults();
+        let mut theme = None;
+        let mut theme_contrast = None;
+        parse(
+            "contrast flat L0.0 C1.0 H1.0\n\
+             contrast base flat\n\
+             contrast boost L3.0 C4.0 H2.0\n\
+             theme #1aaa6a boost\n",
+            &mut palette,
+            &mut theme,
+            &mut theme_contrast,
+        );
+        assert_eq!(
+            theme_contrast,
+            Some(Contrast {
+                l: 3.0,
+                c: 4.0,
+                h: 2.0
+            })
         );
     }
 }
