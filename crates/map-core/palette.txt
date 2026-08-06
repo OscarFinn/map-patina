@@ -10,8 +10,8 @@
 #   contrast base <name>             applies a set to scale base/row deltas
 #
 # Retune a base and every derived row follows, contrast steps intact.
-contrast start L1.0 C1.0 H1.0
-contrast euh L1.0 C1.0 H-1.0
+contrast start L0.8 C1.0 H1.0
+contrast euh L0.8 C1.0 H-1.0
 
 contrast base start
 
@@ -21,7 +21,7 @@ base road land L+0.08 C-0.01 H+24.0
 base water land L-0.08 C-0.05 H-12.0
 
 # theme #hex [set]              patina end-state target colour, optional contrast set
-theme #418d61 euh
+theme #3ead6c euh
 
 motorway        road L+0.06 C-0.012 
 trunk           road L+0.05 C-0.01 H-1.0

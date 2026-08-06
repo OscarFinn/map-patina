@@ -291,7 +291,7 @@ pub struct Engine {
     /// Tile-ownership stencil attachment, screen-sized; recreated in `resize`.
     stencil_view: TextureView,
 
-    /// Patina strength field: R8 screen-sized target the strength pass
+    /// Patina strength field: RGBA8 screen-sized target the strength pass
     /// writes and the tile fill/line shaders sample. Layout is built once
     /// (`build_pipelines`); the view + bind group are recreated together
     /// wherever `stencil_view` is (init, resize, offscreen init) — see
@@ -1141,7 +1141,7 @@ impl Engine {
     /// Replaces the patina strength field wholesale: full replacement, not
     /// incremental — every call rebuilds the whole GPU mesh from `cells`.
     /// An empty slice clears it (no mesh; the strength pass then just
-    /// clears the R8 target to 0 every frame). `cells`' rings are trusted
+    /// clears the RGBA8 target to 0 every frame). `cells`' rings are trusted
     /// as-is — the FFI boundary (or, in the desktop harness, the caller)
     /// validates before this is reached.
     pub fn set_patina_cells(&mut self, cells: &[PatinaCell]) {

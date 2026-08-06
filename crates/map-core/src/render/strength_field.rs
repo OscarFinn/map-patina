@@ -1,4 +1,4 @@
-//! Patina strength field: cell mesh build, the R8 screen-sized offscreen
+//! Patina strength field: cell mesh build, the RGBA8 screen-sized offscreen
 //! target the strength pass renders into, and the bind group the tile fill/
 //! line shaders sample it through.
 
@@ -15,9 +15,10 @@ use wgpu::{
 
 use crate::camera::Camera;
 
-/// R8 offscreen texture format the strength pass renders into and the tile
-/// shaders sample: one channel is all a strength value needs.
-const STRENGTH_FORMAT: TextureFormat = TextureFormat::R8Unorm;
+/// Offscreen texture format the strength pass renders into and the tile
+/// shaders sample. Four channels: R = patina strength; G/B/A reserved
+/// (written as 0, never read).
+const STRENGTH_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 
 /// One strength-field cell: a boundary ring (normalized-mercator world
 /// coords, convex, >= 3 points) plus a 0-255 strength. The app supplies
@@ -129,7 +130,7 @@ pub(super) fn patina_transform(camera: &Camera, anchor: DVec2) -> Mat4 {
     (camera.matrix() * translation).as_mat4()
 }
 
-/// Creates the screen-sized R8 strength render target at `width`x`height`
+/// Creates the screen-sized RGBA8 strength render target at `width`x`height`
 /// physical px — mirrors `create_stencil_view`; (re)allocated on init and
 /// resize. Usable both as a render attachment (the strength pass writes it)
 /// and a sampled texture (the tile shaders read it).
@@ -194,7 +195,7 @@ pub(super) fn create_strength_target(
 }
 
 /// Builds the strength pass's own render pipeline: transforms + writes
-/// strength into the R channel. No depth/stencil (the pass carries no such
+/// strength into R, 0 into G/B/A. No depth/stencil (the pass carries no such
 /// attachment), replace blend (each cell's texel is this frame's only
 /// write). Immediate block is the same size as the tile pipelines' (one
 /// `mat4x4f` transform — see `super::TILE_TRANSFORM_IMMEDIATE_BYTES`).
@@ -253,6 +254,12 @@ pub(super) fn build_pipeline(device: &Device) -> RenderPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strength_format_is_four_channel() {
+        // R = patina strength; G/B/A reserved for the hull system.
+        assert_eq!(STRENGTH_FORMAT, TextureFormat::Rgba8Unorm);
+    }
 
     #[test]
     fn cell_vertex_layout_is_pinned() {

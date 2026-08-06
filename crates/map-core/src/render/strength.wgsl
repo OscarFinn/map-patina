@@ -17,5 +17,6 @@ fn vs_main(@location(0) pos: vec2f, @location(1) strength: f32) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4f {
-    return vec4f(in.strength, 0.0, 0.0, 1.0);
+    // R = strength; G/B/A reserved, written as 0.
+    return vec4f(in.strength, 0.0, 0.0, 0.0);
 }

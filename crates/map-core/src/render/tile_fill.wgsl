@@ -9,7 +9,8 @@ var<immediate> transform: mat4x4f;
 var lut: texture_2d<f32>;
 
 // Patina strength field, written by the strength pass earlier this frame.
-// R channel only; `textureLoad` needs no sampler.
+// Four channels; only R (strength) is read here. `textureLoad` needs no
+// sampler.
 @group(1) @binding(0)
 var strength_tex: texture_2d<f32>;
 

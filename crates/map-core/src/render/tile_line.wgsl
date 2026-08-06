@@ -17,7 +17,8 @@ var<uniform> half_widths: array<vec4f, 21>;
 var lut: texture_2d<f32>;
 
 // Patina strength field, written by the strength pass earlier this frame.
-// R channel only; `textureLoad` needs no sampler.
+// Four channels; only R (strength) is read here. `textureLoad` needs no
+// sampler.
 @group(2) @binding(0)
 var strength_tex: texture_2d<f32>;
 
