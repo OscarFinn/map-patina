@@ -116,8 +116,20 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
 
   // Last style the app set, reapplied on engineCreated -- a recreated
   // engine boots with the built-in default palette. Null means the app has
-  // never called setStyle: the default is correct.
+  // never called setStyle: the default is correct. Mutually exclusive with
+  // _lastSetBaseColor (see setStyle/setBaseColor) -- at most one is non-null.
   MapStyle? _lastSetStyle;
+
+  // Last base colour the app set, reapplied on engineCreated -- a recreated
+  // engine boots with the built-in default base. Null means the app has
+  // never called setBaseColor: the default is correct. Mutually exclusive
+  // with _lastSetStyle (see setStyle/setBaseColor).
+  Color? _lastSetBaseColor;
+
+  // Last theme the app set, reapplied on engineCreated -- a recreated
+  // engine boots with the built-in default theme. Null means the app has
+  // never called setTheme: the default is correct.
+  MapTheme? _lastSetTheme;
 
   // Last patina cell set the app set, reapplied on engineCreated -- a
   // recreated engine boots with an empty (cleared) field. Null means the
@@ -188,8 +200,17 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
         }
         final insets = _lastSetInsets;
         if (insets != null) _writeInsets(insets);
+        // setStyle and setBaseColor both write the palette -- mutual
+        // exclusion (see their doc) means at most one of these is non-null.
         final style = _lastSetStyle;
-        if (style != null) _writeStyle(style);
+        final baseColor = _lastSetBaseColor;
+        if (style != null) {
+          _writeStyle(style);
+        } else if (baseColor != null) {
+          _writeBaseColor(baseColor);
+        }
+        final theme = _lastSetTheme;
+        if (theme != null) _writeTheme(theme);
         final cells = _lastSetCells;
         if (cells != null) _writePatinaCells(cells);
         _startTicker();
@@ -351,13 +372,71 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   }
 
   /// Replaces the map's whole palette. Remembered and reapplied across
-  /// engine recreation -- see [_lastSetStyle].
+  /// engine recreation -- see [_lastSetStyle]. Mutually exclusive with
+  /// [setBaseColor]: both write the palette, last call wins.
   void setStyle(MapStyle style) {
     _lastSetStyle = style;
+    _lastSetBaseColor = null;
     if (_enginePtr == null) return;
     _writeStyle(style);
     // A palette write only shows once a frame renders -- same wake guard as
     // setCamera/setInsets.
+    if (_ticker == null) _startTicker();
+  }
+
+  // No engine, no-op -- callers already guard on _enginePtr where that
+  // distinction matters (matches _writeStyle).
+  void _writeBaseColor(Color color) {
+    final address = _enginePtr;
+    if (address == null) return;
+    final engine = Pointer<Void>.fromAddress(address);
+    final status = MapBindings.instance.mapSetBaseColor(engine, color);
+    if (status != MapStatus.ok) {
+      debugPrint(
+        'MapPatina: map_set_base_color failed: '
+        '${MapBindings.instance.lastError()}',
+      );
+    }
+  }
+
+  /// Sets the map's whole base palette from one colour -- the engine
+  /// re-resolves its embedded derivation with the root base swapped to
+  /// [color], every chained base/row following with authored offsets
+  /// intact. Remembered and reapplied across engine recreation -- see
+  /// [_lastSetBaseColor]. Mutually exclusive with [setStyle]: both write
+  /// the palette, last call wins.
+  void setBaseColor(Color color) {
+    _lastSetBaseColor = color;
+    _lastSetStyle = null;
+    if (_enginePtr == null) return;
+    _writeBaseColor(color);
+    // A palette write only shows once a frame renders -- same wake guard as
+    // setStyle/setCamera/setInsets.
+    if (_ticker == null) _startTicker();
+  }
+
+  // No engine, no-op -- callers already guard on _enginePtr where that
+  // distinction matters (matches _writeStyle).
+  void _writeTheme(MapTheme theme) {
+    final address = _enginePtr;
+    if (address == null) return;
+    final engine = Pointer<Void>.fromAddress(address);
+    final status = MapBindings.instance.mapSetTheme(engine, theme);
+    if (status != MapStatus.ok) {
+      debugPrint(
+        'MapPatina: map_set_theme failed: ${MapBindings.instance.lastError()}',
+      );
+    }
+  }
+
+  /// Replaces the map's theme. Remembered and reapplied across engine
+  /// recreation -- see [_lastSetTheme].
+  void setTheme(MapTheme theme) {
+    _lastSetTheme = theme;
+    if (_enginePtr == null) return;
+    _writeTheme(theme);
+    // A theme write only shows once a frame renders -- same wake guard as
+    // setStyle/setCamera/setInsets.
     if (_ticker == null) _startTicker();
   }
 

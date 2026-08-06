@@ -972,6 +972,7 @@ impl Engine {
         strength_bind_group: BindGroup,
         pipelines: Pipelines,
     ) -> Self {
+        let loaded = crate::style_file::embedded();
         let engine = Engine {
             target,
             device,
@@ -1009,8 +1010,11 @@ impl Engine {
             lut_texture: pipelines.lut_texture,
             lut_bind_group: pipelines.lut_bind_group,
             palette_srgb_target: pipelines.palette_srgb_target,
-            palette: Paint::ALL.map(|paint| paint.color()),
-            theme: patina::Theme::default(),
+            palette: loaded.colors,
+            theme: loaded
+                .theme
+                .map(|rgb| patina::Theme::from_srgb(rgb, loaded.theme_contrast.unwrap_or_default()))
+                .unwrap_or_default(),
 
             line_pipeline: pipelines.line_pipeline,
             line_widths_buffer: pipelines.line_widths_buffer,
@@ -1078,6 +1082,15 @@ impl Engine {
     pub fn set_theme(&mut self, theme: patina::Theme) {
         self.theme = theme;
         self.rebake_lut();
+    }
+
+    /// Sets the whole base palette from one colour: re-resolves the
+    /// embedded palette.txt derivation with the `land` base swapped to
+    /// `rgb` — every chained base/row follows, authored offsets intact.
+    /// The current theme is untouched. Takes effect from the next frame.
+    pub fn set_base_color(&mut self, rgb: [f32; 3]) {
+        let loaded = crate::style_file::embedded_with_base(rgb);
+        self.set_palette(&loaded.colors);
     }
 
     /// Bakes the LUT from the current palette/theme and uploads it wholesale.

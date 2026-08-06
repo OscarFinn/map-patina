@@ -5,10 +5,12 @@ library;
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data' show Float32List, Float64List;
+import 'dart:ui' show Color;
 
 import 'package:ffi/ffi.dart' show Utf8, Utf8Pointer, StringUtf8Pointer, malloc;
 
 import 'patina.dart' show PatinaCell;
+import 'style.dart' show MapTheme;
 
 /// Status codes returned across the FFI boundary.
 /// Mirror of `MapStatus` in map-ffi/src/error.rs -- append-only, kept in
@@ -149,6 +151,32 @@ typedef _MapSetStyleNative =
 typedef _MapSetStyleDart =
     int Function(Pointer<Void> engine, Pointer<Float> colors, int len);
 
+typedef _MapSetThemeNative =
+    Int32 Function(
+      Pointer<Void> engine,
+      Float r,
+      Float g,
+      Float b,
+      Float contrastL,
+      Float contrastC,
+      Float contrastH,
+    );
+typedef _MapSetThemeDart =
+    int Function(
+      Pointer<Void> engine,
+      double r,
+      double g,
+      double b,
+      double contrastL,
+      double contrastC,
+      double contrastH,
+    );
+
+typedef _MapSetBaseColorNative =
+    Int32 Function(Pointer<Void> engine, Float r, Float g, Float b);
+typedef _MapSetBaseColorDart =
+    int Function(Pointer<Void> engine, double r, double g, double b);
+
 typedef _MapSetPatinaCellsNative =
     Int32 Function(
       Pointer<Void> engine,
@@ -195,6 +223,12 @@ class MapBindings {
           .asFunction(),
       _mapSetStyle = lib
           .lookup<NativeFunction<_MapSetStyleNative>>('map_set_style')
+          .asFunction(),
+      _mapSetTheme = lib
+          .lookup<NativeFunction<_MapSetThemeNative>>('map_set_theme')
+          .asFunction(),
+      _mapSetBaseColor = lib
+          .lookup<NativeFunction<_MapSetBaseColorNative>>('map_set_base_color')
           .asFunction(),
       _mapSetPatinaCells = lib
           .lookup<NativeFunction<_MapSetPatinaCellsNative>>(
@@ -253,6 +287,8 @@ class MapBindings {
   final _MapSetCameraDart _mapSetCamera;
   final _MapSetInsetsDart _mapSetInsets;
   final _MapSetStyleDart _mapSetStyle;
+  final _MapSetThemeDart _mapSetTheme;
+  final _MapSetBaseColorDart _mapSetBaseColor;
   final _MapSetPatinaCellsDart _mapSetPatinaCells;
   final _MapDestroyDart _mapDestroy;
   final _MapLastErrorDart _mapLastError;
@@ -320,6 +356,25 @@ class MapBindings {
       malloc.free(buf);
     }
   }
+
+  /// Sets [engine]'s theme: six scalars, no buffers -- see [MapTheme]. `r/g/b`
+  /// channels convert the same way [MapStyle.pack] does ([Color.r]/`.g`/`.b`).
+  int mapSetTheme(Pointer<Void> engine, MapTheme theme) => _mapSetTheme(
+    engine,
+    theme.target.r,
+    theme.target.g,
+    theme.target.b,
+    theme.contrastL,
+    theme.contrastC,
+    theme.contrastH,
+  );
+
+  /// Sets [engine]'s whole base palette from one colour: the embedded
+  /// derivation's root base swaps to [color], every chained base/row
+  /// following. `r/g/b` channels convert the same way [mapSetTheme] does
+  /// ([Color.r]/`.g`/`.b`).
+  int mapSetBaseColor(Pointer<Void> engine, Color color) =>
+      _mapSetBaseColor(engine, color.r, color.g, color.b);
 
   /// Replaces [engine]'s patina strength field wholesale. [cells] packs
   /// into three native arrays (flat lng/lat degree boundaries, point

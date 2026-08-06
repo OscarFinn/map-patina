@@ -121,3 +121,20 @@ final class MapStyle {
     return buf;
   }
 }
+
+/// The patina end-state target colour + offset-contrast multipliers -- 1
+/// preserves a row's offset, 0 collapses it onto the anchor's path,
+/// negative inverts it (the verdigris hue flip is `contrastH: -1.0`).
+final class MapTheme {
+  const MapTheme({
+    required this.target,
+    this.contrastL = 1.0,
+    this.contrastC = 1.0,
+    this.contrastH = 1.0,
+  });
+
+  final Color target;
+  final double contrastL;
+  final double contrastC;
+  final double contrastH;
+}

@@ -16,12 +16,12 @@ contrast euh L1.0 C1.0 H-1.0
 contrast base start
 
 base debug #66ff00
-base land #af5f3b
+base land #bd7647
 base road land L+0.08 C-0.01 H+24.0
 base water land L-0.08 C-0.05 H-12.0
 
 # theme #hex [set]              patina end-state target colour, optional contrast set
-theme #268d51 euh
+theme #418d61 euh
 
 motorway        road L+0.06 C-0.012 
 trunk           road L+0.05 C-0.01 H-1.0

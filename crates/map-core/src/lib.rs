@@ -7,4 +7,5 @@ pub mod input;
 pub mod oklab;
 pub mod patina;
 pub mod render;
+pub mod style_file;
 pub mod tiles;
