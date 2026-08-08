@@ -1,4 +1,5 @@
 mod app;
+mod hull_demo;
 mod palette;
 mod patina_demo;
 

@@ -34,6 +34,7 @@
 //! ancestor's content via the ownership machinery below, instead of a hole.
 
 mod gpu_tile;
+mod hull_field;
 mod mesh;
 mod strength_field;
 mod tile_cache;
@@ -63,9 +64,11 @@ use crate::tiles::{
     self, FillVertex, LineVertex, LoadOutcome, Paint, TileId, TileSource, width_px,
 };
 use gpu_tile::GpuTile;
+use hull_field::HullMesh;
 use strength_field::PatinaMesh;
 use tile_cache::TileCache;
 
+pub use hull_field::Hull;
 pub use strength_field::PatinaCell;
 pub use tile_cache::Activity;
 
@@ -307,6 +310,19 @@ pub struct Engine {
     /// `patina_mesh` is `None`.
     patina_anchor: DVec2,
 
+    hull_pipeline: RenderPipeline,
+    /// Current hull set's GPU mesh, `None` when empty (`set_hulls`).
+    /// Independent lifetime from `patina_mesh` — see `set_hulls`'s doc.
+    hull_mesh: Option<HullMesh>,
+    /// Shared f64 anchor `hull_mesh`'s vertices are relative to — the
+    /// centroid of the last-set hull set's ring points. Meaningless while
+    /// `hull_mesh` is `None`.
+    hull_anchor: DVec2,
+    /// Hull style table (RGBA), `Hull::style` indexes into this — stored
+    /// only at this point, no read path yet (the banding point adds one).
+    /// Defaults to `hull_field::DEFAULT_HULL_STYLES`.
+    hull_styles: Vec<[u8; 4]>,
+
     checkerboard_pipeline: RenderPipeline,
     checkerboard_vertex_buffer: Buffer,
     checkerboard_index_buffer: Buffer,
@@ -371,6 +387,7 @@ pub struct Engine {
 struct Pipelines {
     strength_bgl: wgpu::BindGroupLayout,
     strength_pipeline: RenderPipeline,
+    hull_pipeline: RenderPipeline,
 
     checkerboard_pipeline: RenderPipeline,
     checkerboard_vertex_buffer: Buffer,
@@ -445,6 +462,7 @@ async fn request_adapter_and_device(
 fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
     let strength_bgl = strength_field::bind_group_layout(device);
     let strength_pipeline = strength_field::build_pipeline(device);
+    let hull_pipeline = hull_field::build_pipeline(device);
 
     let checkerboard_shader = device.create_shader_module(ShaderModuleDescriptor {
         label: Some("Checkerboard Shader"),
@@ -809,6 +827,7 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
     Pipelines {
         strength_bgl,
         strength_pipeline,
+        hull_pipeline,
 
         checkerboard_pipeline,
         checkerboard_vertex_buffer,
@@ -987,6 +1006,11 @@ impl Engine {
             patina_mesh: None,
             patina_anchor: DVec2::ZERO,
 
+            hull_pipeline: pipelines.hull_pipeline,
+            hull_mesh: None,
+            hull_anchor: DVec2::ZERO,
+            hull_styles: hull_field::DEFAULT_HULL_STYLES.to_vec(),
+
             checkerboard_pipeline: pipelines.checkerboard_pipeline,
             checkerboard_vertex_buffer: pipelines.checkerboard_vertex_buffer,
             checkerboard_index_buffer: pipelines.checkerboard_index_buffer,
@@ -1148,6 +1172,34 @@ impl Engine {
         let (mesh, anchor) = strength_field::build_patina_mesh(&self.device, cells);
         self.patina_mesh = mesh;
         self.patina_anchor = anchor;
+    }
+
+    /// Replaces the engine's hull set wholesale: full replacement, not
+    /// incremental — every call rebuilds the whole GPU mesh from `hulls`.
+    /// Independent lifetime from the patina cell set (`set_patina_cells`).
+    /// An empty slice clears it (no mesh; G/B/A then just read back the
+    /// strength pass's clear). `hulls`' rings are trusted as-is — the FFI
+    /// boundary (or, in the desktop harness, the caller) validates before
+    /// this is reached.
+    pub fn set_hulls(&mut self, hulls: &[Hull]) {
+        let (mesh, anchor) = hull_field::build_hull_mesh(&self.device, hulls);
+        self.hull_mesh = mesh;
+        self.hull_anchor = anchor;
+    }
+
+    /// Replaces the hull style table wholesale: full replacement, not
+    /// incremental. `styles` is RGBA per entry, indexed by `Hull::style`. An
+    /// empty slice resets to the built-in default
+    /// (`hull_field::DEFAULT_HULL_STYLES`) rather than clearing to nothing —
+    /// unlike `set_hulls`/`set_patina_cells`, an empty style table has no
+    /// useful meaning. Stored only at this point; no read path yet (the
+    /// banding point adds one).
+    pub fn set_hull_styles(&mut self, styles: &[[u8; 4]]) {
+        self.hull_styles = if styles.is_empty() {
+            hull_field::DEFAULT_HULL_STYLES.to_vec()
+        } else {
+            styles.to_vec()
+        };
     }
 
     /// Tile-load activity as of the last `prepare_frame`.
@@ -1383,6 +1435,17 @@ impl Engine {
             if let Some(mesh) = &self.patina_mesh {
                 pass.set_pipeline(&self.strength_pipeline);
                 let transform = strength_field::patina_transform(camera, self.patina_anchor);
+                pass.set_immediates(0, bytemuck::bytes_of(&transform));
+                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            }
+
+            // Channel masks make cells/hulls draw order irrelevant between
+            // the two (disjoint write masks) — cells-then-hulls anyway.
+            if let Some(mesh) = &self.hull_mesh {
+                pass.set_pipeline(&self.hull_pipeline);
+                let transform = hull_field::hull_transform(camera, self.hull_anchor);
                 pass.set_immediates(0, bytemuck::bytes_of(&transform));
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -1959,5 +2022,51 @@ mod offscreen_tests {
             strength: 255,
         }]);
         assert_eq!(engine.render_offscreen(&camera), Some(0));
+    }
+
+    #[test]
+    fn set_hulls_populates_then_clearing_empties_the_mesh() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        assert!(engine.hull_mesh.is_none(), "starts with no hull mesh");
+
+        let hull = Hull {
+            ring: vec![[0.0, 0.0], [0.001, 0.0], [0.001, 0.001], [0.0, 0.001]],
+            rings: 2.5,
+            style: 0,
+        };
+        engine.set_hulls(&[hull]);
+        assert!(engine.hull_mesh.is_some(), "a real hull builds a mesh");
+
+        engine.set_hulls(&[]);
+        assert!(engine.hull_mesh.is_none(), "an empty set clears the mesh");
+    }
+
+    #[test]
+    fn render_offscreen_draws_fine_with_and_without_a_hull_mesh() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        engine.set_offscreen_targets(dummy_targets(&engine, 1));
+        let camera = test_camera();
+
+        // Empty-set frame: the strength pass still runs (clear only).
+        assert_eq!(engine.render_offscreen(&camera), Some(0));
+
+        engine.set_hulls(&[Hull {
+            ring: vec![[0.5, 0.5], [0.501, 0.5], [0.501, 0.501], [0.5, 0.501]],
+            rings: 1.0,
+            style: 0,
+        }]);
+        assert_eq!(engine.render_offscreen(&camera), Some(0));
+    }
+
+    #[test]
+    fn set_hull_styles_empty_resets_to_the_default() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        assert_eq!(engine.hull_styles, hull_field::DEFAULT_HULL_STYLES);
+
+        engine.set_hull_styles(&[[1, 2, 3, 4]]);
+        assert_eq!(engine.hull_styles, vec![[1, 2, 3, 4]]);
+
+        engine.set_hull_styles(&[]);
+        assert_eq!(engine.hull_styles, hull_field::DEFAULT_HULL_STYLES);
     }
 }

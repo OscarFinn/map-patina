@@ -1,0 +1,408 @@
+//! Hull entry points crossing the FFI boundary.
+
+use map_core::camera::lng_lat_to_world;
+use map_core::render::Hull;
+
+use crate::MapEngine;
+use crate::error::MapStatus;
+
+/// Longitude validation bound (deg): the full range.
+const LNG_MAX_DEG: f64 = 180.0;
+/// Latitude validation bound (deg): Web Mercator's own span.
+const LAT_MAX_DEG: f64 = 85.06;
+/// `map_set_hull_styles`' table size cap — matches `Hull::style`'s u8 range.
+const MAX_STYLE_COUNT: usize = 256;
+
+/// Sign of a ring's edge-to-edge turn at one vertex, for the convexity scan
+/// below. `Straight` (near-zero cross product) never breaks a run of turns
+/// the same way.
+#[derive(Clone, Copy, PartialEq)]
+enum Turn {
+    Left,
+    Right,
+    Straight,
+}
+
+/// Cross-product sign of consecutive edges `p1->p2` and `p2->p3`.
+fn turn(p1: [f64; 2], p2: [f64; 2], p3: [f64; 2]) -> Turn {
+    let (ax, ay) = (p2[0] - p1[0], p2[1] - p1[1]);
+    let (bx, by) = (p3[0] - p2[0], p3[1] - p2[1]);
+    let cross = ax * by - ay * bx;
+    if cross > 0.0 {
+        Turn::Left
+    } else if cross < 0.0 {
+        Turn::Right
+    } else {
+        Turn::Straight
+    }
+}
+
+/// Every consecutive-edge cross product one sign (zero/collinear allowed) —
+/// a convex ring never turns both left and right.
+fn is_convex(ring: &[[f64; 2]]) -> bool {
+    let n = ring.len();
+    let mut seen: Option<Turn> = None;
+    for i in 0..n {
+        let t = turn(ring[i], ring[(i + 1) % n], ring[(i + 2) % n]);
+        if t == Turn::Straight {
+            continue;
+        }
+        match seen {
+            None => seen = Some(t),
+            Some(prev) if prev != t => return false,
+            Some(_) => {}
+        }
+    }
+    true
+}
+
+/// Validates and unpacks a `map_set_hulls` call's flat arrays into `Hull`s:
+/// patina's rules (point_counts/rings/styles same length, every
+/// `point_count >= 3`, `sum(point_counts) * 2 == boundaries.len()`, every
+/// (lng, lat) pair finite and in range), plus every `rings` finite and >= 0,
+/// and every ring convex. Pure function (no engine) so it unit-tests
+/// standalone; `Err` carries the `map_set_hulls: ...` message.
+fn validate_hulls(
+    boundaries: &[f64],
+    point_counts: &[u32],
+    rings: &[f32],
+    styles: &[u8],
+) -> Result<Vec<Hull>, String> {
+    if point_counts.len() != rings.len() || point_counts.len() != styles.len() {
+        return Err(format!(
+            "map_set_hulls: point_counts len ({}) != rings len ({}) or styles len ({})",
+            point_counts.len(),
+            rings.len(),
+            styles.len()
+        ));
+    }
+
+    let total_points: u64 = point_counts.iter().map(|&c| u64::from(c)).sum();
+    if total_points * 2 != boundaries.len() as u64 {
+        return Err(format!(
+            "map_set_hulls: sum(point_counts)*2 ({}) != boundaries_len ({})",
+            total_points * 2,
+            boundaries.len()
+        ));
+    }
+
+    for (i, count) in point_counts.iter().enumerate() {
+        if *count < 3 {
+            return Err(format!(
+                "map_set_hulls: point_count at hull {i} < 3 (got {count})"
+            ));
+        }
+    }
+
+    for (i, chunk) in boundaries.chunks_exact(2).enumerate() {
+        let (lng, lat) = (chunk[0], chunk[1]);
+        if !lng.is_finite() || !lat.is_finite() {
+            return Err(format!("map_set_hulls: non-finite lng/lat at point {i}"));
+        }
+        if !(-LNG_MAX_DEG..=LNG_MAX_DEG).contains(&lng) {
+            return Err(format!(
+                "map_set_hulls: lng out of range at point {i}: {lng}"
+            ));
+        }
+        if !(-LAT_MAX_DEG..=LAT_MAX_DEG).contains(&lat) {
+            return Err(format!(
+                "map_set_hulls: lat out of range at point {i}: {lat}"
+            ));
+        }
+    }
+
+    for (i, &r) in rings.iter().enumerate() {
+        if !r.is_finite() || r < 0.0 {
+            return Err(format!(
+                "map_set_hulls: rings at hull {i} must be finite and >= 0 (got {r})"
+            ));
+        }
+    }
+
+    let mut hulls = Vec::with_capacity(point_counts.len());
+    let mut offset = 0usize;
+    for (i, ((&count, &r), &style)) in point_counts.iter().zip(rings).zip(styles).enumerate() {
+        let n = count as usize;
+        let ring: Vec<[f64; 2]> = boundaries[offset * 2..(offset + n) * 2]
+            .chunks_exact(2)
+            .map(|chunk| [chunk[0], chunk[1]])
+            .collect();
+        if !is_convex(&ring) {
+            return Err(format!("map_set_hulls: ring at hull {i} is not convex"));
+        }
+        let ring = ring
+            .into_iter()
+            .map(|[lng, lat]| lng_lat_to_world(lng, lat).to_array())
+            .collect();
+        hulls.push(Hull {
+            ring,
+            rings: r,
+            style,
+        });
+        offset += n;
+    }
+    Ok(hulls)
+}
+
+/// Replaces the engine's hull set wholesale: `boundaries` is a flat (lng,
+/// lat) DEGREE buffer, hull after hull, canonical (convex) ring order;
+/// `point_counts` is each hull's point count (`>= 3`); `rings` is each
+/// hull's fractional ring count (`>= 0`, finite); `styles` is each hull's
+/// style-table index, unvalidated. `hull_count == 0` clears the field
+/// (any/null array pointers accepted in that case). Takes effect next frame
+/// (see `Engine::set_hulls`).
+///
+/// # Safety
+/// `engine` must be null or a pointer previously returned by an init fn and
+/// not yet passed to `map_destroy`. If `hull_count > 0`: `boundaries` must
+/// be non-null and readable for `boundaries_len` contiguous f64s;
+/// `point_counts`, `rings`, `styles` must be non-null and readable for
+/// `hull_count` contiguous u32s/f32s/u8s respectively.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn map_set_hulls(
+    engine: *mut MapEngine,
+    boundaries: *const f64,
+    boundaries_len: usize,
+    point_counts: *const u32,
+    rings: *const f32,
+    styles: *const u8,
+    hull_count: usize,
+) -> i32 {
+    crate::error::ffi_guard(|| {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return MapStatus::NullPointer.fail("map_set_hulls: null engine pointer");
+        };
+
+        if hull_count == 0 {
+            e.engine.set_hulls(&[]);
+            return MapStatus::Ok as i32;
+        }
+
+        if boundaries.is_null() || point_counts.is_null() || rings.is_null() || styles.is_null() {
+            return MapStatus::InvalidArgument.fail("map_set_hulls: null array pointer");
+        }
+
+        // Safety: the caller contract in `# Safety` guarantees these are
+        // readable for `boundaries_len`/`hull_count` contiguous elements.
+        let boundaries = unsafe { std::slice::from_raw_parts(boundaries, boundaries_len) };
+        let point_counts = unsafe { std::slice::from_raw_parts(point_counts, hull_count) };
+        let rings = unsafe { std::slice::from_raw_parts(rings, hull_count) };
+        let styles = unsafe { std::slice::from_raw_parts(styles, hull_count) };
+
+        let hulls = match validate_hulls(boundaries, point_counts, rings, styles) {
+            Ok(hulls) => hulls,
+            Err(msg) => return MapStatus::InvalidArgument.fail(&msg),
+        };
+
+        e.engine.set_hulls(&hulls);
+        MapStatus::Ok as i32
+    })
+}
+
+/// Validates `style_count` against `MAX_STYLE_COUNT`. Pure function (no
+/// engine, no pointer) so it unit-tests standalone; `Err` carries the
+/// `map_set_hull_styles: ...` message.
+fn validate_style_count(style_count: usize) -> Result<(), String> {
+    if style_count > MAX_STYLE_COUNT {
+        return Err(format!(
+            "map_set_hull_styles: style_count {style_count} exceeds the {MAX_STYLE_COUNT} cap"
+        ));
+    }
+    Ok(())
+}
+
+/// Replaces the engine's hull style table wholesale: `rgba` is a flat RGBA
+/// byte buffer, `style_count` entries (`<= 256`), `Hull::style`'s index
+/// space. `style_count == 0` resets to the engine's built-in default (any
+/// array pointer accepted in that case — see `Engine::set_hull_styles`).
+/// Takes effect next frame; stored only at this point (no read path yet).
+///
+/// # Safety
+/// `engine` must be null or a pointer previously returned by an init fn and
+/// not yet passed to `map_destroy`. If `style_count > 0`: `rgba` must be
+/// non-null and readable for `4 * style_count` contiguous u8s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn map_set_hull_styles(
+    engine: *mut MapEngine,
+    rgba: *const u8,
+    style_count: usize,
+) -> i32 {
+    crate::error::ffi_guard(|| {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return MapStatus::NullPointer.fail("map_set_hull_styles: null engine pointer");
+        };
+
+        if let Err(msg) = validate_style_count(style_count) {
+            return MapStatus::InvalidArgument.fail(&msg);
+        }
+
+        if style_count == 0 {
+            e.engine.set_hull_styles(&[]);
+            return MapStatus::Ok as i32;
+        }
+
+        if rgba.is_null() {
+            return MapStatus::InvalidArgument.fail("map_set_hull_styles: null rgba pointer");
+        }
+
+        // Safety: the caller contract in `# Safety` guarantees this is
+        // readable for `4 * style_count` contiguous bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(rgba, style_count * 4) };
+        let styles: Vec<[u8; 4]> = bytes
+            .chunks_exact(4)
+            .map(|c| [c[0], c[1], c[2], c[3]])
+            .collect();
+
+        e.engine.set_hull_styles(&styles);
+        MapStatus::Ok as i32
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CStr;
+
+    use super::*;
+
+    #[test]
+    fn set_hulls_null_engine_fails() {
+        let status = unsafe {
+            map_set_hulls(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+            )
+        };
+        assert_eq!(status, MapStatus::NullPointer as i32);
+        unsafe {
+            let msg = CStr::from_ptr(crate::error::map_last_error());
+            assert_eq!(msg.to_str().unwrap(), "map_set_hulls: null engine pointer");
+        }
+    }
+
+    #[test]
+    fn set_hull_styles_null_engine_fails() {
+        let status = unsafe { map_set_hull_styles(std::ptr::null_mut(), std::ptr::null(), 0) };
+        assert_eq!(status, MapStatus::NullPointer as i32);
+        unsafe {
+            let msg = CStr::from_ptr(crate::error::map_last_error());
+            assert_eq!(
+                msg.to_str().unwrap(),
+                "map_set_hull_styles: null engine pointer"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_hulls_length_mismatch_is_rejected() {
+        let err = validate_hulls(&[], &[3, 3], &[1.0], &[0, 0]).unwrap_err();
+        assert_eq!(
+            err,
+            "map_set_hulls: point_counts len (2) != rings len (1) or styles len (2)"
+        );
+    }
+
+    #[test]
+    fn validate_hulls_boundaries_len_mismatch_is_rejected() {
+        let boundaries = vec![0.0; 5]; // odd/short: not 2*3
+        let err = validate_hulls(&boundaries, &[3], &[1.0], &[0]).unwrap_err();
+        assert_eq!(
+            err,
+            "map_set_hulls: sum(point_counts)*2 (6) != boundaries_len (5)"
+        );
+    }
+
+    #[test]
+    fn validate_hulls_point_count_below_three_is_rejected() {
+        let boundaries = vec![0.0; 4]; // 2 points
+        let err = validate_hulls(&boundaries, &[2], &[1.0], &[0]).unwrap_err();
+        assert_eq!(err, "map_set_hulls: point_count at hull 0 < 3 (got 2)");
+    }
+
+    #[test]
+    fn validate_hulls_non_finite_lng_lat_is_rejected() {
+        let boundaries = vec![0.0, 0.0, 1.0, 1.0, f64::NAN, 2.0];
+        let err = validate_hulls(&boundaries, &[3], &[1.0], &[0]).unwrap_err();
+        assert_eq!(err, "map_set_hulls: non-finite lng/lat at point 2");
+    }
+
+    #[test]
+    fn validate_hulls_out_of_range_lat_is_rejected() {
+        let boundaries = vec![0.0, 0.0, 1.0, 90.0, 1.0, 2.0];
+        let err = validate_hulls(&boundaries, &[3], &[1.0], &[0]).unwrap_err();
+        assert_eq!(err, "map_set_hulls: lat out of range at point 1: 90");
+    }
+
+    #[test]
+    fn validate_hulls_negative_rings_is_rejected() {
+        let boundaries = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0];
+        let err = validate_hulls(&boundaries, &[3], &[-1.0], &[0]).unwrap_err();
+        assert_eq!(
+            err,
+            "map_set_hulls: rings at hull 0 must be finite and >= 0 (got -1)"
+        );
+    }
+
+    #[test]
+    fn validate_hulls_nan_rings_is_rejected() {
+        let boundaries = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0];
+        let err = validate_hulls(&boundaries, &[3], &[f32::NAN], &[0]).unwrap_err();
+        assert_eq!(
+            err,
+            "map_set_hulls: rings at hull 0 must be finite and >= 0 (got NaN)"
+        );
+    }
+
+    #[test]
+    fn validate_hulls_non_convex_ring_is_rejected() {
+        // A square with one corner dented inward: not convex.
+        let boundaries = vec![
+            0.0, 0.0, // p0
+            2.0, 0.0, // p1
+            1.0, 0.5, // p2: dented inward
+            2.0, 2.0, // p3
+            0.0, 2.0, // p4
+        ];
+        let err = validate_hulls(&boundaries, &[5], &[1.0], &[0]).unwrap_err();
+        assert_eq!(err, "map_set_hulls: ring at hull 0 is not convex");
+    }
+
+    #[test]
+    fn validate_hulls_happy_path_packs_ring_and_converts_degrees() {
+        let boundaries = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0];
+        let hulls = validate_hulls(&boundaries, &[4], &[2.5], &[7]).unwrap();
+        assert_eq!(hulls.len(), 1);
+        assert_eq!(hulls[0].rings, 2.5);
+        assert_eq!(hulls[0].style, 7);
+        assert_eq!(hulls[0].ring.len(), 4);
+        let expected_origin = lng_lat_to_world(0.0, 0.0).to_array();
+        assert_eq!(hulls[0].ring[0], expected_origin);
+    }
+
+    #[test]
+    fn validate_hulls_empty_input_clears() {
+        // The wrapper short-circuits `hull_count == 0` before ever calling
+        // this, but the pure function agrees independently: empty in,
+        // empty (not rejected) out.
+        let hulls = validate_hulls(&[], &[], &[], &[]).unwrap();
+        assert!(hulls.is_empty());
+    }
+
+    #[test]
+    fn validate_style_count_257_is_rejected() {
+        let err = validate_style_count(257).unwrap_err();
+        assert_eq!(
+            err,
+            "map_set_hull_styles: style_count 257 exceeds the 256 cap"
+        );
+    }
+
+    #[test]
+    fn validate_style_count_256_is_accepted() {
+        assert!(validate_style_count(256).is_ok());
+    }
+}

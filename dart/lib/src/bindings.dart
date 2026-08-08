@@ -9,6 +9,7 @@ import 'dart:ui' show Color;
 
 import 'package:ffi/ffi.dart' show Utf8, Utf8Pointer, StringUtf8Pointer, malloc;
 
+import 'hulls.dart' show Hull;
 import 'patina.dart' show PatinaCell;
 import 'style.dart' show MapTheme;
 
@@ -177,6 +178,36 @@ typedef _MapSetBaseColorNative =
 typedef _MapSetBaseColorDart =
     int Function(Pointer<Void> engine, double r, double g, double b);
 
+typedef _MapSetHullsNative =
+    Int32 Function(
+      Pointer<Void> engine,
+      Pointer<Double> boundaries,
+      IntPtr boundariesLen,
+      Pointer<Uint32> pointCounts,
+      Pointer<Float> rings,
+      Pointer<Uint8> styles,
+      IntPtr hullCount,
+    );
+typedef _MapSetHullsDart =
+    int Function(
+      Pointer<Void> engine,
+      Pointer<Double> boundaries,
+      int boundariesLen,
+      Pointer<Uint32> pointCounts,
+      Pointer<Float> rings,
+      Pointer<Uint8> styles,
+      int hullCount,
+    );
+
+typedef _MapSetHullStylesNative =
+    Int32 Function(
+      Pointer<Void> engine,
+      Pointer<Uint8> rgba,
+      IntPtr styleCount,
+    );
+typedef _MapSetHullStylesDart =
+    int Function(Pointer<Void> engine, Pointer<Uint8> rgba, int styleCount);
+
 typedef _MapSetPatinaCellsNative =
     Int32 Function(
       Pointer<Void> engine,
@@ -235,6 +266,14 @@ class MapBindings {
             'map_set_patina_cells',
           )
           .asFunction(),
+      _mapSetHulls = lib
+          .lookup<NativeFunction<_MapSetHullsNative>>('map_set_hulls')
+          .asFunction(),
+      _mapSetHullStyles = lib
+          .lookup<NativeFunction<_MapSetHullStylesNative>>(
+            'map_set_hull_styles',
+          )
+          .asFunction(),
       _mapDestroy = lib
           .lookup<NativeFunction<_MapDestroyNative>>('map_destroy')
           .asFunction(),
@@ -290,6 +329,8 @@ class MapBindings {
   final _MapSetThemeDart _mapSetTheme;
   final _MapSetBaseColorDart _mapSetBaseColor;
   final _MapSetPatinaCellsDart _mapSetPatinaCells;
+  final _MapSetHullsDart _mapSetHulls;
+  final _MapSetHullStylesDart _mapSetHullStyles;
   final _MapDestroyDart _mapDestroy;
   final _MapLastErrorDart _mapLastError;
   final _MapSetTileSourceDart _mapSetTileSource;
@@ -424,6 +465,82 @@ class MapBindings {
       malloc.free(boundariesBuf);
       malloc.free(pointCountsBuf);
       malloc.free(strengthsBuf);
+    }
+  }
+
+  /// Replaces [engine]'s hull set wholesale. [hulls] packs into four native
+  /// arrays (flat lng/lat degree boundaries, point counts, ring counts,
+  /// style indices) -- see [Hull]. An empty list clears the set. Not a hot
+  /// path (content cadence, like [mapSetPatinaCells]): mallocs native
+  /// buffers per call.
+  int mapSetHulls(Pointer<Void> engine, List<Hull> hulls) {
+    if (hulls.isEmpty) {
+      return _mapSetHulls(engine, nullptr, 0, nullptr, nullptr, nullptr, 0);
+    }
+
+    final totalPoints = hulls.fold<int>(
+      0,
+      (sum, hull) => sum + hull.ring.length ~/ 2,
+    );
+    final boundariesBuf = malloc<Double>(totalPoints * 2);
+    final pointCountsBuf = malloc<Uint32>(hulls.length);
+    final ringsBuf = malloc<Float>(hulls.length);
+    final stylesBuf = malloc<Uint8>(hulls.length);
+    try {
+      final boundariesView = boundariesBuf.asTypedList(totalPoints * 2);
+      final pointCountsView = pointCountsBuf.asTypedList(hulls.length);
+      final ringsView = ringsBuf.asTypedList(hulls.length);
+      final stylesView = stylesBuf.asTypedList(hulls.length);
+      var offset = 0;
+      for (var i = 0; i < hulls.length; i++) {
+        final hull = hulls[i];
+        boundariesView.setAll(offset, hull.ring);
+        offset += hull.ring.length;
+        pointCountsView[i] = hull.ring.length ~/ 2;
+        ringsView[i] = hull.rings;
+        stylesView[i] = hull.style;
+      }
+      return _mapSetHulls(
+        engine,
+        boundariesBuf,
+        totalPoints * 2,
+        pointCountsBuf,
+        ringsBuf,
+        stylesBuf,
+        hulls.length,
+      );
+    } finally {
+      malloc.free(boundariesBuf);
+      malloc.free(pointCountsBuf);
+      malloc.free(ringsBuf);
+      malloc.free(stylesBuf);
+    }
+  }
+
+  /// Replaces [engine]'s hull style table wholesale. [styles] packs to RGBA
+  /// bytes per entry -- each [Color]'s own alpha IS the opacity byte,
+  /// channels converted the same way [mapSetTheme] does ([Color.r]/`.g`/
+  /// `.b`/`.a`), rounded to 0-255. An empty list resets to the engine's
+  /// built-in default (see `Engine::set_hull_styles`). Not a hot path: like
+  /// [mapSetHulls], mallocs a native buffer per call.
+  int mapSetHullStyles(Pointer<Void> engine, List<Color> styles) {
+    if (styles.isEmpty) {
+      return _mapSetHullStyles(engine, nullptr, 0);
+    }
+
+    final buf = malloc<Uint8>(styles.length * 4);
+    try {
+      final view = buf.asTypedList(styles.length * 4);
+      for (var i = 0; i < styles.length; i++) {
+        final color = styles[i];
+        view[i * 4] = (color.r * 255.0).round();
+        view[i * 4 + 1] = (color.g * 255.0).round();
+        view[i * 4 + 2] = (color.b * 255.0).round();
+        view[i * 4 + 3] = (color.a * 255.0).round();
+      }
+      return _mapSetHullStyles(engine, buf, styles.length);
+    } finally {
+      malloc.free(buf);
     }
   }
 

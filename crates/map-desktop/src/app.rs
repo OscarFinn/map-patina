@@ -135,6 +135,9 @@ pub struct App {
     // `C` keybind cycle state: off -> gradient -> noise -> off (see
     // `patina_demo`).
     patina_mode: crate::patina_demo::Mode,
+    // `H` keybind cycle state: off -> regular -> sliver -> overlapping pair
+    // -> off (see `hull_demo`).
+    hull_mode: crate::hull_demo::Mode,
 }
 
 impl App {
@@ -329,6 +332,12 @@ impl ApplicationHandler for App {
                         PhysicalKey::Code(KeyCode::KeyC) => {
                             if let Some(camera) = &self.camera {
                                 crate::patina_demo::cycle(&mut self.patina_mode, engine, camera);
+                            }
+                            true
+                        }
+                        PhysicalKey::Code(KeyCode::KeyH) => {
+                            if let Some(camera) = &self.camera {
+                                crate::hull_demo::cycle(&mut self.hull_mode, engine, camera);
                             }
                             true
                         }

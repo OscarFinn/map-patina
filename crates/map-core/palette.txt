@@ -17,8 +17,8 @@ contrast base start
 
 base debug #66ff00
 base land #bd7647
-base road land L+0.08 C-0.01 H+24.0
-base water land L-0.08 C-0.05 H-12.0
+base road land L+0.08 C-0.01 H+32.0
+base water land L-0.08 C-0.05 H-24.0
 
 # theme #hex [set]              patina end-state target colour, optional contrast set
 theme #3ead6c euh

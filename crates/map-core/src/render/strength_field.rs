@@ -16,9 +16,11 @@ use wgpu::{
 use crate::camera::Camera;
 
 /// Offscreen texture format the strength pass renders into and the tile
-/// shaders sample. Four channels: R = patina strength; G/B/A reserved
-/// (written as 0, never read).
-const STRENGTH_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
+/// shaders sample. Four channels: R = patina strength (this module's
+/// pipeline), G = hull edge-distance gradient, B = hull ring count
+/// (quantised), A = hull style index (`hull_field`'s pipeline, same target,
+/// disjoint write mask).
+pub(super) const STRENGTH_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 
 /// One strength-field cell: a boundary ring (normalized-mercator world
 /// coords, convex, >= 3 points) plus a 0-255 strength. The app supplies
@@ -195,10 +197,12 @@ pub(super) fn create_strength_target(
 }
 
 /// Builds the strength pass's own render pipeline: transforms + writes
-/// strength into R, 0 into G/B/A. No depth/stencil (the pass carries no such
-/// attachment), replace blend (each cell's texel is this frame's only
-/// write). Immediate block is the same size as the tile pipelines' (one
-/// `mat4x4f` transform — see `super::TILE_TRANSFORM_IMMEDIATE_BYTES`).
+/// strength into R only (write mask) — G/B/A are `hull_field`'s pipeline's
+/// channels, drawn separately into this same target. No depth/stencil (the
+/// pass carries no such attachment), replace blend (each cell's texel is
+/// this frame's only write). Immediate block is the same size as the tile
+/// pipelines' (one `mat4x4f` transform — see
+/// `super::TILE_TRANSFORM_IMMEDIATE_BYTES`).
 pub(super) fn build_pipeline(device: &Device) -> RenderPipeline {
     let shader = device.create_shader_module(ShaderModuleDescriptor {
         label: Some("Strength Field Shader"),
@@ -239,7 +243,7 @@ pub(super) fn build_pipeline(device: &Device) -> RenderPipeline {
             targets: &[Some(ColorTargetState {
                 format: STRENGTH_FORMAT,
                 blend: Some(wgpu::BlendState::REPLACE),
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: wgpu::ColorWrites::RED,
             })],
             compilation_options: Default::default(),
         }),
@@ -257,7 +261,7 @@ mod tests {
 
     #[test]
     fn strength_format_is_four_channel() {
-        // R = patina strength; G/B/A reserved for the hull system.
+        // R = patina strength (cells); G/B/A = the hull system (hull_field).
         assert_eq!(STRENGTH_FORMAT, TextureFormat::Rgba8Unorm);
     }
 
