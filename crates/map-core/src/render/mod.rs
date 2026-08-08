@@ -84,7 +84,12 @@ const CLEAR_COLOR: wgpu::Color = wgpu::Color {
 /// Bytes of immediate data the fill/line pipelines carry: one f32 4x4 matrix
 /// (the per-tile placement transform, see the module doc). Comfortably under
 /// every backend's guaranteed minimum (Vulkan/DX12: >=128B, Metal: 4096B).
+/// Still used by the mask pre-pass pipeline, which stays transform-only.
 const TILE_TRANSFORM_IMMEDIATE_BYTES: u32 = 64;
+
+/// TEMP: bytes of immediate data the tile fill/line pipelines
+/// carry now: the placement transform plus a hull-look debug `vec4f`.
+const TILE_DEBUG_IMMEDIATE_BYTES: u32 = 80;
 
 /// Bytes of immediate data the band-overlay pipeline carries: the same 4x4
 /// placement matrix as the tile pipelines, plus this draw's tint (`vec4f`).
@@ -225,6 +230,17 @@ const UNIT_QUAD_INDICES: [u32; 6] = [0, 1, 2, 0, 2, 3];
 struct BandOverlayImmediate {
     transform: Mat4,
     color: [f32; 4],
+}
+
+/// TEMP: immediate data the tile fill/line pipelines set fresh
+/// per tile: placement transform plus the hull-look debug vec4 (mode + p1 +
+/// p2 + unused). Layout must match tile_fill.wgsl/tile_line.wgsl's
+/// `TileImmediate` struct exactly.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TileImmediate {
+    transform: Mat4,
+    debug: [f32; 4],
 }
 
 /// Alpha shared by every LOD band tint, so bands read as one system
@@ -371,6 +387,10 @@ pub struct Engine {
     /// for the value that *does* vary per draw).
     line_widths_buffer: Buffer,
     line_widths_bind_group: BindGroup,
+
+    /// TEMP: hull-look debug vec4 (mode + p1 + p2 + unused) the
+    /// tile fill/line shaders read via `TileImmediate`. `set_hull_debug`.
+    hull_debug: [f32; 4],
 
     /// `None` until a caller supplies one (e.g. the desktop harness's
     /// `DiskTileSource`) — with no source, resident tiles are simply never
@@ -603,7 +623,7 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
         layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Tile Fill Pipeline Layout"),
             bind_group_layouts: &[Some(&lut_bgl), Some(&strength_bgl)],
-            immediate_size: TILE_TRANSFORM_IMMEDIATE_BYTES,
+            immediate_size: TILE_DEBUG_IMMEDIATE_BYTES, // TEMP
         })),
         vertex: VertexState {
             module: &fill_shader,
@@ -679,7 +699,7 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
         layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Tile Line Pipeline Layout"),
             bind_group_layouts: &[Some(&line_widths_bgl), Some(&lut_bgl), Some(&strength_bgl)],
-            immediate_size: TILE_TRANSFORM_IMMEDIATE_BYTES,
+            immediate_size: TILE_DEBUG_IMMEDIATE_BYTES, // TEMP
         })),
         vertex: VertexState {
             module: &line_shader,
@@ -1044,6 +1064,8 @@ impl Engine {
             line_widths_buffer: pipelines.line_widths_buffer,
             line_widths_bind_group: pipelines.line_widths_bind_group,
 
+            hull_debug: [0.0; 4], // TEMP
+
             tile_source: None,
             tile_cache: TileCache::new(),
             content_activity: Activity::Settled,
@@ -1200,6 +1222,12 @@ impl Engine {
         } else {
             styles.to_vec()
         };
+    }
+
+    /// TEMP: sets the hull-look debug vec4 (mode + p1 + p2 +
+    /// unused) the tile fill/line shaders read from the next frame onward.
+    pub fn set_hull_debug(&mut self, v: [f32; 4]) {
+        self.hull_debug = v;
     }
 
     /// Tile-load activity as of the last `prepare_frame`.
@@ -1519,7 +1547,12 @@ impl Engine {
                 };
                 pass.set_stencil_reference(setup.stencil_refs[&id] as u32);
                 let transform = tile_transform(camera, id);
-                pass.set_immediates(0, bytemuck::bytes_of(&transform));
+                // TEMP: debug vec4 rides the immediate alongside the transform.
+                let immediate = TileImmediate {
+                    transform,
+                    debug: self.hull_debug,
+                };
+                pass.set_immediates(0, bytemuck::bytes_of(&immediate));
                 pass.set_vertex_buffer(0, fill.vertex_buffer.slice(..));
                 pass.set_index_buffer(fill.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..fill.index_count, 0, 0..1);
@@ -1538,7 +1571,12 @@ impl Engine {
                 };
                 pass.set_stencil_reference(setup.stencil_refs[&id] as u32);
                 let transform = tile_transform(camera, id);
-                pass.set_immediates(0, bytemuck::bytes_of(&transform));
+                // TEMP: debug vec4 rides the immediate alongside the transform.
+                let immediate = TileImmediate {
+                    transform,
+                    debug: self.hull_debug,
+                };
+                pass.set_immediates(0, bytemuck::bytes_of(&immediate));
                 pass.set_vertex_buffer(0, line.vertex_buffer.slice(..));
                 pass.set_index_buffer(line.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..line.index_count, 0, 0..1);

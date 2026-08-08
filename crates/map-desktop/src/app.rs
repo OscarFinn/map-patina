@@ -138,6 +138,8 @@ pub struct App {
     // `H` keybind cycle state: off -> regular -> sliver -> overlapping pair
     // -> off (see `hull_demo`).
     hull_mode: crate::hull_demo::Mode,
+    // TEMP: `T`/`Y`/`U`/`I`/`O` hull-look debug rig state.
+    poc_rig: crate::poc_rig::Rig,
 }
 
 impl App {
@@ -339,6 +341,27 @@ impl ApplicationHandler for App {
                             if let Some(camera) = &self.camera {
                                 crate::hull_demo::cycle(&mut self.hull_mode, engine, camera);
                             }
+                            true
+                        }
+                        // TEMP: hull-look debug rig keybinds.
+                        PhysicalKey::Code(KeyCode::KeyT) => {
+                            self.poc_rig.cycle_mode(engine);
+                            true
+                        }
+                        PhysicalKey::Code(KeyCode::KeyY) => {
+                            self.poc_rig.nudge_p1(engine, false);
+                            true
+                        }
+                        PhysicalKey::Code(KeyCode::KeyU) => {
+                            self.poc_rig.nudge_p1(engine, true);
+                            true
+                        }
+                        PhysicalKey::Code(KeyCode::KeyI) => {
+                            self.poc_rig.nudge_p2(engine, false);
+                            true
+                        }
+                        PhysicalKey::Code(KeyCode::KeyO) => {
+                            self.poc_rig.nudge_p2(engine, true);
                             true
                         }
                         _ => false,
