@@ -1,5 +1,10 @@
 /// dart:ffi surface for the map engine's C ABI (map-ffi crate).
-/// One typedef pair + lookup per function, hand-written -- no codegen.
+///
+/// [MapBindings] is the Dart-typed call surface as an abstract interface --
+/// production code always calls through it, never [FfiMapBindings] by name,
+/// so [MapBindings.instance] can be swapped for a test fake (see
+/// `map_patina/testing.dart`). One typedef pair + lookup per function in
+/// [FfiMapBindings], hand-written -- no codegen.
 library;
 
 import 'dart:ffi';
@@ -9,7 +14,7 @@ import 'dart:typed_data' show Float32List, Float64List;
 import 'dart:ui' show Color;
 
 import 'package:ffi/ffi.dart' show Utf8, Utf8Pointer, StringUtf8Pointer, malloc;
-import 'package:flutter/foundation.dart' show debugPrint;
+import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
 
 import 'hulls.dart' show Hull, HullStyle;
 import 'patina.dart' show PatinaCell;
@@ -99,6 +104,24 @@ typedef _MapProjectPointsDart =
     int Function(
       Pointer<Void> engine,
       Pointer<Double> lngLat,
+      int count,
+      Pointer<Double> out,
+    );
+
+// `count` is `usize` on the Rust side (map_unproject_points), unlike
+// map_project_points' `i32` -- IntPtr is dart:ffi's usize mirror, matching
+// the same convention map_set_hulls' hull_count already uses.
+typedef _MapUnprojectPointsNative =
+    Int32 Function(
+      Pointer<Void> engine,
+      Pointer<Double> screenXy,
+      IntPtr count,
+      Pointer<Double> out,
+    );
+typedef _MapUnprojectPointsDart =
+    int Function(
+      Pointer<Void> engine,
+      Pointer<Double> screenXy,
       int count,
       Pointer<Double> out,
     );
@@ -233,8 +256,8 @@ typedef _MapSetPatinaCellsDart =
       int cellCount,
     );
 
-/// [mapSetHulls]'s vertex cap (D2, `MAX_HULL_POINTS` in map-ffi's
-/// `hulls.rs`) -- the FFI rejects a ring over this loudly;
+/// [MapBindings.mapSetHulls]'s vertex cap (D2, `MAX_HULL_POINTS` in
+/// map-ffi's `hulls.rs`) -- the FFI rejects a ring over this loudly;
 /// [_simplifyRingToCap] keeps this binding under the cap so it never sees
 /// the violation.
 const int _hullVertexCap = 64;
@@ -291,13 +314,133 @@ Float64List _simplifyRingToCap(Float64List ring, int hullIndex) {
   return Float64List.fromList([for (final p in points) ...p]);
 }
 
-/// Hand-written bindings for the map engine's C ABI.
-/// Android: loads `libmap_ffi.so` (already resident via Kotlin's
-/// `System.loadLibrary`; `open` just resolves symbols in that image). iOS:
-/// the crate is linked statically into the app by the Xcode build phase, so
-/// `DynamicLibrary.process()` resolves symbols already in the running image.
-class MapBindings {
-  MapBindings._(DynamicLibrary lib)
+/// Dart-typed call surface of the map engine's C ABI -- one method per
+/// `map-ffi` entry point. `engine` crosses as the raw `int` address the app
+/// already carries end to end (see `MapPatinaState._enginePtr`); the only
+/// `Pointer`s left in this surface are the handful of hot-path buffer
+/// arguments ([mapGetPose], [mapProjectPoints], [mapUnprojectPoints]) whose
+/// callers reuse a native buffer across calls.
+///
+/// [instance] is the seam: production code always calls through it, never
+/// constructs [FfiMapBindings] directly, so tests can substitute
+/// `RecordingMapBindings` (`map_patina/testing.dart`) before anything
+/// touches a real library.
+abstract class MapBindings {
+  static MapBindings _instance = FfiMapBindings();
+
+  /// The live binding -- defaults to a lazily-constructed [FfiMapBindings],
+  /// unchanged for every production call site.
+  static MapBindings get instance => _instance;
+
+  /// Test-only seam: substitutes [value] for [instance]. Never call outside
+  /// tests -- see `map_patina/testing.dart`.
+  @visibleForTesting
+  static set instance(MapBindings value) => _instance = value;
+
+  int mapRender(int engine);
+
+  int mapResize(int engine, int width, int height, double dpr);
+
+  int mapNextWakeMs(int engine);
+
+  /// Writes the current camera pose (5 doubles: lng/lat/zoom/bearing/pitch)
+  /// into [out]. See [MapPoseBuffer] for the reused-buffer wrapper.
+  int mapGetPose(int engine, Pointer<Double> out);
+
+  /// Overlays a partial pose write onto [engine]'s camera. Null fields keep
+  /// their current value -- NaN only at this edge, app code never types the
+  /// sentinel. Degrees for lng/lat/bearing/pitch, matching [mapGetPose].
+  /// [durationS] seconds: `0.0` writes instantly, `> 0` eases.
+  int mapSetCamera(
+    int engine, {
+    double? lng,
+    double? lat,
+    double? zoom,
+    double? bearing,
+    double? pitch,
+    required double durationS,
+  });
+
+  /// Sets [engine]'s content insets, logical px -- always a full set, no
+  /// nullable semantics (unlike [mapSetCamera]'s partial-write fields).
+  int mapSetInsets(
+    int engine, {
+    required double top,
+    required double right,
+    required double bottom,
+    required double left,
+  });
+
+  /// Replaces [engine]'s palette wholesale. [colors] is `Paint::COUNT` flat
+  /// RGB triples, 0-1 floats, `Paint::ALL` row order -- see [MapStyle.pack].
+  int mapSetStyle(int engine, Float32List colors);
+
+  /// Sets [engine]'s theme: six scalars, no buffers -- see [MapTheme].
+  int mapSetTheme(int engine, MapTheme theme);
+
+  /// Sets [engine]'s whole base palette from one colour: the embedded
+  /// derivation's root base swaps to [color], every chained base/row
+  /// following.
+  int mapSetBaseColor(int engine, Color color);
+
+  /// Replaces [engine]'s patina strength field wholesale -- see
+  /// [PatinaCell]. An empty list clears the field.
+  int mapSetPatinaCells(int engine, List<PatinaCell> cells);
+
+  /// Replaces [engine]'s hull set wholesale -- see [Hull]. An empty list
+  /// clears the set.
+  int mapSetHulls(int engine, List<Hull> hulls);
+
+  /// Replaces [engine]'s hull style table wholesale -- see [HullStyle]. An
+  /// empty list resets to the engine's built-in default.
+  int mapSetHullStyles(int engine, List<HullStyle> styles);
+
+  void mapDestroy(int engine);
+
+  /// The last failure message set on this thread by any `map-ffi` call.
+  String lastError();
+
+  int mapSetTileSource(int engine, String cacheDir, String apiKey);
+
+  int mapTouch(int engine, int id, int phase, double x, double y);
+
+  /// Batch-projects lng/lat pairs (flat, `2*count` doubles) in [lngLat] to
+  /// screen px pairs (flat, `2*count` doubles) in [out]. See
+  /// [MarkerProjectionBuffers] for the reused-buffer wrapper.
+  int mapProjectPoints(
+    int engine,
+    Pointer<Double> lngLat,
+    int count,
+    Pointer<Double> out,
+  );
+
+  /// Batch-unprojects screen px pairs (flat, `2*count` doubles) in
+  /// [screenXy] to lng/lat degree pairs (flat, `2*count` doubles) in [out]
+  /// -- [mapProjectPoints]'s mirror image.
+  int mapUnprojectPoints(
+    int engine,
+    Pointer<Double> screenXy,
+    int count,
+    Pointer<Double> out,
+  );
+
+  /// Toggles per-frame `PATINA_PERF` instrumentation for [engine].
+  int mapSetPerfLogging(int engine, bool enabled);
+
+  /// Redirects every per-frame `PATINA_PERF` line into the file at [path].
+  int mapSetPerfLogPath(int engine, String path);
+}
+
+/// Real [MapBindings]: resolves every symbol against the platform's
+/// `map-ffi` library. Android: loads `libmap_ffi.so` (already resident via
+/// Kotlin's `System.loadLibrary`; `open` just resolves symbols in that
+/// image). iOS: the crate is linked statically into the app by the Xcode
+/// build phase, so `DynamicLibrary.process()` resolves symbols already in
+/// the running image.
+class FfiMapBindings implements MapBindings {
+  FfiMapBindings() : this._(_openLibrary());
+
+  FfiMapBindings._(DynamicLibrary lib)
     : _mapRender = lib
           .lookup<NativeFunction<_MapRenderNative>>('map_render')
           .asFunction(),
@@ -355,6 +498,11 @@ class MapBindings {
       _mapProjectPoints = lib
           .lookup<NativeFunction<_MapProjectPointsNative>>('map_project_points')
           .asFunction(),
+      _mapUnprojectPoints = lib
+          .lookup<NativeFunction<_MapUnprojectPointsNative>>(
+            'map_unproject_points',
+          )
+          .asFunction(),
       _mapSetPerfLogging = lib
           .lookup<NativeFunction<_MapSetPerfLoggingNative>>(
             'map_set_perf_logging',
@@ -365,8 +513,6 @@ class MapBindings {
             'map_set_perf_log_path',
           )
           .asFunction();
-
-  static final MapBindings instance = MapBindings._(_openLibrary());
 
   static DynamicLibrary _openLibrary() {
     if (Platform.isAndroid) {
@@ -400,27 +546,28 @@ class MapBindings {
   final _MapSetTileSourceDart _mapSetTileSource;
   final _MapTouchDart _mapTouch;
   final _MapProjectPointsDart _mapProjectPoints;
+  final _MapUnprojectPointsDart _mapUnprojectPoints;
   final _MapSetPerfLoggingDart _mapSetPerfLogging;
   final _MapSetPerfLogPathDart _mapSetPerfLogPath;
 
-  int mapRender(Pointer<Void> engine) => _mapRender(engine);
+  @override
+  int mapRender(int engine) => _mapRender(Pointer<Void>.fromAddress(engine));
 
-  int mapResize(Pointer<Void> engine, int width, int height, double dpr) =>
-      _mapResize(engine, width, height, dpr);
+  @override
+  int mapResize(int engine, int width, int height, double dpr) =>
+      _mapResize(Pointer<Void>.fromAddress(engine), width, height, dpr);
 
-  int mapNextWakeMs(Pointer<Void> engine) => _mapNextWakeMs(engine);
+  @override
+  int mapNextWakeMs(int engine) =>
+      _mapNextWakeMs(Pointer<Void>.fromAddress(engine));
 
-  /// Writes the current camera pose (5 doubles: lng/lat/zoom/bearing/pitch)
-  /// into [out]. See [MapPoseBuffer] for the reused-buffer wrapper.
-  int mapGetPose(Pointer<Void> engine, Pointer<Double> out) =>
-      _mapGetPose(engine, out);
+  @override
+  int mapGetPose(int engine, Pointer<Double> out) =>
+      _mapGetPose(Pointer<Void>.fromAddress(engine), out);
 
-  /// Overlays a partial pose write onto [engine]'s camera. Null fields keep
-  /// their current value -- NaN only at this edge, app code never types the
-  /// sentinel. Degrees for lng/lat/bearing/pitch, matching [mapGetPose].
-  /// [durationS] seconds: `0.0` writes instantly, `> 0` eases.
+  @override
   int mapSetCamera(
-    Pointer<Void> engine, {
+    int engine, {
     double? lng,
     double? lat,
     double? zoom,
@@ -428,7 +575,7 @@ class MapBindings {
     double? pitch,
     required double durationS,
   }) => _mapSetCamera(
-    engine,
+    Pointer<Void>.fromAddress(engine),
     lng ?? double.nan,
     lat ?? double.nan,
     zoom ?? double.nan,
@@ -437,35 +584,39 @@ class MapBindings {
     durationS,
   );
 
-  /// Sets [engine]'s content insets, logical px -- always a full set, no
-  /// nullable semantics (unlike [mapSetCamera]'s partial-write fields).
+  @override
   int mapSetInsets(
-    Pointer<Void> engine, {
+    int engine, {
     required double top,
     required double right,
     required double bottom,
     required double left,
-  }) => _mapSetInsets(engine, top, right, bottom, left);
+  }) => _mapSetInsets(
+    Pointer<Void>.fromAddress(engine),
+    top,
+    right,
+    bottom,
+    left,
+  );
 
-  /// Replaces [engine]'s palette wholesale. [colors] is `Paint::COUNT` flat
-  /// RGB triples, 0-1 floats, `Paint::ALL` row order -- see [MapStyle.pack],
-  /// the one place that builds it. Not a hot path (a style change, not a
-  /// per-tick call): mallocs a native buffer per call, unlike
-  /// [MarkerProjectionBuffers]'s reused ones.
-  int mapSetStyle(Pointer<Void> engine, Float32List colors) {
+  @override
+  int mapSetStyle(int engine, Float32List colors) {
     final buf = malloc<Float>(colors.length);
     try {
       buf.asTypedList(colors.length).setAll(0, colors);
-      return _mapSetStyle(engine, buf, colors.length);
+      return _mapSetStyle(
+        Pointer<Void>.fromAddress(engine),
+        buf,
+        colors.length,
+      );
     } finally {
       malloc.free(buf);
     }
   }
 
-  /// Sets [engine]'s theme: six scalars, no buffers -- see [MapTheme]. `r/g/b`
-  /// channels convert the same way [MapStyle.pack] does ([Color.r]/`.g`/`.b`).
-  int mapSetTheme(Pointer<Void> engine, MapTheme theme) => _mapSetTheme(
-    engine,
+  @override
+  int mapSetTheme(int engine, MapTheme theme) => _mapSetTheme(
+    Pointer<Void>.fromAddress(engine),
     theme.target.r,
     theme.target.g,
     theme.target.b,
@@ -474,21 +625,19 @@ class MapBindings {
     theme.contrastH,
   );
 
-  /// Sets [engine]'s whole base palette from one colour: the embedded
-  /// derivation's root base swaps to [color], every chained base/row
-  /// following. `r/g/b` channels convert the same way [mapSetTheme] does
-  /// ([Color.r]/`.g`/`.b`).
-  int mapSetBaseColor(Pointer<Void> engine, Color color) =>
-      _mapSetBaseColor(engine, color.r, color.g, color.b);
+  @override
+  int mapSetBaseColor(int engine, Color color) => _mapSetBaseColor(
+    Pointer<Void>.fromAddress(engine),
+    color.r,
+    color.g,
+    color.b,
+  );
 
-  /// Replaces [engine]'s patina strength field wholesale. [cells] packs
-  /// into three native arrays (flat lng/lat degree boundaries, point
-  /// counts, strengths) -- see [PatinaCell]. An empty list clears the
-  /// field. Not a hot path (content cadence, like [mapSetStyle]): mallocs
-  /// native buffers per call.
-  int mapSetPatinaCells(Pointer<Void> engine, List<PatinaCell> cells) {
+  @override
+  int mapSetPatinaCells(int engine, List<PatinaCell> cells) {
+    final enginePtr = Pointer<Void>.fromAddress(engine);
     if (cells.isEmpty) {
-      return _mapSetPatinaCells(engine, nullptr, 0, nullptr, nullptr, 0);
+      return _mapSetPatinaCells(enginePtr, nullptr, 0, nullptr, nullptr, 0);
     }
 
     final totalPoints = cells.fold<int>(
@@ -511,7 +660,7 @@ class MapBindings {
         strengthsView[i] = cell.strength;
       }
       return _mapSetPatinaCells(
-        engine,
+        enginePtr,
         boundariesBuf,
         totalPoints * 2,
         pointCountsBuf,
@@ -525,17 +674,12 @@ class MapBindings {
     }
   }
 
-  /// Replaces [engine]'s hull set wholesale. [hulls] packs into six native
-  /// arrays (flat lng/lat degree boundaries, point counts, ring counts,
-  /// radii, alignment bytes, style indices) -- see [Hull]. Rings over the
-  /// FFI's 64-point cap are simplified first (see [_simplifyRingToCap]): the
-  /// FFI never sees more than 64. An empty list clears the set. Not a hot
-  /// path (content cadence, like [mapSetPatinaCells]): mallocs native
-  /// buffers per call.
-  int mapSetHulls(Pointer<Void> engine, List<Hull> hulls) {
+  @override
+  int mapSetHulls(int engine, List<Hull> hulls) {
+    final enginePtr = Pointer<Void>.fromAddress(engine);
     if (hulls.isEmpty) {
       return _mapSetHulls(
-        engine,
+        enginePtr,
         nullptr,
         0,
         nullptr,
@@ -581,7 +725,7 @@ class MapBindings {
         stylesView[i] = hull.style;
       }
       return _mapSetHulls(
-        engine,
+        enginePtr,
         boundariesBuf,
         totalPoints * 2,
         pointCountsBuf,
@@ -601,18 +745,11 @@ class MapBindings {
     }
   }
 
-  /// Replaces [engine]'s hull style table wholesale. [styles] packs to
-  /// `STYLE_ENTRY_BYTES`-byte entries -- edge RGBA, interior RGBA, `[curve
-  /// ID, span byte, hue direction wire, 0]` -- see [HullStyle]. Channels
-  /// convert the same way [mapSetTheme] does ([Color.r]/`.g`/`.b`/`.a`),
-  /// rounded to 0-255. [span] of 1.0 (unset) packs as 0; otherwise
-  /// `(span * 255).round()` clamped to 1-255, matching the FFI contract. An
-  /// empty list resets to the engine's built-in default (see
-  /// `Engine::set_hull_styles`). Not a hot path: like [mapSetHulls], mallocs
-  /// a native buffer per call.
-  int mapSetHullStyles(Pointer<Void> engine, List<HullStyle> styles) {
+  @override
+  int mapSetHullStyles(int engine, List<HullStyle> styles) {
+    final enginePtr = Pointer<Void>.fromAddress(engine);
     if (styles.isEmpty) {
-      return _mapSetHullStyles(engine, nullptr, 0);
+      return _mapSetHullStyles(enginePtr, nullptr, 0);
     }
 
     const entryBytes = 12;
@@ -639,23 +776,30 @@ class MapBindings {
         view[base + 10] = style.hueDirection.wire;
         view[base + 11] = 0;
       }
-      return _mapSetHullStyles(engine, buf, styles.length);
+      return _mapSetHullStyles(enginePtr, buf, styles.length);
     } finally {
       malloc.free(buf);
     }
   }
 
-  void mapDestroy(Pointer<Void> engine) => _mapDestroy(engine);
+  @override
+  void mapDestroy(int engine) => _mapDestroy(Pointer<Void>.fromAddress(engine));
 
   /// Copies the last-error message into a Dart String immediately.
   /// The native pointer is only valid until the next failure on this thread.
+  @override
   String lastError() => _mapLastError().toDartString();
 
-  int mapSetTileSource(Pointer<Void> engine, String cacheDir, String apiKey) {
+  @override
+  int mapSetTileSource(int engine, String cacheDir, String apiKey) {
     final cacheDirPtr = cacheDir.toNativeUtf8();
     final apiKeyPtr = apiKey.toNativeUtf8();
     try {
-      return _mapSetTileSource(engine, cacheDirPtr, apiKeyPtr);
+      return _mapSetTileSource(
+        Pointer<Void>.fromAddress(engine),
+        cacheDirPtr,
+        apiKeyPtr,
+      );
     } finally {
       // Borrow-for-call: Rust copies both strings before returning, so
       // freeing here (after the call) is correct.
@@ -664,30 +808,45 @@ class MapBindings {
     }
   }
 
-  int mapTouch(Pointer<Void> engine, int id, int phase, double x, double y) =>
-      _mapTouch(engine, id, phase, x, y);
+  @override
+  int mapTouch(int engine, int id, int phase, double x, double y) =>
+      _mapTouch(Pointer<Void>.fromAddress(engine), id, phase, x, y);
 
-  /// Toggles per-frame `PATINA_PERF` instrumentation for [engine].
-  int mapSetPerfLogging(Pointer<Void> engine, bool enabled) =>
-      _mapSetPerfLogging(engine, enabled ? 1 : 0);
+  @override
+  int mapProjectPoints(
+    int engine,
+    Pointer<Double> lngLat,
+    int count,
+    Pointer<Double> out,
+  ) => _mapProjectPoints(Pointer<Void>.fromAddress(engine), lngLat, count, out);
 
-  /// Redirects every per-frame `PATINA_PERF` line into the file at [path].
-  int mapSetPerfLogPath(Pointer<Void> engine, String path) {
+  @override
+  int mapUnprojectPoints(
+    int engine,
+    Pointer<Double> screenXy,
+    int count,
+    Pointer<Double> out,
+  ) => _mapUnprojectPoints(
+    Pointer<Void>.fromAddress(engine),
+    screenXy,
+    count,
+    out,
+  );
+
+  @override
+  int mapSetPerfLogging(int engine, bool enabled) =>
+      _mapSetPerfLogging(Pointer<Void>.fromAddress(engine), enabled ? 1 : 0);
+
+  @override
+  int mapSetPerfLogPath(int engine, String path) {
     final pathPtr = path.toNativeUtf8();
     try {
-      return _mapSetPerfLogPath(engine, pathPtr);
+      return _mapSetPerfLogPath(Pointer<Void>.fromAddress(engine), pathPtr);
     } finally {
       // Borrow-for-call: Rust copies the string before returning.
       malloc.free(pathPtr);
     }
   }
-
-  int mapProjectPoints(
-    Pointer<Void> engine,
-    Pointer<Double> lngLat,
-    int count,
-    Pointer<Double> out,
-  ) => _mapProjectPoints(engine, lngLat, count, out);
 }
 
 /// Reusable native buffers for batched `map_project_points` calls: owns a
@@ -722,7 +881,7 @@ class MarkerProjectionBuffers {
   /// Projects `lngLat` (flat lng/lat pairs) through `engine`, growing the
   /// native buffers first if `lngLat` exceeds the current capacity. Returns
   /// `map_project_points`'s status; see [output] for the projected points.
-  int project(Pointer<Void> engine, Float64List lngLat) {
+  int project(int engine, Float64List lngLat) {
     final count = lngLat.length ~/ 2;
     if (count == 0) {
       _lastCount = 0;
@@ -799,7 +958,7 @@ class MapPoseBuffer {
 
   /// Reads `engine`'s current pose into the native buffer, returning it as a
   /// [MapPose], or null on failure (see [MapBindings.lastError]).
-  MapPose? read(Pointer<Void> engine) {
+  MapPose? read(int engine) {
     final status = MapBindings.instance.mapGetPose(engine, _buf);
     if (status != MapStatus.ok) return null;
     return _poseFromBuffer(_buf);

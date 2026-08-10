@@ -10,6 +10,7 @@ import 'dart:ffi' hide Size;
 import 'dart:io' show Platform;
 import 'dart:typed_data' show Float64List;
 
+import 'package:ffi/ffi.dart' show malloc;
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -33,6 +34,8 @@ class MapPatina extends StatefulWidget {
     required this.apiKey,
     this.markerPoints,
     this.initialPose,
+    this.onTap,
+    this.onLongPress,
   });
 
   /// Tile cache directory -- resolved and owned by the host app.
@@ -52,6 +55,21 @@ class MapPatina extends StatefulWidget {
   /// [MapPatinaState._writeCamera]'s callers).
   final MapPose? initialPose;
 
+  /// Fires on pointer-up when the episode was single-pointer throughout,
+  /// stayed within [MapPatinaState._tapTravelPx] of the down position, and
+  /// lasted no longer than [MapPatinaState._tapDuration]. `localPosition` is
+  /// the DOWN position -- what the user aimed at. Never fires after
+  /// [onLongPress] has fired for the same episode. Detection only -- every
+  /// pointer event still forwards to `map_touch` unchanged.
+  final void Function(Offset localPosition)? onTap;
+
+  /// Fires once, at [MapPatinaState._longPressDuration], if the pointer is
+  /// still down and the episode has stayed within
+  /// [MapPatinaState._tapTravelPx] of the down position. `localPosition` is
+  /// the down position, same convention as [onTap]. Swallows the episode's
+  /// subsequent [onTap].
+  final void Function(Offset localPosition)? onLongPress;
+
   @override
   MapPatinaState createState() => MapPatinaState();
 }
@@ -59,6 +77,16 @@ class MapPatina extends StatefulWidget {
 /// Public so the host can reach [projections] via a `GlobalKey<MapPatinaState>`
 /// -- the widget itself takes no controller/callback param for this.
 class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
+  // Tap/long-press stillness gate: total pointer travel from the down
+  // position, logical px -- past this the episode is a drag, not a tap.
+  static const double _tapTravelPx = 8.0;
+  // Tap upper bound: a pointer-up later than this after down is a slow
+  // press, not a tap.
+  static const Duration _tapDuration = Duration(milliseconds: 300);
+  // Long-press fire delay: held this long, still within [_tapTravelPx],
+  // fires onLongPress and swallows the episode's tap.
+  static const Duration _longPressDuration = Duration(milliseconds: 500);
+
   late final MethodChannel _channel;
 
   // Ticker is disposed and created across sleep/wake cycles therefore
@@ -69,10 +97,21 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // path); any other wake path cancels it via _startTicker/_stopTicker.
   Timer? _wakeTimer;
 
-  // Engine handle as the raw address Kotlin sent; converted to a Pointer
-  // only at each ffi call edge (locked boundary style).
+  // Engine handle as the raw address Kotlin sent -- carried as this int
+  // end to end, MapBindings converts it to a Pointer only at the FFI call
+  // edge (locked boundary style).
   int? _enginePtr;
   int? _textureId;
+
+  // Tap/long-press episode state -- see _onPointerDown/_armLongPressTimer.
+  // _gesturePointerId null means no episode is in flight.
+  int? _gesturePointerId;
+  Offset? _gestureDownPosition;
+  Duration? _gestureDownTime;
+  double _gestureMaxTravel = 0.0;
+  bool _gestureCancelled = false;
+  bool _gestureLongPressFired = false;
+  Timer? _longPressTimer;
 
   int? _lastSentWidth;
   int? _lastSentHeight;
@@ -266,8 +305,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
 
   // A fresh engine (first init or after recreation) knows no tile source.
   // Non-Ok is a degraded map (no tiles), not a fatal error -- log and continue.
-  void _sendTileSource(int enginePtr) {
-    final engine = Pointer<Void>.fromAddress(enginePtr);
+  void _sendTileSource(int engine) {
     final status = MapBindings.instance.mapSetTileSource(
       engine,
       widget.cacheDir,
@@ -293,9 +331,8 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     double? pitch,
     required double durationS,
   }) {
-    final address = _enginePtr;
-    if (address == null) return;
-    final engine = Pointer<Void>.fromAddress(address);
+    final engine = _enginePtr;
+    if (engine == null) return;
     final status = MapBindings.instance.mapSetCamera(
       engine,
       lng: lng,
@@ -343,9 +380,8 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // No engine, no-op -- callers already guard on _enginePtr where that
   // distinction matters (matches _writeCamera).
   void _writeInsets(EdgeInsets insets) {
-    final address = _enginePtr;
-    if (address == null) return;
-    final engine = Pointer<Void>.fromAddress(address);
+    final engine = _enginePtr;
+    if (engine == null) return;
     final status = MapBindings.instance.mapSetInsets(
       engine,
       top: insets.top,
@@ -376,9 +412,8 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // No engine, no-op -- callers already guard on _enginePtr where that
   // distinction matters (matches _writeCamera/_writeInsets).
   void _writeStyle(MapStyle style) {
-    final address = _enginePtr;
-    if (address == null) return;
-    final engine = Pointer<Void>.fromAddress(address);
+    final engine = _enginePtr;
+    if (engine == null) return;
     final status = MapBindings.instance.mapSetStyle(engine, style.pack());
     if (status != MapStatus.ok) {
       debugPrint(
@@ -403,9 +438,8 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // No engine, no-op -- callers already guard on _enginePtr where that
   // distinction matters (matches _writeStyle).
   void _writeBaseColor(Color color) {
-    final address = _enginePtr;
-    if (address == null) return;
-    final engine = Pointer<Void>.fromAddress(address);
+    final engine = _enginePtr;
+    if (engine == null) return;
     final status = MapBindings.instance.mapSetBaseColor(engine, color);
     if (status != MapStatus.ok) {
       debugPrint(
@@ -434,9 +468,8 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // No engine, no-op -- callers already guard on _enginePtr where that
   // distinction matters (matches _writeStyle).
   void _writeTheme(MapTheme theme) {
-    final address = _enginePtr;
-    if (address == null) return;
-    final engine = Pointer<Void>.fromAddress(address);
+    final engine = _enginePtr;
+    if (engine == null) return;
     final status = MapBindings.instance.mapSetTheme(engine, theme);
     if (status != MapStatus.ok) {
       debugPrint(
@@ -459,9 +492,8 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // No engine, no-op -- callers already guard on _enginePtr where that
   // distinction matters (matches _writeStyle).
   void _writePatinaCells(List<PatinaCell> cells) {
-    final address = _enginePtr;
-    if (address == null) return;
-    final engine = Pointer<Void>.fromAddress(address);
+    final engine = _enginePtr;
+    if (engine == null) return;
     final status = MapBindings.instance.mapSetPatinaCells(engine, cells);
     if (status != MapStatus.ok) {
       debugPrint(
@@ -486,9 +518,8 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // No engine, no-op -- callers already guard on _enginePtr where that
   // distinction matters (matches _writeStyle).
   void _writeHulls(List<Hull> hulls) {
-    final address = _enginePtr;
-    if (address == null) return;
-    final engine = Pointer<Void>.fromAddress(address);
+    final engine = _enginePtr;
+    if (engine == null) return;
     final status = MapBindings.instance.mapSetHulls(engine, hulls);
     if (status != MapStatus.ok) {
       debugPrint(
@@ -512,9 +543,8 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // No engine, no-op -- callers already guard on _enginePtr where that
   // distinction matters (matches _writeStyle).
   void _writeHullStyles(List<HullStyle> styles) {
-    final address = _enginePtr;
-    if (address == null) return;
-    final engine = Pointer<Void>.fromAddress(address);
+    final engine = _enginePtr;
+    if (engine == null) return;
     final status = MapBindings.instance.mapSetHullStyles(engine, styles);
     if (status != MapStatus.ok) {
       debugPrint(
@@ -538,10 +568,44 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     if (_ticker == null) _startTicker();
   }
 
+  /// Unprojects [screenXy] (flat logical-px `[x0, y0, x1, y1, ...]`, same
+  /// unit as pointer events) to lng/lat degree pairs at the camera's
+  /// current pose, or null with no live engine -- mirrors [setCamera]'s
+  /// guard. Not a hot path (view-quad corners, tap-to-ground, pin
+  /// placement): mallocs native buffers per call, like [mapSetStyle].
+  Float64List? unprojectPoints(Float64List screenXy) {
+    final engine = _enginePtr;
+    if (engine == null) return null;
+    final count = screenXy.length ~/ 2;
+    if (count == 0) return Float64List(0);
+
+    final inBuf = malloc<Double>(count * 2);
+    final outBuf = malloc<Double>(count * 2);
+    try {
+      inBuf.asTypedList(count * 2).setAll(0, screenXy);
+      final status = MapBindings.instance.mapUnprojectPoints(
+        engine,
+        inBuf,
+        count,
+        outBuf,
+      );
+      if (status != MapStatus.ok) {
+        debugPrint(
+          'MapPatina: map_unproject_points failed: '
+          '${MapBindings.instance.lastError()}',
+        );
+        return null;
+      }
+      return Float64List.fromList(outBuf.asTypedList(count * 2));
+    } finally {
+      malloc.free(inBuf);
+      malloc.free(outBuf);
+    }
+  }
+
   void _onTick(Duration elapsed) {
-    final address = _enginePtr;
-    if (address == null) return;
-    final engine = Pointer<Void>.fromAddress(address);
+    final engine = _enginePtr;
+    if (engine == null) return;
     final status = MapBindings.instance.mapRender(engine);
     if (status >= 0) {
       _recreatePending = false;
@@ -590,7 +654,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // - iOS: its texture path (copyPixelBuffer) has no queue stage -- it
   //   samples latest-at-raster, so the slot just written (CURRENT tick) is
   //   the one that lines up.
-  void _projectMarkers(Pointer<Void> engine) {
+  void _projectMarkers(int engine) {
     final points = widget.markerPoints;
     if (points == null || points.isEmpty) {
       _resetFrameOutputs();
@@ -624,9 +688,8 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // sits directly above the Texture, no ancestor transform) -- matches the
   // camera's logical-native pass-through (locked; no dpr conversion here).
   void _sendTouch(int phase, PointerEvent event) {
-    final address = _enginePtr;
-    if (address == null) return; // no queueing while the engine is absent
-    final engine = Pointer<Void>.fromAddress(address);
+    final engine = _enginePtr;
+    if (engine == null) return; // no queueing while the engine is absent
     final status = MapBindings.instance.mapTouch(
       engine,
       event.pointer,
@@ -647,6 +710,36 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
       _startTicker();
     }
     _sendTouch(TouchPhase.down, event);
+
+    if (_gesturePointerId == null) {
+      // First pointer of a fresh episode: arm tap/long-press detection.
+      _gesturePointerId = event.pointer;
+      _gestureDownPosition = event.localPosition;
+      _gestureDownTime = event.timeStamp;
+      _gestureMaxTravel = 0.0;
+      _gestureCancelled = false;
+      _gestureLongPressFired = false;
+      _armLongPressTimer();
+    } else if (event.pointer != _gesturePointerId) {
+      // A second pointer touching down cancels both for the episode.
+      _cancelGesture();
+    }
+  }
+
+  void _armLongPressTimer() {
+    _longPressTimer?.cancel();
+    _longPressTimer = Timer(_longPressDuration, () {
+      final downPosition = _gestureDownPosition;
+      if (_gestureCancelled || downPosition == null) return;
+      _gestureLongPressFired = true;
+      widget.onLongPress?.call(downPosition);
+    });
+  }
+
+  void _cancelGesture() {
+    _gestureCancelled = true;
+    _longPressTimer?.cancel();
+    _longPressTimer = null;
   }
 
   void _onPointerMove(PointerMoveEvent event) {
@@ -656,12 +749,46 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
       _startTicker();
     }
     _sendTouch(TouchPhase.move, event);
+
+    final downPosition = _gestureDownPosition;
+    if (!_gestureCancelled &&
+        event.pointer == _gesturePointerId &&
+        downPosition != null) {
+      final travel = (event.localPosition - downPosition).distance;
+      if (travel > _gestureMaxTravel) _gestureMaxTravel = travel;
+      if (_gestureMaxTravel > _tapTravelPx) _cancelGesture();
+    }
   }
 
-  void _onPointerUp(PointerUpEvent event) => _sendTouch(TouchPhase.up, event);
+  void _onPointerUp(PointerUpEvent event) {
+    _sendTouch(TouchPhase.up, event);
 
-  void _onPointerCancel(PointerCancelEvent event) =>
-      _sendTouch(TouchPhase.cancel, event);
+    if (event.pointer != _gesturePointerId) return;
+    _longPressTimer?.cancel();
+    _longPressTimer = null;
+    final cancelled = _gestureCancelled;
+    final longPressFired = _gestureLongPressFired;
+    final downTime = _gestureDownTime;
+    final downPosition = _gestureDownPosition;
+    _gesturePointerId = null;
+    if (cancelled ||
+        longPressFired ||
+        downTime == null ||
+        downPosition == null) {
+      return;
+    }
+    if (event.timeStamp - downTime <= _tapDuration) {
+      widget.onTap?.call(downPosition);
+    }
+  }
+
+  void _onPointerCancel(PointerCancelEvent event) {
+    _sendTouch(TouchPhase.cancel, event);
+    if (event.pointer == _gesturePointerId) {
+      _cancelGesture();
+      _gesturePointerId = null;
+    }
+  }
 
   void _maybeSendSetSize(BuildContext context, Size logicalSize) {
     final dpr = MediaQuery.devicePixelRatioOf(context);
@@ -693,6 +820,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   @override
   void dispose() {
     _stopTicker();
+    _longPressTimer?.cancel();
     unawaited(_channel.invokeMethod('dispose'));
     _channel.setMethodCallHandler(null);
     _markerBuffers.dispose();

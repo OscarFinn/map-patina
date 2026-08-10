@@ -20,7 +20,7 @@ use core::ffi::c_char;
 
 use glam::DVec2;
 
-use map_core::camera::{Camera, Pose, Viewport, lng_lat_to_world};
+use map_core::camera::{Camera, Pose, Viewport, lng_lat_to_world, world_to_lng_lat};
 use map_core::ease::CameraAnimator;
 use map_core::inertia::Inertia;
 use map_core::input::TouchController;
@@ -490,6 +490,62 @@ pub unsafe extern "C" fn map_project_points(
     })
 }
 
+/// Batch-unprojects screen positions (logical px) to lng/lat pairs on the
+/// ground plane at the camera's current pose: view-quad corner pairs,
+/// tap-to-ground for the tap grammar, pin placement commit.
+///
+/// `screen_xy` and `lng_lat_out` are each `2*count` contiguous f64s, flat
+/// pairs: `[x0, y0, x1, y1, ...]` in, `[lng0, lat0, ...]` out, degrees. Every
+/// ray hits the ground plane by construction (pitch/FOV clamp keeps all rays
+/// under grazing), but goes through `Camera::screen_to_world_capped` so a
+/// near-horizon corner ray still can't unproject arbitrarily far.
+///
+/// # Safety
+/// `engine` must be null or a pointer previously returned by an init fn and
+/// not yet passed to `map_destroy`. `screen_xy` must be non-null and
+/// readable for `2*count` f64s; `lng_lat_out` must be non-null and writable
+/// for `2*count` f64s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn map_unproject_points(
+    engine: *mut MapEngine,
+    screen_xy: *const f64,
+    count: usize,
+    lng_lat_out: *mut f64,
+) -> i32 {
+    error::ffi_guard(|| {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return error::MapStatus::NullPointer.fail("map_unproject_points: null engine pointer");
+        };
+
+        if screen_xy.is_null() {
+            return MapStatus::InvalidArgument.fail("map_unproject_points: null screen_xy pointer");
+        }
+        if lng_lat_out.is_null() {
+            return MapStatus::InvalidArgument
+                .fail("map_unproject_points: null lng_lat_out pointer");
+        }
+        if count == 0 {
+            return MapStatus::Ok as i32;
+        }
+
+        // Safety: the caller contract in `# Safety` guarantees `2*count`
+        // contiguous, valid f64s behind each pointer.
+        let screen_in = unsafe { std::slice::from_raw_parts(screen_xy, count * 2) };
+        let out_slice = unsafe { std::slice::from_raw_parts_mut(lng_lat_out, count * 2) };
+
+        for i in 0..count {
+            let world = e
+                .camera
+                .screen_to_world_capped(screen_in[i * 2], screen_in[i * 2 + 1]);
+            let (lng, lat) = world_to_lng_lat(world);
+            out_slice[i * 2] = lng;
+            out_slice[i * 2 + 1] = lat;
+        }
+
+        MapStatus::Ok as i32
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::CStr;
@@ -569,6 +625,28 @@ mod tests {
             assert_eq!(
                 msg.to_str().unwrap(),
                 "map_project_points: null engine pointer"
+            );
+        }
+    }
+
+    #[test]
+    fn unproject_points_null_engine_fails() {
+        let screen_xy = [0.0_f64, 0.0];
+        let mut out = [0.0_f64; 2];
+        let status = unsafe {
+            map_unproject_points(
+                std::ptr::null_mut(),
+                screen_xy.as_ptr(),
+                1,
+                out.as_mut_ptr(),
+            )
+        };
+        assert_eq!(status, error::MapStatus::NullPointer as i32);
+        unsafe {
+            let msg = CStr::from_ptr(error::map_last_error());
+            assert_eq!(
+                msg.to_str().unwrap(),
+                "map_unproject_points: null engine pointer"
             );
         }
     }

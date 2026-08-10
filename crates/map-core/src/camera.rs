@@ -409,6 +409,16 @@ impl Camera {
         }
     }
 
+    /// `screen_to_world`, guarded by `ground_distance_cap` against the same
+    /// near/past-horizon blowup `visible_ground_quad` guards. The unproject
+    /// entry point for geometric FFI queries (tap-to-ground, corner pairs) —
+    /// unlike `screen_to_ground_pan`, whose `tanh` saturation is drag-feel
+    /// shaping, not a geometry guard.
+    pub fn screen_to_world_capped(&self, cx: f64, cy: f64) -> DVec2 {
+        let cap = self.ground_distance_cap();
+        self.screen_to_ground_capped(cx, cy, self.pose.centre, cap)
+    }
+
     /// Ground-plane quad the viewport covers: the four screen corners unprojected
     /// via `screen_to_ground_capped`. Order: NW, NE, SE, SW.
     /// `pub(crate)`: consumed by the tiles resident-set computation.
@@ -916,6 +926,52 @@ mod tests {
                 p.x.is_finite() && p.y.is_finite(),
                 "expected a finite guarded ground point, got {p:?}"
             );
+        }
+    }
+
+    #[test]
+    fn project_of_unproject_round_trips_through_lng_lat_across_pose_sweep() {
+        let (w, h) = (1000.0, 800.0);
+        // Corners + centre — the FFI's actual corner-pairs/tap-to-ground callers.
+        let screen_points = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h), (w / 2.0, h / 2.0)];
+
+        for pitch_deg in [0.0, 45.0, Camera::MAX_PITCH_DEG] {
+            for bearing_deg in [0.0_f64, 137.0] {
+                let mut cam = camera(
+                    Pose {
+                        centre: DVec2::new(0.5, 0.5),
+                        zoom: 15.0,
+                        bearing: 0.0,
+                        pitch: 0.0,
+                    },
+                    w,
+                    h,
+                );
+                set_pitch_deg(&mut cam, pitch_deg);
+                cam.rotate_by(bearing_deg.to_radians());
+
+                for (cx, cy) in screen_points {
+                    let world = cam.screen_to_world_capped(cx, cy);
+                    let (lng, lat) = world_to_lng_lat(world);
+                    let world_back = lng_lat_to_world(lng, lat);
+                    let screen = cam.world_to_screen(world_back).unwrap_or_else(|| {
+                        panic!(
+                            "pitch={pitch_deg} bearing={bearing_deg}: expected Some for \
+                             ({cx},{cy})"
+                        )
+                    });
+                    assert!(
+                        (screen.x - cx).abs() < 1e-6,
+                        "pitch={pitch_deg} bearing={bearing_deg}: x round-trip failed, \
+                         ({cx},{cy}) -> world {world:?} -> lnglat ({lng},{lat}) -> {screen:?}"
+                    );
+                    assert!(
+                        (screen.y - cy).abs() < 1e-6,
+                        "pitch={pitch_deg} bearing={bearing_deg}: y round-trip failed, \
+                         ({cx},{cy}) -> world {world:?} -> lnglat ({lng},{lat}) -> {screen:?}"
+                    );
+                }
+            }
         }
     }
 

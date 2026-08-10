@@ -14,3 +14,8 @@ dependencies:
 
 dev_dependencies:
   flutter_lints: ^5.0.0
+  # Only this package's own tests (dart/test/) use flutter_test --
+  # map_patina/testing.dart ships RecordingMapBindings alone, with no
+  # flutter_test import, so it stays out of the regular dependency set.
+  flutter_test:
+    sdk: flutter
