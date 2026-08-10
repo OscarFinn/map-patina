@@ -12,7 +12,7 @@ use wgpu::{
 
 use super::hull_ramp::HullStyleEntry;
 use super::strength_field::STRENGTH_FORMAT;
-use crate::camera::{Camera, world_units_per_metre, world_y_to_lat};
+use crate::camera::Camera;
 
 /// One hull: a convex boundary ring (normalized-mercator world coords, >= 3
 /// points, CONVEX — FFI validated) plus a fractional ring count and a
@@ -50,9 +50,6 @@ pub(super) struct HullMesh {
 /// `Hull::rings` quantisation step: bakes to 1/32-ring increments (~8 rings
 /// max before `rings_q` saturates at 255/255).
 const RINGS_QUANT: f32 = 32.0;
-
-/// Edge-strip depth before the per-hull inradius clamp, ground metres.
-const BAND_DEPTH_M: f64 = 200.0;
 
 /// Centroid of every ring point across `hulls` — the shared f64 anchor a
 /// hull set's mesh is built relative to. `DVec2::ZERO` for an empty set
@@ -133,16 +130,16 @@ fn approx_inradius(ring: &[[f64; 2]], normals: &[DVec2], centroid: DVec2) -> f64
         .fold(f64::INFINITY, f64::min)
 }
 
-/// Edge-strip depth for `ring`: `band_depth_world` clamped to 0.4x the
-/// approximate inradius, so a thin sliver's inset can never cross itself.
-fn strip_depth(
-    ring: &[[f64; 2]],
-    normals: &[DVec2],
-    centroid: DVec2,
-    band_depth_world: f64,
-) -> f64 {
+/// Fraction of a hull's inradius its edge strip occupies — by eye against a
+/// 0.4 reading rim-heavy.
+const STRIP_INRADIUS_FRAC: f64 = 0.350;
+
+/// Edge-strip depth for `ring`: purely proportional to its own approximate
+/// inradius, so every hull's strip (and everything drawn within it — fade,
+/// rings, border) scales with the hull's size.
+fn strip_depth(ring: &[[f64; 2]], normals: &[DVec2], centroid: DVec2) -> f64 {
     let inradius = approx_inradius(ring, normals, centroid);
-    band_depth_world.min(0.4 * inradius)
+    STRIP_INRADIUS_FRAC * inradius
 }
 
 /// Threshold below which two adjacent edge directions count as parallel
@@ -198,8 +195,7 @@ fn build_vertices_indices(hulls: &[Hull], anchor: DVec2) -> (Vec<HullVertex>, Ve
 
         let centroid = ring_centroid(&ring);
         let normals = edge_inward_normals(&ring);
-        let band_depth_world = BAND_DEPTH_M * world_units_per_metre(world_y_to_lat(centroid.y));
-        let d = strip_depth(&ring, &normals, centroid, band_depth_world);
+        let d = strip_depth(&ring, &normals, centroid);
         let inset = inset_ring(&ring, &normals, d);
 
         let rings_q = (hull.rings * RINGS_QUANT).round().clamp(0.0, 255.0) / 255.0;
@@ -424,19 +420,18 @@ mod tests {
     }
 
     #[test]
-    fn thin_hull_clamp_engages() {
+    fn strip_depth_is_a_quarter_of_inradius() {
         // 700 x 60 sliver: inradius from the centroid to the long edges is
-        // 30, clamped strip depth 0.4*30=12, well under an 80-unit naive
-        // band depth.
+        // 30, so the strip depth is a plain 0.25*30=7.5 regardless of the
+        // hull's overall size.
         let ring = vec![[0.0, 0.0], [700.0, 0.0], [700.0, 60.0], [0.0, 60.0]];
         let centroid = ring_centroid(&ring);
         let normals = edge_inward_normals(&ring);
-        let band_depth = 80.0;
 
-        let d = strip_depth(&ring, &normals, centroid, band_depth);
+        let d = strip_depth(&ring, &normals, centroid);
 
-        assert!(d < band_depth, "clamp should engage: d={d}");
-        assert!((d - 12.0).abs() < 1e-9);
+        assert!((d - 7.5).abs() < 1e-9);
+        assert!(d < 30.0, "strip never reaches the inradius: d={d}");
     }
 
     #[test]
