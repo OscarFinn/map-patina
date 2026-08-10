@@ -248,8 +248,8 @@ struct BandOverlayImmediate {
 /// Deleted alongside the mesh path in step 1b (sdf-hull-field-plan.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 enum HullPass {
-    #[default]
     Mesh,
+    #[default]
     Sdf,
 }
 
