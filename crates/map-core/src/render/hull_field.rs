@@ -130,16 +130,37 @@ fn approx_inradius(ring: &[[f64; 2]], normals: &[DVec2], centroid: DVec2) -> f64
         .fold(f64::INFINITY, f64::min)
 }
 
-/// Fraction of a hull's inradius its edge strip occupies — by eye against a
-/// 0.4 reading rim-heavy.
-const STRIP_INRADIUS_FRAC: f64 = 0.350;
+/// Longest pairwise vertex distance in `ring` — the hull's visual size (its
+/// long dimension), unlike inradius which measures the thin one.
+fn max_extent(ring: &[[f64; 2]]) -> f64 {
+    let mut max = 0.0f64;
+    for i in 0..ring.len() {
+        let a = DVec2::new(ring[i][0], ring[i][1]);
+        for &[x, y] in &ring[i + 1..] {
+            max = max.max(a.distance(DVec2::new(x, y)));
+        }
+    }
+    max
+}
 
-/// Edge-strip depth for `ring`: purely proportional to its own approximate
-/// inradius, so every hull's strip (and everything drawn within it — fade,
-/// rings, border) scales with the hull's size.
+/// Fraction of a hull's longest extent its edge strip occupies at rest — by
+/// eye; extent ~= 2x inradius on roundish hulls, so this starts near the
+/// old 0.25x-inradius look there.
+const STRIP_EXTENT_FRAC: f64 = 0.25;
+
+/// Edge-strip depth for `ring`: proportional to its longest extent (so a
+/// long thin sliver gets a strip sized off its visible length, not its thin
+/// cross-section), clamped to the full inradius. `inset_ring` intersects
+/// each vertex's adjacent offset edges, which stays a valid (non-inverted)
+/// convex ring for any offset up to the ring's true inradius; centroid-based
+/// `approx_inradius` never exceeds that (centroid is one candidate point
+/// among the sup the true inradius takes over), so clamping there is always
+/// safe. At the clamp a thin hull's strip fills its whole cross-section —
+/// gradient rim-to-rim, interior fan collapsed.
 fn strip_depth(ring: &[[f64; 2]], normals: &[DVec2], centroid: DVec2) -> f64 {
+    let extent = max_extent(ring);
     let inradius = approx_inradius(ring, normals, centroid);
-    STRIP_INRADIUS_FRAC * inradius
+    (STRIP_EXTENT_FRAC * extent).min(inradius)
 }
 
 /// Threshold below which two adjacent edge directions count as parallel
@@ -420,18 +441,55 @@ mod tests {
     }
 
     #[test]
-    fn strip_depth_is_a_quarter_of_inradius() {
-        // 700 x 60 sliver: inradius from the centroid to the long edges is
-        // 30, so the strip depth is a plain 0.25*30=7.5 regardless of the
-        // hull's overall size.
-        let ring = vec![[0.0, 0.0], [700.0, 0.0], [700.0, 60.0], [0.0, 60.0]];
+    fn strip_depth_is_extent_frac_of_extent_when_clamp_idle() {
+        // 10x10 square: diagonal extent 10*sqrt(2) (~14.14) keeps
+        // 0.125*extent (~1.77) well under the 5.0 inradius, so the extent
+        // term governs and the clamp stays idle.
+        let ring = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
         let centroid = ring_centroid(&ring);
         let normals = edge_inward_normals(&ring);
 
         let d = strip_depth(&ring, &normals, centroid);
 
-        assert!((d - 7.5).abs() < 1e-9);
-        assert!(d < 30.0, "strip never reaches the inradius: d={d}");
+        let extent = 10.0 * std::f64::consts::SQRT_2;
+        assert!((d - STRIP_EXTENT_FRAC * extent).abs() < 1e-9);
+        assert!(
+            d < approx_inradius(&ring, &normals, centroid),
+            "clamp stays idle: d={d}"
+        );
+    }
+
+    #[test]
+    fn sliver_hull_clamps_strip_depth_to_the_inradius_with_a_valid_mesh() {
+        // 700 x 60 sliver: extent-based depth (0.125 * ~702.57 =~ 87.8)
+        // overshoots the ring's own cross-section, so the clamp at the full
+        // inradius (30, the centroid's distance to the long edges) engages
+        // — the strip fills the hull rim-to-rim.
+        let ring = vec![[0.0, 0.0], [700.0, 0.0], [700.0, 60.0], [0.0, 60.0]];
+        let centroid = ring_centroid(&ring);
+        let normals = edge_inward_normals(&ring);
+        let inradius = approx_inradius(&ring, &normals, centroid);
+
+        let d = strip_depth(&ring, &normals, centroid);
+
+        assert!((d - inradius).abs() < 1e-9, "clamp engages: d={d}");
+        assert!((d - 30.0).abs() < 1e-9);
+
+        let hull = Hull {
+            ring,
+            rings: 1.0,
+            style: 0,
+        };
+        let (vertices, indices) = build_vertices_indices(&[hull], DVec2::ZERO);
+
+        assert_eq!(vertices.len(), 8, "4 outer + 4 inset");
+        assert_eq!(indices.len(), 30, "strip 4*6=24 + fan 3*(4-2)=6");
+        assert!(
+            vertices
+                .iter()
+                .all(|v| v.pos[0].is_finite() && v.pos[1].is_finite()),
+            "collapsed inset vertices stay finite, not NaN: {vertices:?}"
+        );
     }
 
     #[test]
