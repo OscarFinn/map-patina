@@ -43,39 +43,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     let d = texel.g; // 0 at hull edge -> 1 at strip depth.
     if d > 0.0 {
         let style = textureLoad(hull_styles, vec2<i32>(i32(round(texel.a * 255.0)), 0), 0);
-        let hull_col = style.rgb;
-        let master = style.a;
-
-        // 1: edge glow, fading hull_col back to the base map inward.
-        color = mix(color, hull_col, master * GLOW_STRENGTH * pow(1.0 - d, GLOW_FALLOFF));
-
-        // 2: subtle rings at fixed pitch/duty, one band per whole ring plus
-        // a partial band for the fractional remainder.
-        let r = texel.b * 255.0 / 32.0;
-        let fw = fwidth(d);
-        let duty_half = RING_DUTY * RING_PITCH * 0.5;
-        var mask = 0.0;
-        let full = floor(r);
-        for (var k: u32 = 1u; k <= 8u; k = k + 1u) {
-            if f32(k) > full {
-                break;
-            }
-            let c_k = (f32(k) - 0.5) * RING_PITCH;
-            let ring = 1.0 - smoothstep(duty_half - fw, duty_half + fw, abs(d - c_k));
-            mask = max(mask, ring);
-        }
-        let frac = fract(r);
-        if frac > 0.0 {
-            let c_k = (full + 0.5) * RING_PITCH;
-            let centre = mix(1.0, c_k, frac);
-            let ring = 1.0 - smoothstep(duty_half - fw, duty_half + fw, abs(d - centre));
-            mask = max(mask, ring);
-        }
-        color = mix(color, hull_col, mask * RING_ALPHA * master);
-
-        // 3: crisp border on top.
-        let border = 1.0 - smoothstep(BORDER_W - fw, BORDER_W + fw, d);
-        color = mix(color, hull_col, border * BORDER_ALPHA * master);
+        let sample = HullSample(d, texel.b * 255.0 / 32.0, style.rgb, style.a);
+        color = effect_glow(color, sample);
+        color = effect_rings(color, sample);
+        color = effect_border(color, sample);
     }
 
     return vec4f(color, 1.0);
