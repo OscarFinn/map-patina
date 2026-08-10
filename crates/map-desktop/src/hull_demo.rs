@@ -1,8 +1,9 @@
 //! Harness-only synthetic hulls: a handful of fixed shapes around the camera
 //! centre, cycled by the `H` keybind (`app.rs`) via `Engine::set_hulls`
 //! directly — no FFI involved, this never crosses the boundary the app does.
-//! Also installs a demo style table (`Engine::set_hull_styles`), standing in
-//! for the app's own colour-by-size policy.
+//! Also installs a demo style table (`Engine::set_hull_styles`) — every
+//! entry shows the same full edge->interior gradient, varying only
+//! curve/span; colour-by-style is an app policy, not this harness's.
 
 use glam::DVec2;
 
@@ -28,14 +29,14 @@ const PAIR_RADIUS_M: f64 = 200.0;
 const PAIR_OFFSET_M: f64 = 150.0;
 const PAIR_RINGS: f32 = 2.0;
 
-/// Demo style ramp's small-hull edge endpoint, sRGB `#RRGGBB` — mirrors the
-/// composed look's own size-driven colour (settled by eye alongside it).
-const RAMP_LOW: &str = "#b52351";
-/// Demo style ramp's large-hull edge endpoint, sRGB `#RRGGBB` — also every
-/// entry's interior wash colour (`INTERIOR_ALPHA`), so every hull's
-/// gradient fades from its own edge colour into one shared interior.
-const RAMP_HIGH: &str = "#15ea8e";
-/// Demo ramp's entry count: one style-table slot per whole ring, 0-7.
+/// Entries 0-7's shared edge colour, sRGB `#RRGGBB` — every hull shows the
+/// same edge->interior gradient; colour-by-style is an app concern, not
+/// this harness's.
+const GRADIENT_EDGE_HEX: &str = "#570b24";
+/// Entries 0-7's shared interior colour, sRGB `#RRGGBB` (`INTERIOR_ALPHA`).
+const GRADIENT_INTERIOR_HEX: &str = "#29ab93";
+/// Demo style table's entry count: one slot per whole ring, 0-7 — entries
+/// differ only by curve/span, not colour.
 const RAMP_ENTRIES: usize = 8;
 /// Entries 0-7's shared interior alpha — visible but translucent, so the
 /// wash reads as a fade rather than a flat fill.
@@ -57,7 +58,8 @@ const GHOST_EDGE_ALPHA: u8 = 140;
 const GHOST_INDEX: u8 = RAMP_ENTRIES as u8;
 
 /// Maps a hull's fractional ring count to its demo style-table index: one
-/// ramp entry per whole ring, clamped to the ramp's range.
+/// entry per whole ring, clamped to the table's range — selects a
+/// curve/span variant now, not a colour (see `demo_styles`).
 fn style_for_rings(rings: f32) -> u8 {
     rings.clamp(0.0, (RAMP_ENTRIES - 1) as f32) as u8
 }
@@ -81,39 +83,31 @@ fn parse_hex_rgb(hex: &str) -> [u8; 3] {
     [byte(0), byte(2), byte(4)]
 }
 
-/// Linearly interpolates two sRGB-encoded byte channels in byte space —
-/// good enough for a two-hue demo spread; the real OKLCH gradient work
-/// happens in the engine bake.
-fn lerp_byte(a: u8, b: u8, t: f32) -> u8 {
-    (a as f32 + (b as f32 - a as f32) * t).round() as u8
-}
-
-/// Builds the demo style table: entries 0-7 keep the `RAMP_LOW` ->
-/// `RAMP_HIGH` edge ramp (opaque), each fading into a shared `RAMP_HIGH`
-/// interior wash (`INTERIOR_ALPHA`) — a visible two-colour gradient, the
-/// spread lerped directly in sRGB byte space (a demo shortcut; the real
-/// OKLCH gradient work happens in the engine bake), curve 0 except
-/// `POW_CURVE_ENTRY` (curve 1: Regular's style 2 vs Sliver's style 1 becomes
-/// a linear-vs-pow curve comparison on screen); full gradient span except
-/// `SPAN_ENTRY` (shortened, so Sliver's style 1 also shows the span cutoff);
-/// entry 8 the ghost grey, unchanged opacity-only fade to alpha 0. Installed
-/// once per `Off` -> non-`Off` transition (`cycle`), so the committed
-/// default table isn't the only thing ever on screen.
+/// Builds the demo style table: entries 0-7 all show one full
+/// `GRADIENT_EDGE_HEX` -> `GRADIENT_INTERIOR_HEX` gradient (edge opaque,
+/// interior at `INTERIOR_ALPHA`) — colour-by-style is an app concern, not
+/// this harness's, so every entry shares it; entries differ only by
+/// curve/span: curve 0 (linear) except `POW_CURVE_ENTRY` (curve 1, pow
+/// ease-out — Regular's style 2 vs Sliver's style 1 becomes a
+/// linear-vs-pow comparison on screen), full gradient span except
+/// `SPAN_ENTRY` (shortened, so Sliver's style 1 also shows the span
+/// cutoff); entry 8 the ghost grey, unchanged opacity-only fade to alpha 0.
+/// Installed once per `Off` -> non-`Off` transition (`cycle`), so the
+/// committed default table isn't the only thing ever on screen.
 fn demo_styles() -> Vec<HullStyleEntry> {
-    let ramp_low = parse_hex_rgb(RAMP_LOW);
-    let ramp_high = parse_hex_rgb(RAMP_HIGH);
+    let edge_rgb = parse_hex_rgb(GRADIENT_EDGE_HEX);
+    let interior_rgb = parse_hex_rgb(GRADIENT_INTERIOR_HEX);
     let mut styles: Vec<HullStyleEntry> = (0..RAMP_ENTRIES)
         .map(|i| {
-            let t = i as f32 / (RAMP_ENTRIES - 1) as f32;
-            let edge_rgb = [
-                lerp_byte(ramp_low[0], ramp_high[0], t),
-                lerp_byte(ramp_low[1], ramp_high[1], t),
-                lerp_byte(ramp_low[2], ramp_high[2], t),
-            ];
             let curve = if i == POW_CURVE_ENTRY { 1 } else { 0 };
             let entry = HullStyleEntry::new(
                 [edge_rgb[0], edge_rgb[1], edge_rgb[2], 255],
-                [ramp_high[0], ramp_high[1], ramp_high[2], INTERIOR_ALPHA],
+                [
+                    interior_rgb[0],
+                    interior_rgb[1],
+                    interior_rgb[2],
+                    INTERIOR_ALPHA,
+                ],
                 curve,
             );
             if i == SPAN_ENTRY {
