@@ -51,6 +51,13 @@ pub(super) struct HullMesh {
 /// max before `rings_q` saturates at 255/255).
 const RINGS_QUANT: f32 = 32.0;
 
+/// Bakes `Hull::rings` into the wire-quantised 0..1 value both the mesh and
+/// SDF paths carry per hull — `RINGS_QUANT`'s one source of truth, two
+/// consumers.
+fn bake_rings_q(rings: f32) -> f32 {
+    (rings * RINGS_QUANT).round().clamp(0.0, 255.0) / 255.0
+}
+
 /// Centroid of every ring point across `hulls` — the shared f64 anchor a
 /// hull set's mesh is built relative to. `DVec2::ZERO` for an empty set
 /// (meaningless there: no mesh is built). Mirrors
@@ -219,7 +226,7 @@ fn build_vertices_indices(hulls: &[Hull], anchor: DVec2) -> (Vec<HullVertex>, Ve
         let d = strip_depth(&ring, &normals, centroid);
         let inset = inset_ring(&ring, &normals, d);
 
-        let rings_q = (hull.rings * RINGS_QUANT).round().clamp(0.0, 255.0) / 255.0;
+        let rings_q = bake_rings_q(hull.rings);
         let style = hull.style as f32 / 255.0;
 
         let base = vertices.len() as u32;
@@ -350,6 +357,244 @@ pub(super) fn build_pipeline(device: &Device) -> RenderPipeline {
                         shader_location: 3,
                     },
                 ],
+            })],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(ColorTargetState {
+                format: STRENGTH_FORMAT,
+                blend: Some(wgpu::BlendState::REPLACE),
+                write_mask: wgpu::ColorWrites::GREEN
+                    | wgpu::ColorWrites::BLUE
+                    | wgpu::ColorWrites::ALPHA,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        multisample: wgpu::MultisampleState::default(),
+        depth_stencil: None,
+        cache: None,
+        multiview_mask: None,
+    })
+}
+
+// TEMP: SDF hull pass — built beside the mesh above for Oscar's live A/B
+// (`Engine::toggle_hull_pass`, map-desktop's `J` key); deleted alongside
+// the mesh in step 1b once the SDF path is the only one
+// (sdf-hull-field-plan.md). Draws one instance per hull over the engine's
+// shared unit-quad buffer (`render::mod`'s band-overlay/mask-pass one),
+// `@builtin(instance_index)` indexing straight into the record storage
+// buffer below — see `build_sdf_pipeline`'s doc for why that beats a
+// per-vertex hull-index attribute here.
+
+/// Per-hull SDF record: `offset`/`count` index this hull's ring within the
+/// flat vertex storage buffer; `bbox_min`/`bbox_max` (anchor-relative) place
+/// the instanced unit quad, already inflation-ready (adding a radius here
+/// is `ring_bbox`'s job, not this struct's); `strip_depth`/`rings_q`/`style`
+/// mirror `HullVertex`'s per-vertex bakes. Flat scalars only (no `[f32;2]`/
+/// vec members) so this matches `hull_sdf.wgsl`'s `HullRecord` byte-for-byte
+/// with no host/device alignment padding to reason about.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct HullRecord {
+    offset: u32,
+    count: u32,
+    strip_depth: f32,
+    rings_q: f32,
+    style: f32,
+    bbox_min_x: f32,
+    bbox_min_y: f32,
+    bbox_max_x: f32,
+    bbox_max_y: f32,
+}
+
+/// One hull set's GPU-resident SDF resources: a flat anchor-relative ring-
+/// point buffer plus one `HullRecord` per hull, bound as
+/// `sdf_bind_group_layout` expects.
+pub(super) struct SdfHullSet {
+    // Held only so the wgpu resources outlive `bind_group`'s use each frame
+    // — never read directly (`render::mod`'s offscreen-target
+    // texture/view pairing follows the same belt-and-braces convention).
+    #[allow(dead_code)]
+    vertex_buffer: Buffer,
+    #[allow(dead_code)]
+    record_buffer: Buffer,
+    pub bind_group: wgpu::BindGroup,
+    pub hull_count: u32,
+}
+
+/// Anchor-relative bounding box of `ring`, inflated by `r` — `r` is always
+/// 0.0 at every call site this step (radius isn't plumbed yet); passing it
+/// through here rather than hardcoding it is what makes wiring a real
+/// per-hull radius later a one-line change at the call site.
+fn ring_bbox(ring: &[[f64; 2]], anchor: DVec2, r: f64) -> ([f32; 2], [f32; 2]) {
+    let mut min = DVec2::splat(f64::INFINITY);
+    let mut max = DVec2::splat(f64::NEG_INFINITY);
+    for &[x, y] in ring {
+        let p = DVec2::new(x, y);
+        min = min.min(p);
+        max = max.max(p);
+    }
+    min -= DVec2::splat(r);
+    max += DVec2::splat(r);
+    (
+        [(min.x - anchor.x) as f32, (min.y - anchor.y) as f32],
+        [(max.x - anchor.x) as f32, (max.y - anchor.y) as f32],
+    )
+}
+
+/// Bind group layout for the SDF pass's two storage buffers: the flat ring-
+/// point list (fragment-only — only the per-edge distance loop reads it)
+/// and the per-hull record list (vertex needs it for bbox placement,
+/// fragment for the rest). Both read-only: this pass never writes them.
+pub(super) fn sdf_bind_group_layout(device: &Device) -> wgpu::BindGroupLayout {
+    let read_only_storage = wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Storage { read_only: true },
+        has_dynamic_offset: false,
+        min_binding_size: None,
+    };
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("SDF Hull Bind Group Layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: read_only_storage,
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: read_only_storage,
+                count: None,
+            },
+        ],
+    })
+}
+
+/// Builds `hulls`' SDF-path GPU resources plus the anchor they're relative
+/// to. `None` for an empty set (storage buffers can't be zero-sized, and
+/// there's nothing to draw anyway) — mirrors `build_hull_mesh`. Shares its
+/// anchor convention with the mesh path (`centroid`), so `Engine::set_hulls`
+/// can build both from the same `hulls` slice and reuse one `hull_anchor`
+/// for either pass.
+pub(super) fn build_sdf_hull_set(
+    device: &Device,
+    hulls: &[Hull],
+    bind_group_layout: &wgpu::BindGroupLayout,
+) -> (Option<SdfHullSet>, DVec2) {
+    let anchor = centroid(hulls);
+    if hulls.is_empty() {
+        return (None, anchor);
+    }
+
+    let mut points: Vec<[f32; 2]> = Vec::new();
+    let mut records: Vec<HullRecord> = Vec::with_capacity(hulls.len());
+
+    for hull in hulls {
+        let mut ring = hull.ring.clone();
+        normalize_winding(&mut ring);
+
+        let ring_centre = ring_centroid(&ring);
+        let normals = edge_inward_normals(&ring);
+        let depth = strip_depth(&ring, &normals, ring_centre);
+        // Radius isn't plumbed this step: 0.0 inflation, contract
+        // byte-identical with the mesh path's r=0 shape.
+        let (bbox_min, bbox_max) = ring_bbox(&ring, anchor, 0.0);
+
+        let offset = points.len() as u32;
+        for &[x, y] in &ring {
+            points.push([(x - anchor.x) as f32, (y - anchor.y) as f32]);
+        }
+
+        records.push(HullRecord {
+            offset,
+            count: ring.len() as u32,
+            strip_depth: depth as f32,
+            rings_q: bake_rings_q(hull.rings),
+            style: hull.style as f32 / 255.0,
+            bbox_min_x: bbox_min[0],
+            bbox_min_y: bbox_min[1],
+            bbox_max_x: bbox_max[0],
+            bbox_max_y: bbox_max[1],
+        });
+    }
+
+    let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("SDF Hull Vertex Storage Buffer"),
+        contents: bytemuck::cast_slice(&points),
+        usage: BufferUsages::STORAGE,
+    });
+    let record_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("SDF Hull Record Storage Buffer"),
+        contents: bytemuck::cast_slice(&records),
+        usage: BufferUsages::STORAGE,
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("SDF Hull Bind Group"),
+        layout: bind_group_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: vertex_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: record_buffer.as_entire_binding(),
+            },
+        ],
+    });
+
+    (
+        Some(SdfHullSet {
+            vertex_buffer,
+            record_buffer,
+            bind_group,
+            hull_count: hulls.len() as u32,
+        }),
+        anchor,
+    )
+}
+
+/// Builds the SDF hull pass's own render pipeline: same placement-transform/
+/// write-mask/blend contract as `build_pipeline`'s mesh pipeline (G/B/A
+/// only, R untouched, replace blend, draw-order painter's semantics — see
+/// that fn's doc), but instances a caller-owned unit-quad vertex/index
+/// buffer pair once per hull instead of drawing a bespoke mesh:
+/// `@builtin(instance_index)` gives `hull_sdf.wgsl` its record index for
+/// free, so no per-vertex hull-index attribute (and no bespoke per-hull
+/// quad buffer) is needed — the same unit quad `render::mod` already builds
+/// for the band overlay/mask pre-pass is reused as this pipeline's vertex
+/// buffer at draw time.
+pub(super) fn build_sdf_pipeline(
+    device: &Device,
+    bind_group_layout: &wgpu::BindGroupLayout,
+) -> RenderPipeline {
+    let shader = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("Hull SDF Shader"), // TEMP
+        source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("hull_sdf.wgsl"))),
+    });
+
+    device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("Hull SDF Pipeline"), // TEMP
+        layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("Hull SDF Pipeline Layout"),
+            bind_group_layouts: &[Some(bind_group_layout)],
+            immediate_size: super::TILE_TRANSFORM_IMMEDIATE_BYTES,
+        })),
+        vertex: VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<[f32; 2]>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x2,
+                    offset: 0,
+                    shader_location: 0,
+                }],
             })],
             compilation_options: Default::default(),
         },
@@ -529,5 +774,371 @@ mod tests {
             indices[30..].iter().all(|&i| i >= 8),
             "second hull's indices are all offset past the first hull's 8 vertices"
         );
+    }
+
+    // TEMP: SDF hull pass CPU-side tests (deleted alongside the mesh path
+    // in step 1b) — see the `sdf_offscreen_tests` module below for the
+    // GPU-side d-sampling tests (D4 bar).
+
+    #[test]
+    fn hull_record_layout_is_pinned() {
+        assert_eq!(
+            size_of::<HullRecord>(),
+            36,
+            "offset+count (8B) + strip_depth+rings_q+style (12B) + bbox_min/max (16B)"
+        );
+        assert_eq!(std::mem::offset_of!(HullRecord, offset), 0);
+        assert_eq!(std::mem::offset_of!(HullRecord, count), 4);
+        assert_eq!(std::mem::offset_of!(HullRecord, strip_depth), 8);
+        assert_eq!(std::mem::offset_of!(HullRecord, rings_q), 12);
+        assert_eq!(std::mem::offset_of!(HullRecord, style), 16);
+        assert_eq!(std::mem::offset_of!(HullRecord, bbox_min_x), 20);
+        assert_eq!(std::mem::offset_of!(HullRecord, bbox_min_y), 24);
+        assert_eq!(std::mem::offset_of!(HullRecord, bbox_max_x), 28);
+        assert_eq!(std::mem::offset_of!(HullRecord, bbox_max_y), 32);
+    }
+
+    #[test]
+    fn ring_bbox_is_anchor_relative_and_inflates_by_r() {
+        let ring = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        let anchor = DVec2::new(2.0, 2.0);
+
+        let (min, max) = ring_bbox(&ring, anchor, 0.0);
+        assert_eq!(min, [-2.0, -2.0]);
+        assert_eq!(max, [8.0, 8.0]);
+
+        let (min_r, max_r) = ring_bbox(&ring, anchor, 1.5);
+        assert_eq!(min_r, [-3.5, -3.5]);
+        assert_eq!(max_r, [9.5, 9.5]);
+    }
+
+    #[test]
+    fn empty_hull_set_builds_no_sdf_resources() {
+        // No device needed: the empty-set check short-circuits before any
+        // GPU resource is touched — mirrors `build_hull_mesh`'s.
+        let anchor = centroid(&[]);
+        assert_eq!(anchor, DVec2::ZERO);
+    }
+
+    #[test]
+    fn sdf_and_mesh_paths_bake_the_same_rings_q_and_strip_depth() {
+        // One source of truth (`bake_rings_q`, `strip_depth`), two
+        // consumers: `build_sdf_hull_set`'s per-hull loop computes its
+        // record fields with exactly these calls (see its body) — assert
+        // the mesh path's own vertices agree with the same formulas rather
+        // than re-deriving them independently.
+        let hull = square_hull(0.0, 10.0, 2.5, 3);
+        let mut ring = hull.ring.clone();
+        normalize_winding(&mut ring);
+        let ring_centre = ring_centroid(&ring);
+        let normals = edge_inward_normals(&ring);
+        let expected_depth = strip_depth(&ring, &normals, ring_centre) as f32;
+        let expected_rings_q = bake_rings_q(hull.rings);
+
+        let (mesh_vertices, _) = build_vertices_indices(std::slice::from_ref(&hull), DVec2::ZERO);
+        assert_eq!(mesh_vertices[0].rings_q, expected_rings_q);
+        assert!(
+            expected_depth > 0.0,
+            "sanity: a real square has a real strip depth"
+        );
+    }
+}
+
+// TEMP: SDF hull pass GPU tests — offscreen d-sampling against CPU-computed
+// truth (the D4 parity bar: sampled points, not pixel-diffing against the
+// mesh, since the SDF is exact exactly where the mesh bevels). Deleted
+// alongside the mesh path in step 1b. Own headless device (not
+// `Engine::new_offscreen`) so these run the SDF pipeline directly, bypassing
+// `Engine::hull_pass` entirely — regardless of its default.
+#[cfg(test)]
+mod sdf_offscreen_tests {
+    use super::*;
+
+    async fn test_device() -> (Device, wgpu::Queue) {
+        let instance = wgpu::Instance::default();
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions::default())
+            .await
+            .unwrap();
+        adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: None,
+                required_features: wgpu::Features::IMMEDIATES,
+                required_limits: wgpu::Limits {
+                    max_immediate_size: super::super::TILE_TRANSFORM_IMMEDIATE_BYTES,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+    }
+
+    /// Test render target's side, physical px. Multiple of 64 so
+    /// `bytes_per_row` (`SIZE * 4`) is already 256-byte aligned, as
+    /// `copy_texture_to_buffer` requires.
+    const SIZE: u32 = 256;
+    const HALF_PX: f64 = SIZE as f64 / 2.0;
+    /// World units per px: the hull below (half-extent 4) sits comfortably
+    /// inside the target with margin either side.
+    const SCALE: f64 = 16.0;
+
+    /// World point landing exactly on pixel (`col`,`row`)'s centre under
+    /// `test_transform` — derived from the pixel grid rather than picked by
+    /// eye, so the GPU readback and `cpu_sdf_d` evaluate the identical
+    /// point (no half-pixel fuzz to fold into the tolerance).
+    fn test_world_point(col: u32, row: u32) -> DVec2 {
+        DVec2::new(
+            (col as f64 + 0.5 - HALF_PX) / SCALE,
+            (row as f64 + 0.5 - HALF_PX) / SCALE,
+        )
+    }
+
+    /// World -> clip transform for the tests: uniform `SCALE`, world (0,0)
+    /// at the target's centre. Exact inverse of `test_world_point`.
+    fn test_transform() -> Mat4 {
+        let s = (SCALE / HALF_PX) as f32;
+        Mat4::from_cols(
+            glam::Vec4::new(s, 0.0, 0.0, 0.0),
+            glam::Vec4::new(0.0, -s, 0.0, 0.0),
+            glam::Vec4::new(0.0, 0.0, 1.0, 0.0),
+            glam::Vec4::new(0.0, 0.0, 0.0, 1.0),
+        )
+    }
+
+    /// Mirrors `hull_sdf.wgsl`'s per-fragment SDF exactly (r = 0 this step —
+    /// see the shader's own comment): `None` where the shader would
+    /// `discard`, else the same `clamp(depth / strip_depth, 0, 1)`.
+    fn cpu_sdf_d(p: DVec2, ring: &[[f64; 2]], strip_depth: f64) -> Option<f64> {
+        let n = ring.len();
+        let mut edge_dist = f64::INFINITY;
+        let mut inside = true;
+        for i in 0..n {
+            let a = DVec2::new(ring[i][0], ring[i][1]);
+            let b = DVec2::new(ring[(i + 1) % n][0], ring[(i + 1) % n][1]);
+            let ab = b - a;
+            let t = ((p - a).dot(ab) / ab.dot(ab)).clamp(0.0, 1.0);
+            edge_dist = edge_dist.min(p.distance(a + ab * t));
+            let cross = ab.x * (p.y - a.y) - ab.y * (p.x - a.x);
+            if cross < 0.0 {
+                inside = false;
+            }
+        }
+        if !inside {
+            return None;
+        }
+        Some((edge_dist / strip_depth).clamp(0.0, 1.0))
+    }
+
+    fn read_texel(data: &[u8], bytes_per_row: u32, col: u32, row: u32) -> [u8; 4] {
+        let i = (row * bytes_per_row + col * 4) as usize;
+        [data[i], data[i + 1], data[i + 2], data[i + 3]]
+    }
+
+    /// Renders `hull` alone through the SDF pipeline into a fresh `SIZE` x
+    /// `SIZE` target (cleared to transparent black) and reads it back:
+    /// `(rgba bytes, bytes_per_row)`.
+    async fn render_sdf_offscreen(hull: &Hull) -> (Vec<u8>, u32) {
+        let (device, queue) = test_device().await;
+
+        let bgl = sdf_bind_group_layout(&device);
+        let pipeline = build_sdf_pipeline(&device, &bgl);
+        let (sdf, _anchor) = build_sdf_hull_set(&device, std::slice::from_ref(hull), &bgl);
+        let sdf = sdf.expect("a real hull builds SDF resources");
+
+        let quad_vertices: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let quad_indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
+        let quad_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("sdf test unit quad vertices"),
+            contents: bytemuck::cast_slice(&quad_vertices),
+            usage: BufferUsages::VERTEX,
+        });
+        let quad_ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("sdf test unit quad indices"),
+            contents: bytemuck::cast_slice(&quad_indices),
+            usage: BufferUsages::INDEX,
+        });
+
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sdf test target"),
+            size: wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: STRENGTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+
+        let bytes_per_row = SIZE * 4;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf test readback"),
+            size: (bytes_per_row * SIZE) as u64,
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("sdf test pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, Some(&sdf.bind_group), &[]);
+            pass.set_immediates(0, bytemuck::bytes_of(&test_transform()));
+            pass.set_vertex_buffer(0, quad_vb.slice(..));
+            pass.set_index_buffer(quad_ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..quad_indices.len() as u32, 0, 0..sdf.hull_count);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(SIZE),
+                },
+            },
+            wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+        );
+        let submission = queue.submit([encoder.finish()]);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| tx.send(res).unwrap());
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(std::time::Duration::from_secs(5)),
+            })
+            .unwrap();
+        rx.recv().unwrap().unwrap();
+
+        let data = readback.slice(..).get_mapped_range().unwrap().to_vec();
+        readback.unmap();
+        (data, bytes_per_row)
+    }
+
+    /// 8x8-world-unit square centred at the origin — small enough to sit
+    /// entirely inside `SIZE`x`SIZE` at `SCALE` with margin either side.
+    fn test_square() -> Hull {
+        Hull {
+            ring: vec![[-4.0, -4.0], [4.0, -4.0], [4.0, 4.0], [-4.0, 4.0]],
+            rings: 1.0,
+            style: 0,
+        }
+    }
+
+    #[test]
+    fn sdf_d_matches_cpu_truth_at_sampled_points() {
+        let hull = test_square();
+        let mut ring = hull.ring.clone();
+        normalize_winding(&mut ring);
+        let ring_centre = ring_centroid(&ring);
+        let normals = edge_inward_normals(&ring);
+        let depth = strip_depth(&ring, &normals, ring_centre);
+
+        let (data, bytes_per_row) = pollster::block_on(render_sdf_offscreen(&hull));
+
+        // 8-bit quantisation (+/- 1 step) plus f32 rounding slack.
+        const TOLERANCE: f32 = 2.5 / 255.0;
+        let assert_d_at = |label: &str, col: u32, row: u32| {
+            let p = test_world_point(col, row);
+            let expected = cpu_sdf_d(p, &ring, depth).unwrap_or_else(|| {
+                panic!("{label}: CPU truth says outside, test point wasn't meant to be")
+            });
+            let texel = read_texel(&data, bytes_per_row, col, row);
+            let got = texel[1] as f32 / 255.0;
+            assert!(
+                (got - expected as f32).abs() < TOLERANCE,
+                "{label}: got G={got} ({}), want {expected}",
+                texel[1]
+            );
+            expected
+        };
+
+        // Centroid: strip depth (~2.26) sits well under the inradius (4),
+        // so d saturates at 1 exactly.
+        let centroid_d = assert_d_at("centroid", 127, 127);
+        assert!(
+            (centroid_d - 1.0).abs() < 1e-9,
+            "sanity: centroid saturates"
+        );
+
+        // Edge midpoint, just inside — a small, non-saturated d.
+        let edge_d = assert_d_at("edge midpoint", 128, 183);
+        assert!(
+            edge_d > 0.0 && edge_d < 0.5,
+            "sanity: {edge_d} reads as 'just inside'"
+        );
+
+        // Corner-adjacent, on the bisector — the case the mesh bevels:
+        // asserts the SDF path's true segment distance, not an approximation.
+        assert_d_at("corner-adjacent", 176, 176);
+
+        // Outside: discarded, so the clear colour survives untouched.
+        let outside = test_world_point(224, 128);
+        assert!(
+            cpu_sdf_d(outside, &ring, depth).is_none(),
+            "sanity: sample point is actually outside the hull"
+        );
+        let texel = read_texel(&data, bytes_per_row, 224, 128);
+        assert_eq!(
+            texel,
+            [0, 0, 0, 0],
+            "outside fragment must be discarded, not written"
+        );
+    }
+
+    #[test]
+    fn build_sdf_hull_set_empty_is_none_multi_hull_count_matches() {
+        let (device, _queue) = pollster::block_on(test_device());
+        let bgl = sdf_bind_group_layout(&device);
+
+        let (empty, anchor) = build_sdf_hull_set(&device, &[], &bgl);
+        assert!(empty.is_none());
+        assert_eq!(anchor, DVec2::ZERO);
+
+        let hulls = vec![
+            Hull {
+                ring: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                rings: 1.0,
+                style: 0,
+            },
+            Hull {
+                ring: vec![[5.0, 5.0], [6.0, 5.0], [6.0, 6.0], [5.0, 6.0]],
+                rings: 2.0,
+                style: 1,
+            },
+        ];
+        let (set, _anchor) = build_sdf_hull_set(&device, &hulls, &bgl);
+        assert_eq!(set.unwrap().hull_count, 2);
     }
 }

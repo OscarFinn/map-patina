@@ -341,6 +341,12 @@ impl ApplicationHandler for App {
                             }
                             true
                         }
+                        // TEMP: SDF-vs-mesh hull pass A/B — deleted
+                        // alongside the mesh path in step 1b.
+                        PhysicalKey::Code(KeyCode::KeyJ) => {
+                            engine.toggle_hull_pass();
+                            true
+                        }
                         _ => false,
                     };
                     if needs_redraw && let Some(window) = &self.window {
