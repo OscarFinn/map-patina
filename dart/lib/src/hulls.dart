@@ -41,14 +41,33 @@ enum HullCurve {
   final int wire;
 }
 
+/// Hue travel direction a [HullStyle]'s OKLCH bake takes from [HullStyle.edge]
+/// to [HullStyle.interior]. Mirrors `map_set_hull_styles`'s hue-direction
+/// byte (map-ffi/src/hulls.rs) -- that doc comment is the numbering's source
+/// of truth; these values are pinned by construction here. On the hue-degree
+/// circle, anticlockwise means increasing degrees (the standard maths angle
+/// direction) and clockwise means decreasing -- stated once, here.
+enum HueDirection {
+  shortest(0),
+  anticlockwise(1),
+  clockwise(2),
+  longest(3);
+
+  const HueDirection(this.wire);
+
+  /// The byte `map_set_hull_styles` reads as this direction's ID.
+  final int wire;
+}
+
 /// One hull style-table entry, crossing to `map_set_hull_styles`.
 /// The engine interpolates [edge] to [interior] in OKLCH, shaped by [curve]
-/// over [span] of the strip.
+/// over [span] of the strip, travelling hue in [hueDirection].
 final class HullStyle {
   HullStyle({
     required this.edge,
     Color? interior,
     this.curve = HullCurve.linear,
+    this.hueDirection = HueDirection.shortest,
     this.span = 1.0,
   }) : interior = interior ?? edge.withAlpha(0),
        assert(span > 0 && span <= 1, 'span must be > 0 and <= 1');
@@ -63,6 +82,10 @@ final class HullStyle {
 
   /// Gradient shape between [edge] and [interior].
   final HullCurve curve;
+
+  /// Hue travel direction the OKLCH interpolation takes between [edge] and
+  /// [interior]'s hues. Defaults to shortest arc.
+  final HueDirection hueDirection;
 
   /// Fraction of the strip the gradient runs over, `(0, 1]`. Past it, the
   /// interior colour/alpha holds. Defaults to 1.0: the gradient spans the

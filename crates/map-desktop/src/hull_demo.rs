@@ -29,6 +29,19 @@ const PAIR_RADIUS_M: f64 = 200.0;
 const PAIR_OFFSET_M: f64 = 150.0;
 const PAIR_RINGS: f32 = 2.0;
 
+/// Gallery mode's per-hull radius, ground metres — smaller than Regular's
+/// (`REGULAR_RADIUS_M`) so all `RAMP_ENTRIES` hulls fit on screen at once.
+const GALLERY_RADIUS_M: f64 = 150.0;
+/// Gallery mode's grid spacing (centre-to-centre), ground metres — more than
+/// twice `GALLERY_RADIUS_M` so no two hulls' strips ever touch.
+const GALLERY_SPACING_M: f64 = 400.0;
+/// Gallery mode's grid width in hulls — `RAMP_ENTRIES` must divide evenly by
+/// this for the grid to come out rectangular.
+const GALLERY_COLUMNS: usize = 4;
+// Spacing exceeds the diameter, so even adjacent (non-diagonal) hulls'
+// strips never touch.
+const _: () = assert!(GALLERY_SPACING_M > 2.0 * GALLERY_RADIUS_M);
+
 /// Entries 0-7's shared edge colour, sRGB `#RRGGBB` — every hull shows the
 /// same edge->interior gradient; colour-by-style is an app concern, not
 /// this harness's.
@@ -50,6 +63,10 @@ const POW_CURVE_ENTRY: usize = 2;
 const SPAN_ENTRY: usize = 1;
 /// `SPAN_ENTRY`'s span byte: `102/255` ≈ 0.4 of the strip.
 const SPAN_ENTRY_SPAN: u8 = 102;
+/// Entry index that gets a non-default hue direction — clockwise instead of
+/// the default shortest arc, so its mid-ramp colour visibly arrives via the
+/// opposite side of the hue wheel from the other (shortest-arc) entries.
+const HUE_DIRECTION_ENTRY: usize = 3;
 /// Ghost hull's edge RGB, `#RRGGBB` — mid-grey.
 const GHOST_EDGE_RGB: &str = "#808080";
 /// Ghost hull's edge alpha — reduced master opacity.
@@ -91,9 +108,10 @@ fn parse_hex_rgb(hex: &str) -> [u8; 3] {
 /// ease-out — Regular's style 2 vs Sliver's style 1 becomes a
 /// linear-vs-pow comparison on screen), full gradient span except
 /// `SPAN_ENTRY` (shortened, so Sliver's style 1 also shows the span
-/// cutoff); entry 8 the ghost grey, unchanged opacity-only fade to alpha 0.
-/// Installed once per `Off` -> non-`Off` transition (`cycle`), so the
-/// committed default table isn't the only thing ever on screen.
+/// cutoff), shortest-arc hue direction except `HUE_DIRECTION_ENTRY`
+/// (clockwise); entry 8 the ghost grey, unchanged opacity-only fade to
+/// alpha 0. Installed once per `Off` -> non-`Off` transition (`cycle`), so
+/// the committed default table isn't the only thing ever on screen.
 fn demo_styles() -> Vec<HullStyleEntry> {
     let edge_rgb = parse_hex_rgb(GRADIENT_EDGE_HEX);
     let interior_rgb = parse_hex_rgb(GRADIENT_INTERIOR_HEX);
@@ -110,8 +128,13 @@ fn demo_styles() -> Vec<HullStyleEntry> {
                 ],
                 curve,
             );
-            if i == SPAN_ENTRY {
+            let entry = if i == SPAN_ENTRY {
                 entry.with_span(SPAN_ENTRY_SPAN)
+            } else {
+                entry
+            };
+            if i == HUE_DIRECTION_ENTRY {
+                entry.with_hue_direction(2) // clockwise
             } else {
                 entry
             }
@@ -126,7 +149,8 @@ fn demo_styles() -> Vec<HullStyleEntry> {
     styles
 }
 
-/// `H` keybind cycle state: off -> regular -> sliver -> overlapping pair -> off.
+/// `H` keybind cycle state: off -> regular -> sliver -> overlapping pair ->
+/// gallery -> off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Mode {
     #[default]
@@ -134,6 +158,7 @@ pub enum Mode {
     Regular,
     Sliver,
     OverlappingPair,
+    Gallery,
 }
 
 impl Mode {
@@ -142,7 +167,8 @@ impl Mode {
             Mode::Off => Mode::Regular,
             Mode::Regular => Mode::Sliver,
             Mode::Sliver => Mode::OverlappingPair,
-            Mode::OverlappingPair => Mode::Off,
+            Mode::OverlappingPair => Mode::Gallery,
+            Mode::Gallery => Mode::Off,
         }
     }
 }
@@ -203,6 +229,7 @@ pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) {
                 style: GHOST_INDEX,
             },
         ],
+        Mode::Gallery => gallery_hulls(centre, world_per_m),
     };
     engine.set_hulls(&hulls);
 }
@@ -224,6 +251,36 @@ fn regular_ring(
             // World Y increases south; `vy_m` is north-positive, so it
             // subtracts rather than adds.
             [centre.x + vx_m * world_per_m, centre.y - vy_m * world_per_m]
+        })
+        .collect()
+}
+
+/// One hull per style-table entry (styles 0 to `RAMP_ENTRIES - 1`), laid out
+/// in a `GALLERY_COLUMNS`-wide grid centred on `centre`. Ring counts are
+/// `i + 0.5` so `style_for_rings` floors each hull onto its own entry index
+/// in order — every style sits on screen at once for direct comparison.
+fn gallery_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
+    let rows = RAMP_ENTRIES / GALLERY_COLUMNS;
+    (0..RAMP_ENTRIES)
+        .map(|i| {
+            let col = i % GALLERY_COLUMNS;
+            let row = i / GALLERY_COLUMNS;
+            let offset_m = DVec2::new(
+                (col as f64 - (GALLERY_COLUMNS - 1) as f64 / 2.0) * GALLERY_SPACING_M,
+                (row as f64 - (rows - 1) as f64 / 2.0) * GALLERY_SPACING_M,
+            );
+            let rings = i as f32 + 0.5;
+            Hull {
+                ring: regular_ring(
+                    centre,
+                    world_per_m,
+                    offset_m,
+                    GALLERY_RADIUS_M,
+                    REGULAR_POINTS,
+                ),
+                rings,
+                style: style_for_rings(rings),
+            }
         })
         .collect()
 }
@@ -261,11 +318,12 @@ mod tests {
     }
 
     #[test]
-    fn mode_cycles_off_regular_sliver_pair_off() {
+    fn mode_cycles_off_regular_sliver_pair_gallery_off() {
         assert_eq!(Mode::Off.next(), Mode::Regular);
         assert_eq!(Mode::Regular.next(), Mode::Sliver);
         assert_eq!(Mode::Sliver.next(), Mode::OverlappingPair);
-        assert_eq!(Mode::OverlappingPair.next(), Mode::Off);
+        assert_eq!(Mode::OverlappingPair.next(), Mode::Gallery);
+        assert_eq!(Mode::Gallery.next(), Mode::Off);
     }
 
     #[test]
@@ -295,5 +353,18 @@ mod tests {
         let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
         let ring = sliver_ring(centre, world_per_m);
         assert_eq!(ring.len(), 4);
+    }
+
+    #[test]
+    fn gallery_hulls_selects_every_style_entry_in_ascending_order() {
+        let camera = test_camera();
+        let centre = camera.pose().centre;
+        let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
+        let hulls = gallery_hulls(centre, world_per_m);
+
+        assert_eq!(hulls.len(), RAMP_ENTRIES);
+        for (i, hull) in hulls.iter().enumerate() {
+            assert_eq!(hull.style, i as u8);
+        }
     }
 }

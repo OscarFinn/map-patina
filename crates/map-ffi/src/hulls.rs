@@ -241,7 +241,10 @@ fn unpack_style_entries(bytes: &[u8]) -> Vec<HullStyleEntry> {
 ///    smoothstep; unknown IDs bake as linear); byte 1 = gradient span (0 =
 ///    unset = gradient runs the full strip; 1-255 = `value/255` of the
 ///    strip the gradient completes over, holding the interior colour/alpha
-///    past it); bytes 2-3 reserved, must be zero.
+///    past it); byte 2 = hue travel direction (0 = shortest arc; 1 =
+///    anticlockwise, hue delta wrapped positive/increasing; 2 = clockwise,
+///    wrapped negative/decreasing; 3 = longest arc; unknown IDs bake as
+///    shortest); byte 3 reserved, must be zero.
 ///
 /// All-zero entry -> alphas 0 -> invisible, curve 0 = linear. `style_count
 /// == 0` resets to the engine's built-in default (any array pointer
@@ -440,13 +443,13 @@ mod tests {
         let bytes = [
             10, 20, 30, 255, // edge RGBA
             40, 50, 60, 128, // interior RGBA
-            2, 77, 0, 0,     // params: curve=2, span=77, reserved=0,0
+            2, 77, 1, 0,     // params: curve=2, span=77, hue direction=1, reserved=0
         ];
         let entries = unpack_style_entries(&bytes);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].edge, [10, 20, 30, 255]);
         assert_eq!(entries[0].interior, [40, 50, 60, 128]);
-        assert_eq!(entries[0].params, [2, 77, 0, 0]);
+        assert_eq!(entries[0].params, [2, 77, 1, 0]);
     }
 
     #[test]

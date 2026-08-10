@@ -7,8 +7,10 @@ use crate::oklab::{self, Oklch};
 /// One style entry crossing the FFI boundary: edge quad (colour+alpha at
 /// d=0), interior quad (colour+alpha at d=1), params quad (byte 0 = curve
 /// ID, byte 1 = gradient span — 0 = unset = full strip, 1-255 = `value/255`
-/// of the strip — bytes 2-3 reserved zero). 12 bytes total — FFI contract
-/// source of truth: `map_ffi::hulls::map_set_hull_styles`'s doc comment.
+/// of the strip — byte 2 = hue travel direction (0 = shortest arc, 1 =
+/// anticlockwise, 2 = clockwise, 3 = longest arc; unknown = shortest) —
+/// byte 3 reserved zero). 12 bytes total — FFI contract source of truth:
+/// `map_ffi::hulls::map_set_hull_styles`'s doc comment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HullStyleEntry {
     pub edge: [u8; 4],
@@ -18,8 +20,8 @@ pub struct HullStyleEntry {
 
 impl HullStyleEntry {
     /// Builds an entry from edge/interior RGBA and a curve ID — params byte
-    /// 1 (span) defaults to 0 (unset = full strip), bytes 2-3 are always the
-    /// reserved zero.
+    /// 1 (span) and byte 2 (hue direction) default to 0 (unset = full strip /
+    /// shortest arc), byte 3 is always the reserved zero.
     pub const fn new(edge: [u8; 4], interior: [u8; 4], curve: u8) -> Self {
         HullStyleEntry {
             edge,
@@ -32,6 +34,13 @@ impl HullStyleEntry {
     /// 1-255 = span as `value/255` of the strip.
     pub const fn with_span(mut self, span: u8) -> Self {
         self.params[1] = span;
+        self
+    }
+
+    /// Sets the hue direction byte (params byte 2) — see `HullHueDirection`
+    /// for the numbering; unknown values bake as shortest arc.
+    pub const fn with_hue_direction(mut self, direction: u8) -> Self {
+        self.params[2] = direction;
         self
     }
 }
@@ -71,6 +80,48 @@ impl HullCurve {
     }
 }
 
+/// Per-style hue travel direction, selected by the params quad's byte 2.
+/// Numbering is the FFI contract (`map_set_hull_styles`'s doc comment);
+/// pinned to it by `hue_direction_discriminants_match_the_ffi_contract`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum HullHueDirection {
+    Shortest = 0,
+    Anticlockwise = 1,
+    Clockwise = 2,
+    Longest = 3,
+}
+
+impl HullHueDirection {
+    /// Unknown IDs bake as shortest — never an error.
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => HullHueDirection::Anticlockwise,
+            2 => HullHueDirection::Clockwise,
+            3 => HullHueDirection::Longest,
+            _ => HullHueDirection::Shortest,
+        }
+    }
+
+    /// Signed degrees to add to `from` reaching `to`, travelling this
+    /// direction round the hue wheel.
+    fn hue_delta(self, from: f32, to: f32) -> f32 {
+        match self {
+            HullHueDirection::Shortest => oklab::shortest_arc_hue(from, to),
+            HullHueDirection::Anticlockwise => (to - from).rem_euclid(360.0),
+            HullHueDirection::Clockwise => (to - from).rem_euclid(360.0) - 360.0,
+            HullHueDirection::Longest => {
+                let shortest = oklab::shortest_arc_hue(from, to);
+                if shortest > 0.0 {
+                    shortest - 360.0
+                } else {
+                    shortest + 360.0
+                }
+            }
+        }
+    }
+}
+
 /// Ramp steps per style (t = i/255) — the baked texture's column count
 /// (`render::mod`'s `HULL_STYLES_WIDTH`).
 const RAMP_STEPS: usize = 256;
@@ -104,8 +155,13 @@ fn bake_row(row: &mut [u8], entry: &HullStyleEntry) {
     let interior = oklab::srgb_to_oklch(rgb_bytes_to_unit(entry.interior));
     let curve = HullCurve::from_u8(entry.params[0]);
     let span = entry.params[1];
-    let (edge_hue, interior_hue) = resolve_hues(edge, interior);
-    let hue_arc = oklab::shortest_arc_hue(edge_hue, interior_hue);
+    let direction = HullHueDirection::from_u8(entry.params[2]);
+    let (edge_hue, interior_hue, no_arc) = resolve_hues(edge, interior);
+    let hue_arc = if no_arc {
+        0.0
+    } else {
+        direction.hue_delta(edge_hue, interior_hue)
+    };
 
     let edge_a = entry.edge[3] as f32;
     let interior_a = entry.interior[3] as f32;
@@ -133,17 +189,19 @@ fn bake_row(row: &mut [u8], entry: &HullStyleEntry) {
     warn_if_clamped(entry, interior, "interior");
 }
 
-/// The hue each endpoint contributes to the lerp: an achromatic endpoint (C
-/// at or below [`ACHROMATIC_CHROMA_EPS`]) has no meaningful hue of its own,
-/// so it adopts the other endpoint's instead of lerping toward whatever
-/// noise `atan2` produced near zero chroma.
-fn resolve_hues(edge: Oklch, interior: Oklch) -> (f32, f32) {
+/// The hue each endpoint contributes to the lerp, and whether there is no
+/// arc to travel at all: an achromatic endpoint (C at or below
+/// [`ACHROMATIC_CHROMA_EPS`]) has no meaningful hue of its own, so it adopts
+/// the other endpoint's instead of lerping toward whatever noise `atan2`
+/// produced near zero chroma — direction never applies here, since both
+/// ends are the same hue by construction.
+fn resolve_hues(edge: Oklch, interior: Oklch) -> (f32, f32, bool) {
     let edge_achromatic = edge.c <= ACHROMATIC_CHROMA_EPS;
     let interior_achromatic = interior.c <= ACHROMATIC_CHROMA_EPS;
     match (edge_achromatic, interior_achromatic) {
-        (true, false) => (interior.h_deg, interior.h_deg),
-        (false, true) => (edge.h_deg, edge.h_deg),
-        _ => (edge.h_deg, interior.h_deg),
+        (true, false) => (interior.h_deg, interior.h_deg, true),
+        (false, true) => (edge.h_deg, edge.h_deg, true),
+        _ => (edge.h_deg, interior.h_deg, false),
     }
 }
 
@@ -209,6 +267,128 @@ mod tests {
         let known = HullStyleEntry::new([200, 100, 50, 255], [10, 20, 220, 0], 0);
         let unknown = HullStyleEntry::new([200, 100, 50, 255], [10, 20, 220, 0], 99);
         assert_eq!(row_of(&[known], 0), row_of(&[unknown], 0));
+    }
+
+    #[test]
+    fn hue_direction_discriminants_match_the_ffi_contract() {
+        assert_eq!(HullHueDirection::Shortest as u8, 0);
+        assert_eq!(HullHueDirection::Anticlockwise as u8, 1);
+        assert_eq!(HullHueDirection::Clockwise as u8, 2);
+        assert_eq!(HullHueDirection::Longest as u8, 3);
+    }
+
+    #[test]
+    fn shortest_direction_matches_the_original_shortest_arc_formula() {
+        let entry = HullStyleEntry::new([200, 30, 30, 255], [30, 200, 30, 255], 0);
+        let row = row_of(&[entry], 0);
+
+        let edge = oklab::srgb_to_oklch(rgb_bytes_to_unit(entry.edge));
+        let interior = oklab::srgb_to_oklch(rgb_bytes_to_unit(entry.interior));
+        let hue_arc = oklab::shortest_arc_hue(edge.h_deg, interior.h_deg);
+
+        for i in [0usize, 64, 128, 192, 255] {
+            let t = i as f32 / (RAMP_STEPS - 1) as f32;
+            let expected_oklch = Oklch {
+                l: lerp(edge.l, interior.l, t),
+                c: lerp(edge.c, interior.c, t),
+                h_deg: edge.h_deg + hue_arc * t,
+            };
+            let expected_rgb = oklab::oklch_to_srgb(expected_oklch);
+            let got = column(&row, i);
+            for (g, e) in got[..3].iter().zip(&expected_rgb) {
+                let e_byte = (e * 255.0).round() as u8;
+                assert!(
+                    g.abs_diff(e_byte) <= 1,
+                    "i={i}: {got:?} vs expected rgb byte {e_byte}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn anticlockwise_and_clockwise_traverse_opposite_sides_of_the_wheel() {
+        let red = [255u8, 0, 0, 255];
+        let green = [0u8, 255, 0, 255];
+        let edge_hue = oklab::srgb_to_oklch(rgb_bytes_to_unit(red)).h_deg;
+        let interior_hue = oklab::srgb_to_oklch(rgb_bytes_to_unit(green)).h_deg;
+
+        let acw_arc = (interior_hue - edge_hue).rem_euclid(360.0);
+        let cw_arc = acw_arc - 360.0;
+        let expected_acw_mid = edge_hue + acw_arc * 0.5;
+        let expected_cw_mid = edge_hue + cw_arc * 0.5;
+
+        let acw_row = row_of(
+            &[HullStyleEntry::new(red, green, 0).with_hue_direction(1)],
+            0,
+        );
+        let cw_row = row_of(
+            &[HullStyleEntry::new(red, green, 0).with_hue_direction(2)],
+            0,
+        );
+        let acw_mid_hue = oklab::srgb_to_oklch(rgb_bytes_to_unit(column(&acw_row, 128))).h_deg;
+        let cw_mid_hue = oklab::srgb_to_oklch(rgb_bytes_to_unit(column(&cw_row, 128))).h_deg;
+
+        assert!(
+            oklab::shortest_arc_hue(acw_mid_hue, expected_acw_mid).abs() < 3.0,
+            "anticlockwise mid hue {acw_mid_hue}, expected near {expected_acw_mid}"
+        );
+        assert!(
+            oklab::shortest_arc_hue(cw_mid_hue, expected_cw_mid).abs() < 3.0,
+            "clockwise mid hue {cw_mid_hue}, expected near {expected_cw_mid}"
+        );
+        // The two directions land on opposite sides of the wheel for this pair.
+        assert!(
+            oklab::shortest_arc_hue(acw_mid_hue, cw_mid_hue).abs() > 90.0,
+            "anticlockwise {acw_mid_hue} and clockwise {cw_mid_hue} too close together"
+        );
+    }
+
+    #[test]
+    fn longest_direction_is_360_minus_the_shortest_arc() {
+        let entry = HullStyleEntry::new([200, 30, 30, 255], [30, 200, 30, 255], 0);
+        let edge = oklab::srgb_to_oklch(rgb_bytes_to_unit(entry.edge));
+        let interior = oklab::srgb_to_oklch(rgb_bytes_to_unit(entry.interior));
+        let shortest = oklab::shortest_arc_hue(edge.h_deg, interior.h_deg);
+        let expected_longest_arc = if shortest > 0.0 {
+            shortest - 360.0
+        } else {
+            shortest + 360.0
+        };
+        assert!((expected_longest_arc.abs() - (360.0 - shortest.abs())).abs() < 1e-3);
+
+        let row = row_of(&[entry.with_hue_direction(3)], 0);
+        let t = 128.0 / (RAMP_STEPS - 1) as f32;
+        let expected_hue = edge.h_deg + expected_longest_arc * t;
+        let got_hue = oklab::srgb_to_oklch(rgb_bytes_to_unit(column(&row, 128))).h_deg;
+        assert!(
+            oklab::shortest_arc_hue(got_hue, expected_hue).abs() < 3.0,
+            "got mid hue {got_hue}, expected near {expected_hue}"
+        );
+    }
+
+    #[test]
+    fn unknown_hue_direction_byte_bakes_as_shortest() {
+        let known = HullStyleEntry::new([200, 30, 30, 255], [30, 200, 30, 255], 0);
+        let unknown =
+            HullStyleEntry::new([200, 30, 30, 255], [30, 200, 30, 255], 0).with_hue_direction(99);
+        assert_eq!(row_of(&[known], 0), row_of(&[unknown], 0));
+    }
+
+    #[test]
+    fn achromatic_endpoint_ignores_hue_direction() {
+        let grey = [128u8, 128, 128, 255];
+        let vivid = [10u8, 200, 60, 255];
+        let shortest_row = row_of(&[HullStyleEntry::new(grey, vivid, 0)], 0);
+        let clockwise_row = row_of(
+            &[HullStyleEntry::new(grey, vivid, 0).with_hue_direction(2)],
+            0,
+        );
+        let longest_row = row_of(
+            &[HullStyleEntry::new(grey, vivid, 0).with_hue_direction(3)],
+            0,
+        );
+        assert_eq!(shortest_row, clockwise_row);
+        assert_eq!(shortest_row, longest_row);
     }
 
     #[test]
