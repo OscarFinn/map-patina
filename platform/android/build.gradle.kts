@@ -51,15 +51,36 @@ dependencies {
     compileOnly("io.flutter:flutter_embedding_release:1.0.0-$engineVersion")
 }
 
-// map-ffi's cdylib, built for the app's Rust engine. Debug profile only for now.
+// map-ffi's cdylib, built for the app's Rust engine.
 val jniLibsDir = layout.projectDirectory.dir("src/main/jniLibs")
 val workspaceRoot = projectDir.parentFile.parentFile // map-patina/ (the Cargo workspace root)
 
+// Release by default: debug-profile wgpu/tessellation isn't representative of
+// felt performance, and Phase 0 perf judgement lives or dies on that.
+// Override with `-PcargoProfile=debug` for a Rust-side debugging session.
+val cargoProfile = (project.findProperty("cargoProfile") as String?) ?: "release"
+
 val cargoNdkBuild =
     tasks.register<Exec>("cargoNdkBuild") {
-        description = "Builds map-ffi's cdylib for arm64-v8a via cargo-ndk into src/main/jniLibs."
+        // arm64-v8a only (Apple-Silicon emulators and modern devices are
+        // arm64) -- add x86_64 only if a real need for it appears.
+        description =
+            "Builds map-ffi's cdylib for arm64-v8a via cargo-ndk into " +
+                "src/main/jniLibs ($cargoProfile profile)."
         workingDir = workspaceRoot
-        commandLine("cargo", "ndk", "-t", "arm64-v8a", "-o", jniLibsDir.asFile.path, "build", "-p", "map-ffi")
+        val args =
+            mutableListOf(
+                "cargo", "ndk", "-t", "arm64-v8a", "-o", jniLibsDir.asFile.path,
+                "build", "-p", "map-ffi",
+            )
+        when (cargoProfile) {
+            "release" -> args += "--release"
+            "debug" -> {}
+            else -> throw GradleException(
+                "cargoProfile must be 'release' or 'debug', got '$cargoProfile'",
+            )
+        }
+        commandLine(args)
     }
 
 tasks.named("preBuild") {
