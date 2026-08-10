@@ -1,18 +1,16 @@
-// TEMP: SDF hull pass, A/B'd against hull.wgsl's mesh pass via
-// Engine::toggle_hull_pass (map-desktop's J key) — see hull_field.rs's
-// build_sdf_pipeline. Deleted alongside the mesh path in step 1b.
+// SDF hull pass — see hull_field.rs's build_sdf_pipeline.
 
 // Per-set placement transform: camera matrix x anchor-translation, same
-// contract as hull.wgsl's.
+// contract as strength.wgsl's.
 var<immediate> transform: mat4x4f;
 
 // Per-hull metadata: `offset`/`count` index this hull's ring within
 // `vertices`; `bbox_min`/`bbox_max` (anchor-relative, inflation-ready —
 // r = 0 folds in here once plumbed) place the instanced unit quad;
-// `strip_depth`/`rings_q`/`style` mirror hull.wgsl's per-vertex bakes.
-// Flat scalars throughout (no vec2/vec4 members) so its layout matches
-// `HullRecord`'s `#[repr(C)]` byte-for-byte with no host/device padding
-// mismatch to reason about.
+// `strip_depth`/`rings_q`/`style` bake the per-hull curve/wire values this
+// shader's fragment reads. Flat scalars throughout (no vec2/vec4 members)
+// so its layout matches `HullRecord`'s `#[repr(C)]` byte-for-byte with no
+// host/device padding mismatch to reason about.
 struct HullRecord {
     offset: u32,
     count: u32,
@@ -35,9 +33,8 @@ struct VsOut {
 }
 
 // One instance per hull (`@builtin(instance_index)` indexes `records`
-// directly — no per-vertex hull-index attribute needed, unlike hull.wgsl's
-// baked-per-vertex rings_q/style): places the shared unit quad
-// (0,0)-(1,1) over this hull's bounding box.
+// directly — no per-vertex hull-index attribute needed): places the shared
+// unit quad (0,0)-(1,1) over this hull's bounding box.
 @vertex
 fn vs_main(@location(0) unit_pos: vec2f, @builtin(instance_index) hull_index: u32) -> VsOut {
     let record = records[hull_index];
@@ -95,8 +92,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     }
 
     // G = edge-distance gradient (0 at boundary -> 1 at strip depth); B =
-    // quantised ring count; A = style index — identical encodings to
-    // hull.wgsl's. R untouched here (pipeline write mask).
+    // quantised ring count; A = style index. R untouched here (pipeline
+    // write mask).
     let d = clamp(depth / max(record.strip_depth, 1e-9), 0.0, 1.0);
     return vec4f(0.0, d, record.rings_q, record.style);
 }

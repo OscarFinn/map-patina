@@ -65,7 +65,6 @@ use crate::tiles::{
     self, FillVertex, LineVertex, LoadOutcome, Paint, TileId, TileSource, width_px,
 };
 use gpu_tile::GpuTile;
-use hull_field::HullMesh;
 use strength_field::PatinaMesh;
 use tile_cache::TileCache;
 
@@ -242,17 +241,6 @@ struct BandOverlayImmediate {
     color: [f32; 4],
 }
 
-/// TEMP: which hull-field implementation `Engine::encode_pass` draws —
-/// A/B toggle for the SDF cutover (`Engine::toggle_hull_pass`, map-desktop's
-/// `J` key). Default `Mesh`: current behaviour unchanged until flipped.
-/// Deleted alongside the mesh path in step 1b (sdf-hull-field-plan.md).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-enum HullPass {
-    Mesh,
-    #[default]
-    Sdf,
-}
-
 /// Alpha shared by every LOD band tint, so bands read as one system
 /// distinguished only by hue.
 const BAND_OVERLAY_ALPHA: f32 = 0.35;
@@ -336,24 +324,15 @@ pub struct Engine {
     /// `patina_mesh` is `None`.
     patina_anchor: DVec2,
 
-    hull_pipeline: RenderPipeline,
-    /// Current hull set's GPU mesh, `None` when empty (`set_hulls`).
-    /// Independent lifetime from `patina_mesh` — see `set_hulls`'s doc.
-    hull_mesh: Option<HullMesh>,
-    /// Shared f64 anchor `hull_mesh`'s vertices are relative to — the
-    /// centroid of the last-set hull set's ring points. Meaningless while
-    /// `hull_mesh` is `None`.
+    /// Shared f64 anchor the current hull set's SDF resources are relative
+    /// to — the centroid of the last-set hull set's ring points.
+    /// Meaningless while `hull_sdf` is `None`.
     hull_anchor: DVec2,
-    /// TEMP: SDF hull pass beside the mesh — see `HullPass`/
-    /// `toggle_hull_pass`.
     hull_sdf_bgl: wgpu::BindGroupLayout,
     hull_sdf_pipeline: RenderPipeline,
-    /// TEMP: current hull set's SDF-path GPU resources, `None` when empty.
-    /// Rebuilt alongside `hull_mesh` by `set_hulls` (same source hulls,
-    /// same `hull_anchor` — both paths share `centroid`'s convention).
+    /// Current hull set's SDF-path GPU resources, `None` when empty
+    /// (`set_hulls`).
     hull_sdf: Option<hull_field::SdfHullSet>,
-    /// TEMP: which hull pass `encode_pass` draws this frame — see `HullPass`.
-    hull_pass: HullPass,
     /// Hull style table, `Hull::style` indexes into this — the CPU-side
     /// source of truth `write_hull_ramp_texture` bakes
     /// (`hull_ramp::bake_ramp`) and uploads to `hull_styles_texture`, which
@@ -431,8 +410,6 @@ pub struct Engine {
 struct Pipelines {
     strength_bgl: wgpu::BindGroupLayout,
     strength_pipeline: RenderPipeline,
-    hull_pipeline: RenderPipeline,
-    // TEMP: SDF hull pass beside the mesh — see `HullPass`.
     hull_sdf_bgl: wgpu::BindGroupLayout,
     hull_sdf_pipeline: RenderPipeline,
 
@@ -512,9 +489,6 @@ async fn request_adapter_and_device(
 fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
     let strength_bgl = strength_field::bind_group_layout(device);
     let strength_pipeline = strength_field::build_pipeline(device);
-    let hull_pipeline = hull_field::build_pipeline(device);
-    // TEMP: SDF hull pass beside the mesh — toggled live via
-    // `Engine::toggle_hull_pass` for Oscar's A/B (see hull_field.rs).
     let hull_sdf_bgl = hull_field::sdf_bind_group_layout(device);
     let hull_sdf_pipeline = hull_field::build_sdf_pipeline(device, &hull_sdf_bgl);
 
@@ -934,7 +908,6 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
     Pipelines {
         strength_bgl,
         strength_pipeline,
-        hull_pipeline,
         hull_sdf_bgl,
         hull_sdf_pipeline,
 
@@ -1118,13 +1091,10 @@ impl Engine {
             patina_mesh: None,
             patina_anchor: DVec2::ZERO,
 
-            hull_pipeline: pipelines.hull_pipeline,
-            hull_mesh: None,
             hull_anchor: DVec2::ZERO,
-            hull_sdf_bgl: pipelines.hull_sdf_bgl, // TEMP
-            hull_sdf_pipeline: pipelines.hull_sdf_pipeline, // TEMP
-            hull_sdf: None,                       // TEMP
-            hull_pass: HullPass::default(),       // TEMP
+            hull_sdf_bgl: pipelines.hull_sdf_bgl,
+            hull_sdf_pipeline: pipelines.hull_sdf_pipeline,
+            hull_sdf: None,
             hull_styles: hull_field::DEFAULT_HULL_STYLES.to_vec(),
             hull_styles_texture: pipelines.hull_styles_texture,
             hull_styles_bind_group: pipelines.hull_styles_bind_group,
@@ -1213,23 +1183,6 @@ impl Engine {
         );
     }
 
-    /// TEMP: flips which hull-field pass `encode_pass` draws (mesh | SDF) —
-    /// live A/B for the SDF cutover, default mesh. Deleted alongside the
-    /// mesh path in step 1b (`sdf-hull-field-plan.md` step 1/1b).
-    pub fn toggle_hull_pass(&mut self) {
-        self.hull_pass = match self.hull_pass {
-            HullPass::Mesh => HullPass::Sdf,
-            HullPass::Sdf => HullPass::Mesh,
-        };
-        log::info!(
-            "hull pass (TEMP A/B): {}",
-            match self.hull_pass {
-                HullPass::Mesh => "mesh",
-                HullPass::Sdf => "sdf",
-            }
-        );
-    }
-
     /// Replaces every palette row's colour and rebakes the LUT — takes effect
     /// from the next frame. Row order is `Paint`'s (see `Paint::ALL`).
     pub fn set_palette(&mut self, colors: &[[f32; 3]; Paint::COUNT]) {
@@ -1311,21 +1264,16 @@ impl Engine {
     }
 
     /// Replaces the engine's hull set wholesale: full replacement, not
-    /// incremental — every call rebuilds the whole GPU mesh from `hulls`.
-    /// Independent lifetime from the patina cell set (`set_patina_cells`).
-    /// An empty slice clears it (no mesh; G/B/A then just read back the
-    /// strength pass's clear). `hulls`' rings are trusted as-is — the FFI
-    /// boundary (or, in the desktop harness, the caller) validates before
-    /// this is reached.
+    /// incremental — every call rebuilds the whole GPU SDF resource set from
+    /// `hulls`. Independent lifetime from the patina cell set
+    /// (`set_patina_cells`). An empty slice clears it (no resources; G/B/A
+    /// then just read back the strength pass's clear). `hulls`' rings are
+    /// trusted as-is — the FFI boundary (or, in the desktop harness, the
+    /// caller) validates before this is reached.
     pub fn set_hulls(&mut self, hulls: &[Hull]) {
-        let (mesh, anchor) = hull_field::build_hull_mesh(&self.device, hulls);
-        self.hull_mesh = mesh;
-        self.hull_anchor = anchor;
-        // TEMP: SDF resources rebuilt alongside the mesh so either can draw
-        // regardless of `hull_pass` — see `sdf-hull-field-plan.md` step 1.
-        let (sdf, _anchor) =
-            hull_field::build_sdf_hull_set(&self.device, hulls, &self.hull_sdf_bgl);
+        let (sdf, anchor) = hull_field::build_sdf_hull_set(&self.device, hulls, &self.hull_sdf_bgl);
         self.hull_sdf = sdf;
+        self.hull_anchor = anchor;
     }
 
     /// Replaces the hull style table wholesale: full replacement, not
@@ -1615,36 +1563,17 @@ impl Engine {
 
             // Channel masks make cells/hulls draw order irrelevant between
             // the two (disjoint write masks) — cells-then-hulls anyway.
-            // TEMP: `hull_pass` picks mesh vs SDF for Oscar's live A/B (see
-            // `toggle_hull_pass`) — both stay built so either can draw.
-            match self.hull_pass {
-                HullPass::Mesh => {
-                    if let Some(mesh) = &self.hull_mesh {
-                        pass.set_pipeline(&self.hull_pipeline);
-                        let transform = hull_field::hull_transform(camera, self.hull_anchor);
-                        pass.set_immediates(0, bytemuck::bytes_of(&transform));
-                        pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                        pass.set_index_buffer(
-                            mesh.index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
-                        pass.draw_indexed(0..mesh.index_count, 0, 0..1);
-                    }
-                }
-                HullPass::Sdf => {
-                    if let Some(sdf) = &self.hull_sdf {
-                        pass.set_pipeline(&self.hull_sdf_pipeline);
-                        pass.set_bind_group(0, Some(&sdf.bind_group), &[]);
-                        let transform = hull_field::hull_transform(camera, self.hull_anchor);
-                        pass.set_immediates(0, bytemuck::bytes_of(&transform));
-                        pass.set_vertex_buffer(0, self.unit_quad_vertex_buffer.slice(..));
-                        pass.set_index_buffer(
-                            self.unit_quad_index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
-                        pass.draw_indexed(0..UNIT_QUAD_INDICES.len() as u32, 0, 0..sdf.hull_count);
-                    }
-                }
+            if let Some(sdf) = &self.hull_sdf {
+                pass.set_pipeline(&self.hull_sdf_pipeline);
+                pass.set_bind_group(0, Some(&sdf.bind_group), &[]);
+                let transform = hull_field::hull_transform(camera, self.hull_anchor);
+                pass.set_immediates(0, bytemuck::bytes_of(&transform));
+                pass.set_vertex_buffer(0, self.unit_quad_vertex_buffer.slice(..));
+                pass.set_index_buffer(
+                    self.unit_quad_index_buffer.slice(..),
+                    wgpu::IndexFormat::Uint32,
+                );
+                pass.draw_indexed(0..UNIT_QUAD_INDICES.len() as u32, 0, 0..sdf.hull_count);
             }
         }
         {
@@ -2222,44 +2151,7 @@ mod offscreen_tests {
     }
 
     #[test]
-    fn set_hulls_populates_then_clearing_empties_the_mesh() {
-        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
-        assert!(engine.hull_mesh.is_none(), "starts with no hull mesh");
-
-        let hull = Hull {
-            ring: vec![[0.0, 0.0], [0.001, 0.0], [0.001, 0.001], [0.0, 0.001]],
-            rings: 2.5,
-            style: 0,
-        };
-        engine.set_hulls(&[hull]);
-        assert!(engine.hull_mesh.is_some(), "a real hull builds a mesh");
-
-        engine.set_hulls(&[]);
-        assert!(engine.hull_mesh.is_none(), "an empty set clears the mesh");
-    }
-
-    #[test]
-    fn render_offscreen_draws_fine_with_and_without_a_hull_mesh() {
-        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
-        engine.set_offscreen_targets(dummy_targets(&engine, 1));
-        let camera = test_camera();
-
-        // Empty-set frame: the strength pass still runs (clear only).
-        assert_eq!(engine.render_offscreen(&camera), Some(0));
-
-        engine.set_hulls(&[Hull {
-            ring: vec![[0.5, 0.5], [0.501, 0.5], [0.501, 0.501], [0.5, 0.501]],
-            rings: 1.0,
-            style: 0,
-        }]);
-        assert_eq!(engine.render_offscreen(&camera), Some(0));
-    }
-
-    // TEMP: `hull_pass`/`toggle_hull_pass`/`hull_sdf` tests — deleted
-    // alongside the mesh path in step 1b.
-
-    #[test]
-    fn set_hulls_populates_the_sdf_resources_alongside_the_mesh() {
+    fn set_hulls_populates_then_clearing_empties_the_sdf_resources() {
         let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
         assert!(engine.hull_sdf.is_none(), "starts with no SDF resources");
 
@@ -2271,7 +2163,7 @@ mod offscreen_tests {
         engine.set_hulls(&[hull]);
         assert!(
             engine.hull_sdf.is_some(),
-            "a real hull builds SDF resources too, regardless of hull_pass"
+            "a real hull builds SDF resources"
         );
 
         engine.set_hulls(&[]);
@@ -2282,25 +2174,13 @@ mod offscreen_tests {
     }
 
     #[test]
-    fn toggle_hull_pass_flips_and_defaults_to_mesh() {
-        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
-        assert_eq!(engine.hull_pass, HullPass::Mesh);
-
-        engine.toggle_hull_pass();
-        assert_eq!(engine.hull_pass, HullPass::Sdf);
-
-        engine.toggle_hull_pass();
-        assert_eq!(engine.hull_pass, HullPass::Mesh);
-    }
-
-    #[test]
-    fn render_offscreen_draws_fine_on_the_sdf_pass_too() {
+    fn render_offscreen_draws_fine_with_and_without_hulls() {
         let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
         engine.set_offscreen_targets(dummy_targets(&engine, 1));
-        engine.toggle_hull_pass();
         let camera = test_camera();
 
-        // Empty-set frame on the SDF pass: no SDF resources yet, draws fine.
+        // Empty-set frame: the strength pass still runs (clear only), no
+        // SDF resources yet.
         assert_eq!(engine.render_offscreen(&camera), Some(0));
 
         engine.set_hulls(&[Hull {
