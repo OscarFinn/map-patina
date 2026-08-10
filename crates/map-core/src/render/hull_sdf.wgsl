@@ -1,22 +1,23 @@
-// SDF hull pass — see hull_field.rs's build_sdf_pipeline.
+// Hull pass — see hull_field.rs's build_pipeline.
 
 // Per-set placement transform: camera matrix x anchor-translation, same
 // contract as strength.wgsl's.
 var<immediate> transform: mat4x4f;
 
 // Per-hull metadata: `offset`/`count` index this hull's ring within
-// `vertices`; `bbox_min`/`bbox_max` (anchor-relative, inflation-ready —
-// r = 0 folds in here once plumbed) place the instanced unit quad;
-// `strip_depth`/`rings_q`/`style` bake the per-hull curve/wire values this
-// shader's fragment reads. Flat scalars throughout (no vec2/vec4 members)
-// so its layout matches `HullRecord`'s `#[repr(C)]` byte-for-byte with no
-// host/device padding mismatch to reason about.
+// `vertices`; `bbox_min`/`bbox_max` (anchor-relative, already inflated by
+// `radius`) place the instanced unit quad; `strip_depth`/`rings_q`/`style`/
+// `radius` bake the per-hull curve/wire/shape values this shader's fragment
+// reads. Flat scalars throughout (no vec2/vec4 members) so its layout
+// matches `HullRecord`'s `#[repr(C)]` byte-for-byte with no host/device
+// padding mismatch to reason about.
 struct HullRecord {
     offset: u32,
     count: u32,
     strip_depth: f32,
     rings_q: f32,
     style: f32,
+    radius: f32,
     bbox_min_x: f32,
     bbox_min_y: f32,
     bbox_max_x: f32,
@@ -64,24 +65,31 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     // segment; inside = conjunction of half-plane tests (the ring winds
     // CCW — see hull_field.rs's normalize_winding/edge_inward_normals — so
     // the interior sits left of every directed edge). Loop bound is the
-    // hull's own vertex count, no fixed unroll cap.
+    // hull's own vertex count, no fixed unroll cap. K = 1 (circle) needs
+    // its own branch: the loop's degenerate a==b segment divides by zero;
+    // K = 2 (capsule) needs none — a 2-point "polygon" never satisfies the
+    // half-plane conjunction off its own segment, so every fragment falls
+    // through to the r-comparison branch below, which is exactly a
+    // capsule's SDF.
     var edge_dist = 3.4e38;
     var inside = true;
-    for (var i: u32 = 0u; i < record.count; i = i + 1u) {
-        let a = vertices[record.offset + i];
-        let b = vertices[record.offset + (i + 1u) % record.count];
-        edge_dist = min(edge_dist, segment_distance(in.world_pos, a, b));
-        let edge = b - a;
-        let cross = edge.x * (in.world_pos.y - a.y) - edge.y * (in.world_pos.x - a.x);
-        inside = inside && cross >= 0.0;
+    if record.count == 1u {
+        edge_dist = distance(in.world_pos, vertices[record.offset]);
+        inside = false;
+    } else {
+        for (var i: u32 = 0u; i < record.count; i = i + 1u) {
+            let a = vertices[record.offset + i];
+            let b = vertices[record.offset + (i + 1u) % record.count];
+            edge_dist = min(edge_dist, segment_distance(in.world_pos, a, b));
+            let edge = b - a;
+            let cross = edge.x * (in.world_pos.y - a.y) - edge.y * (in.world_pos.x - a.x);
+            inside = inside && cross >= 0.0;
+        }
     }
 
-    // TEMP: radius stays 0 this step — not plumbed yet (hull_field.rs).
-    // Wiring `record.radius` in here is the one-line change step 2 makes;
-    // the depth/discard formula below is already the general (plan §2)
-    // shape: interior depth = polygon depth + r, inflation ring = r -
-    // outside distance, else discard.
-    let r: f32 = 0.0;
+    // Rounding radius (plan §2): interior depth = polygon depth + r,
+    // inflation ring = r - outside distance, else discard.
+    let r = record.radius;
     var depth: f32;
     if inside {
         depth = edge_dist + r;

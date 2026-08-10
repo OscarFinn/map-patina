@@ -1,7 +1,7 @@
 //! Hull entry points crossing the FFI boundary.
 
-use map_core::camera::lng_lat_to_world;
-use map_core::render::{Hull, HullStyleEntry};
+use map_core::camera::{lng_lat_to_world, world_units_per_metre};
+use map_core::render::{Hull, HullAlign, HullStyleEntry};
 
 use crate::MapEngine;
 use crate::error::MapStatus;
@@ -12,6 +12,11 @@ const LNG_MAX_DEG: f64 = 180.0;
 const LAT_MAX_DEG: f64 = 85.06;
 /// `map_set_hull_styles`' table size cap — matches `Hull::style`'s u8 range.
 const MAX_STYLE_COUNT: usize = 256;
+/// `map_set_hulls`' per-hull point cap (plan D2): the hull pass's storage
+/// buffer scan cost is per-fragment, so this bounds worst-case per-hull
+/// work. Strict here; the Dart binding simplifies down to this before
+/// crossing, so the FFI never legitimately sees more.
+const MAX_HULL_POINTS: u32 = 64;
 
 /// Sign of a ring's edge-to-edge turn at one vertex, for the convexity scan
 /// below. `Straight` (near-zero cross product) never breaks a run of turns
@@ -56,23 +61,55 @@ fn is_convex(ring: &[[f64; 2]]) -> bool {
     true
 }
 
+/// Wire byte -> `HullAlign` (plan D5): 0 inside, 1 centre, 2 outside,
+/// anything else inside — unknown bytes never fail the call, they just fall
+/// back to the default alignment.
+fn hull_align_from_wire(byte: u8) -> HullAlign {
+    match byte {
+        1 => HullAlign::Centre,
+        2 => HullAlign::Outside,
+        _ => HullAlign::Inside,
+    }
+}
+
+/// Converts `radius_m` (metres) to world units at `ring_deg`'s own centroid
+/// latitude (plan D1 — precedent: the old `BAND_DEPTH_M` conversion).
+/// `ring_deg` is the hull's boundary in lng/lat degrees, before world
+/// conversion.
+fn hull_radius_world(ring_deg: &[[f64; 2]], radius_m: f32) -> f64 {
+    let centroid_lat: f64 =
+        ring_deg.iter().map(|&[_, lat]| lat).sum::<f64>() / ring_deg.len() as f64;
+    radius_m as f64 * world_units_per_metre(centroid_lat)
+}
+
 /// Validates and unpacks a `map_set_hulls` call's flat arrays into `Hull`s:
-/// patina's rules (point_counts/rings/styles same length, every
-/// `point_count >= 3`, `sum(point_counts) * 2 == boundaries.len()`, every
-/// (lng, lat) pair finite and in range), plus every `rings` finite and >= 0,
-/// and every ring convex. Pure function (no engine) so it unit-tests
-/// standalone; `Err` carries the `map_set_hulls: ...` message.
+/// patina's rules (point_counts/rings/radii/aligns/styles same length,
+/// every (lng, lat) pair finite and in range), plus per-hull: point count in
+/// `1..=64` (plan D2), convex ring for K >= 3 (K < 3 has no convexity to
+/// check), `rings` finite and >= 0, `radius` finite and >= 0 (> 0 required
+/// when K < 3 — plan D3), alignment byte per `hull_align_from_wire`. Pure
+/// function (no engine) so it unit-tests standalone; `Err` carries the
+/// `map_set_hulls: ...` message.
 fn validate_hulls(
     boundaries: &[f64],
     point_counts: &[u32],
     rings: &[f32],
+    radii: &[f32],
+    aligns: &[u8],
     styles: &[u8],
 ) -> Result<Vec<Hull>, String> {
-    if point_counts.len() != rings.len() || point_counts.len() != styles.len() {
+    if point_counts.len() != rings.len()
+        || point_counts.len() != radii.len()
+        || point_counts.len() != aligns.len()
+        || point_counts.len() != styles.len()
+    {
         return Err(format!(
-            "map_set_hulls: point_counts len ({}) != rings len ({}) or styles len ({})",
+            "map_set_hulls: point_counts len ({}) != rings len ({}), radii len ({}), \
+             aligns len ({}), or styles len ({})",
             point_counts.len(),
             rings.len(),
+            radii.len(),
+            aligns.len(),
             styles.len()
         ));
     }
@@ -87,9 +124,15 @@ fn validate_hulls(
     }
 
     for (i, count) in point_counts.iter().enumerate() {
-        if *count < 3 {
+        if *count < 1 {
             return Err(format!(
-                "map_set_hulls: point_count at hull {i} < 3 (got {count})"
+                "map_set_hulls: point_count at hull {i} < 1 (got {count})"
+            ));
+        }
+        if *count > MAX_HULL_POINTS {
+            return Err(format!(
+                "map_set_hulls: point_count at hull {i} exceeds the {MAX_HULL_POINTS}-point \
+                 cap (got {count})"
             ));
         }
     }
@@ -119,25 +162,48 @@ fn validate_hulls(
         }
     }
 
+    for (i, (&count, &radius)) in point_counts.iter().zip(radii).enumerate() {
+        if !radius.is_finite() || radius < 0.0 {
+            return Err(format!(
+                "map_set_hulls: radius at hull {i} must be finite and >= 0 (got {radius})"
+            ));
+        }
+        if count < 3 && radius <= 0.0 {
+            return Err(format!(
+                "map_set_hulls: radius at hull {i} must be > 0 (got {radius}) — a K < 3 \
+                 hull (point_count {count}) has no area without one"
+            ));
+        }
+    }
+
     let mut hulls = Vec::with_capacity(point_counts.len());
     let mut offset = 0usize;
-    for (i, ((&count, &r), &style)) in point_counts.iter().zip(rings).zip(styles).enumerate() {
+    for (i, (((&count, &r), &radius_m), (&align_byte, &style))) in point_counts
+        .iter()
+        .zip(rings)
+        .zip(radii)
+        .zip(aligns.iter().zip(styles))
+        .enumerate()
+    {
         let n = count as usize;
         let ring: Vec<[f64; 2]> = boundaries[offset * 2..(offset + n) * 2]
             .chunks_exact(2)
             .map(|chunk| [chunk[0], chunk[1]])
             .collect();
-        if !is_convex(&ring) {
+        if n >= 3 && !is_convex(&ring) {
             return Err(format!("map_set_hulls: ring at hull {i} is not convex"));
         }
-        let ring = ring
+        let radius = hull_radius_world(&ring, radius_m);
+        let world_ring = ring
             .into_iter()
             .map(|[lng, lat]| lng_lat_to_world(lng, lat).to_array())
             .collect();
         hulls.push(Hull {
-            ring,
+            ring: world_ring,
             rings: r,
             style,
+            radius,
+            align: hull_align_from_wire(align_byte),
         });
         offset += n;
     }
@@ -145,19 +211,28 @@ fn validate_hulls(
 }
 
 /// Replaces the engine's hull set wholesale: `boundaries` is a flat (lng,
-/// lat) DEGREE buffer, hull after hull, canonical (convex) ring order;
-/// `point_counts` is each hull's point count (`>= 3`); `rings` is each
-/// hull's fractional ring count (`>= 0`, finite); `styles` is each hull's
-/// style-table index, unvalidated. `hull_count == 0` clears the field
-/// (any/null array pointers accepted in that case). Takes effect next frame
-/// (see `Engine::set_hulls`).
+/// lat) DEGREE buffer, hull after hull, canonical (convex for K >= 3) ring
+/// order; `point_counts` is each hull's point count — `K = point_count`
+/// selects the primitive (1 = circle, 2 = capsule, >= 3 = rounded convex
+/// polygon), capped at 64; `rings` is each hull's fractional ring count
+/// (`>= 0`, finite); `radii` is each hull's inflate radius in METRES
+/// (finite, `>= 0`; `> 0` required when `K < 3` — a bare point/segment has
+/// no area), converted to world units at the hull's own centroid latitude;
+/// `aligns` is each hull's rounding alignment byte (0 inside / 1 centre / 2
+/// outside; unknown bytes fall back to inside, never an error — ignored
+/// entirely when `K < 3`); `styles` is each hull's style-table index,
+/// unvalidated. `hull_count == 0` clears the field (any/null array
+/// pointers accepted in that case). Takes effect next frame (see
+/// `Engine::set_hulls`).
 ///
 /// # Safety
 /// `engine` must be null or a pointer previously returned by an init fn and
 /// not yet passed to `map_destroy`. If `hull_count > 0`: `boundaries` must
 /// be non-null and readable for `boundaries_len` contiguous f64s;
-/// `point_counts`, `rings`, `styles` must be non-null and readable for
-/// `hull_count` contiguous u32s/f32s/u8s respectively.
+/// `point_counts` must be non-null and readable for `hull_count` contiguous
+/// u32s; `rings`/`radii` must be non-null and readable for `hull_count`
+/// contiguous f32s; `aligns`/`styles` must be non-null and readable for
+/// `hull_count` contiguous u8s.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn map_set_hulls(
     engine: *mut MapEngine,
@@ -165,6 +240,8 @@ pub unsafe extern "C" fn map_set_hulls(
     boundaries_len: usize,
     point_counts: *const u32,
     rings: *const f32,
+    radii: *const f32,
+    aligns: *const u8,
     styles: *const u8,
     hull_count: usize,
 ) -> i32 {
@@ -178,7 +255,13 @@ pub unsafe extern "C" fn map_set_hulls(
             return MapStatus::Ok as i32;
         }
 
-        if boundaries.is_null() || point_counts.is_null() || rings.is_null() || styles.is_null() {
+        if boundaries.is_null()
+            || point_counts.is_null()
+            || rings.is_null()
+            || radii.is_null()
+            || aligns.is_null()
+            || styles.is_null()
+        {
             return MapStatus::InvalidArgument.fail("map_set_hulls: null array pointer");
         }
 
@@ -187,9 +270,11 @@ pub unsafe extern "C" fn map_set_hulls(
         let boundaries = unsafe { std::slice::from_raw_parts(boundaries, boundaries_len) };
         let point_counts = unsafe { std::slice::from_raw_parts(point_counts, hull_count) };
         let rings = unsafe { std::slice::from_raw_parts(rings, hull_count) };
+        let radii = unsafe { std::slice::from_raw_parts(radii, hull_count) };
+        let aligns = unsafe { std::slice::from_raw_parts(aligns, hull_count) };
         let styles = unsafe { std::slice::from_raw_parts(styles, hull_count) };
 
-        let hulls = match validate_hulls(boundaries, point_counts, rings, styles) {
+        let hulls = match validate_hulls(boundaries, point_counts, rings, radii, aligns, styles) {
             Ok(hulls) => hulls,
             Err(msg) => return MapStatus::InvalidArgument.fail(&msg),
         };
@@ -305,6 +390,8 @@ mod tests {
                 std::ptr::null(),
                 std::ptr::null(),
                 std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
                 0,
             )
         };
@@ -330,17 +417,18 @@ mod tests {
 
     #[test]
     fn validate_hulls_length_mismatch_is_rejected() {
-        let err = validate_hulls(&[], &[3, 3], &[1.0], &[0, 0]).unwrap_err();
+        let err = validate_hulls(&[], &[3, 3], &[1.0], &[1.0], &[0], &[0, 0]).unwrap_err();
         assert_eq!(
             err,
-            "map_set_hulls: point_counts len (2) != rings len (1) or styles len (2)"
+            "map_set_hulls: point_counts len (2) != rings len (1), radii len (1), \
+             aligns len (1), or styles len (2)"
         );
     }
 
     #[test]
     fn validate_hulls_boundaries_len_mismatch_is_rejected() {
         let boundaries = vec![0.0; 5]; // odd/short: not 2*3
-        let err = validate_hulls(&boundaries, &[3], &[1.0], &[0]).unwrap_err();
+        let err = validate_hulls(&boundaries, &[3], &[1.0], &[1.0], &[0], &[0]).unwrap_err();
         assert_eq!(
             err,
             "map_set_hulls: sum(point_counts)*2 (6) != boundaries_len (5)"
@@ -348,30 +436,39 @@ mod tests {
     }
 
     #[test]
-    fn validate_hulls_point_count_below_three_is_rejected() {
-        let boundaries = vec![0.0; 4]; // 2 points
-        let err = validate_hulls(&boundaries, &[2], &[1.0], &[0]).unwrap_err();
-        assert_eq!(err, "map_set_hulls: point_count at hull 0 < 3 (got 2)");
+    fn validate_hulls_zero_point_count_is_rejected() {
+        let err = validate_hulls(&[], &[0], &[1.0], &[1.0], &[0], &[0]).unwrap_err();
+        assert_eq!(err, "map_set_hulls: point_count at hull 0 < 1 (got 0)");
+    }
+
+    #[test]
+    fn validate_hulls_point_count_over_the_cap_is_rejected() {
+        let boundaries = vec![0.0; 130]; // 65 points
+        let err = validate_hulls(&boundaries, &[65], &[1.0], &[1.0], &[0], &[0]).unwrap_err();
+        assert_eq!(
+            err,
+            "map_set_hulls: point_count at hull 0 exceeds the 64-point cap (got 65)"
+        );
     }
 
     #[test]
     fn validate_hulls_non_finite_lng_lat_is_rejected() {
         let boundaries = vec![0.0, 0.0, 1.0, 1.0, f64::NAN, 2.0];
-        let err = validate_hulls(&boundaries, &[3], &[1.0], &[0]).unwrap_err();
+        let err = validate_hulls(&boundaries, &[3], &[1.0], &[1.0], &[0], &[0]).unwrap_err();
         assert_eq!(err, "map_set_hulls: non-finite lng/lat at point 2");
     }
 
     #[test]
     fn validate_hulls_out_of_range_lat_is_rejected() {
         let boundaries = vec![0.0, 0.0, 1.0, 90.0, 1.0, 2.0];
-        let err = validate_hulls(&boundaries, &[3], &[1.0], &[0]).unwrap_err();
+        let err = validate_hulls(&boundaries, &[3], &[1.0], &[1.0], &[0], &[0]).unwrap_err();
         assert_eq!(err, "map_set_hulls: lat out of range at point 1: 90");
     }
 
     #[test]
     fn validate_hulls_negative_rings_is_rejected() {
         let boundaries = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0];
-        let err = validate_hulls(&boundaries, &[3], &[-1.0], &[0]).unwrap_err();
+        let err = validate_hulls(&boundaries, &[3], &[-1.0], &[1.0], &[0], &[0]).unwrap_err();
         assert_eq!(
             err,
             "map_set_hulls: rings at hull 0 must be finite and >= 0 (got -1)"
@@ -381,11 +478,60 @@ mod tests {
     #[test]
     fn validate_hulls_nan_rings_is_rejected() {
         let boundaries = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0];
-        let err = validate_hulls(&boundaries, &[3], &[f32::NAN], &[0]).unwrap_err();
+        let err = validate_hulls(&boundaries, &[3], &[f32::NAN], &[1.0], &[0], &[0]).unwrap_err();
         assert_eq!(
             err,
             "map_set_hulls: rings at hull 0 must be finite and >= 0 (got NaN)"
         );
+    }
+
+    #[test]
+    fn validate_hulls_negative_radius_is_rejected() {
+        let boundaries = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0];
+        let err = validate_hulls(&boundaries, &[3], &[1.0], &[-2.0], &[0], &[0]).unwrap_err();
+        assert_eq!(
+            err,
+            "map_set_hulls: radius at hull 0 must be finite and >= 0 (got -2)"
+        );
+    }
+
+    #[test]
+    fn validate_hulls_nan_radius_is_rejected() {
+        let boundaries = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0];
+        let err = validate_hulls(&boundaries, &[3], &[1.0], &[f32::NAN], &[0], &[0]).unwrap_err();
+        assert_eq!(
+            err,
+            "map_set_hulls: radius at hull 0 must be finite and >= 0 (got NaN)"
+        );
+    }
+
+    #[test]
+    fn validate_hulls_zero_radius_on_a_circle_is_rejected() {
+        let boundaries = vec![0.0, 0.0];
+        let err = validate_hulls(&boundaries, &[1], &[1.0], &[0.0], &[0], &[0]).unwrap_err();
+        assert_eq!(
+            err,
+            "map_set_hulls: radius at hull 0 must be > 0 (got 0) — a K < 3 hull \
+             (point_count 1) has no area without one"
+        );
+    }
+
+    #[test]
+    fn validate_hulls_zero_radius_on_a_capsule_is_rejected() {
+        let boundaries = vec![0.0, 0.0, 1.0, 0.0];
+        let err = validate_hulls(&boundaries, &[2], &[1.0], &[0.0], &[0], &[0]).unwrap_err();
+        assert_eq!(
+            err,
+            "map_set_hulls: radius at hull 0 must be > 0 (got 0) — a K < 3 hull \
+             (point_count 2) has no area without one"
+        );
+    }
+
+    #[test]
+    fn validate_hulls_zero_radius_on_a_polygon_is_accepted() {
+        let boundaries = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0];
+        let hulls = validate_hulls(&boundaries, &[3], &[1.0], &[0.0], &[0], &[0]).unwrap();
+        assert_eq!(hulls[0].radius, 0.0);
     }
 
     #[test]
@@ -398,20 +544,58 @@ mod tests {
             2.0, 2.0, // p3
             0.0, 2.0, // p4
         ];
-        let err = validate_hulls(&boundaries, &[5], &[1.0], &[0]).unwrap_err();
+        let err = validate_hulls(&boundaries, &[5], &[1.0], &[1.0], &[0], &[0]).unwrap_err();
         assert_eq!(err, "map_set_hulls: ring at hull 0 is not convex");
+    }
+
+    #[test]
+    fn validate_hulls_convexity_is_not_checked_below_k_3() {
+        // A 2-point "ring" can't be convex/non-convex; the check must skip.
+        let boundaries = vec![0.0, 0.0, 1.0, 1.0];
+        let hulls = validate_hulls(&boundaries, &[2], &[1.0], &[1.0], &[0], &[0]).unwrap();
+        assert_eq!(hulls.len(), 1);
     }
 
     #[test]
     fn validate_hulls_happy_path_packs_ring_and_converts_degrees() {
         let boundaries = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0];
-        let hulls = validate_hulls(&boundaries, &[4], &[2.5], &[7]).unwrap();
+        let hulls = validate_hulls(&boundaries, &[4], &[2.5], &[1.0], &[0], &[7]).unwrap();
         assert_eq!(hulls.len(), 1);
         assert_eq!(hulls[0].rings, 2.5);
         assert_eq!(hulls[0].style, 7);
         assert_eq!(hulls[0].ring.len(), 4);
+        assert_eq!(hulls[0].align, HullAlign::Inside);
         let expected_origin = lng_lat_to_world(0.0, 0.0).to_array();
         assert_eq!(hulls[0].ring[0], expected_origin);
+    }
+
+    #[test]
+    fn validate_hulls_converts_radius_metres_to_world_units_at_the_centroid_latitude() {
+        // A tiny ring near the equator: world_units_per_metre(0) is a known
+        // constant, so the expected world radius is checkable exactly.
+        let boundaries = vec![0.0, 0.0, 0.001, 0.0, 0.001, 0.001, 0.0, 0.001];
+        let hulls = validate_hulls(&boundaries, &[4], &[1.0], &[100.0], &[0], &[0]).unwrap();
+        let expected = 100.0 * world_units_per_metre(0.0005); // centroid lat
+        assert!(
+            (hulls[0].radius - expected).abs() < 1e-12,
+            "got {} want {expected}",
+            hulls[0].radius
+        );
+    }
+
+    #[test]
+    fn validate_hulls_alignment_bytes_map_and_unknown_falls_back_to_inside() {
+        let boundaries = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0];
+        for (byte, expected) in [
+            (0u8, HullAlign::Inside),
+            (1, HullAlign::Centre),
+            (2, HullAlign::Outside),
+            (3, HullAlign::Inside),
+            (255, HullAlign::Inside),
+        ] {
+            let hulls = validate_hulls(&boundaries, &[3], &[1.0], &[1.0], &[byte], &[0]).unwrap();
+            assert_eq!(hulls[0].align, expected, "byte {byte}");
+        }
     }
 
     #[test]
@@ -419,7 +603,7 @@ mod tests {
         // The wrapper short-circuits `hull_count == 0` before ever calling
         // this, but the pure function agrees independently: empty in,
         // empty (not rejected) out.
-        let hulls = validate_hulls(&[], &[], &[], &[]).unwrap();
+        let hulls = validate_hulls(&[], &[], &[], &[], &[], &[]).unwrap();
         assert!(hulls.is_empty());
     }
 

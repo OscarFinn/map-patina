@@ -4,10 +4,12 @@ library;
 
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data' show Float32List, Float64List;
 import 'dart:ui' show Color;
 
 import 'package:ffi/ffi.dart' show Utf8, Utf8Pointer, StringUtf8Pointer, malloc;
+import 'package:flutter/foundation.dart' show debugPrint;
 
 import 'hulls.dart' show Hull, HullStyle;
 import 'patina.dart' show PatinaCell;
@@ -185,6 +187,8 @@ typedef _MapSetHullsNative =
       IntPtr boundariesLen,
       Pointer<Uint32> pointCounts,
       Pointer<Float> rings,
+      Pointer<Float> radii,
+      Pointer<Uint8> aligns,
       Pointer<Uint8> styles,
       IntPtr hullCount,
     );
@@ -195,6 +199,8 @@ typedef _MapSetHullsDart =
       int boundariesLen,
       Pointer<Uint32> pointCounts,
       Pointer<Float> rings,
+      Pointer<Float> radii,
+      Pointer<Uint8> aligns,
       Pointer<Uint8> styles,
       int hullCount,
     );
@@ -226,6 +232,64 @@ typedef _MapSetPatinaCellsDart =
       Pointer<Uint8> strengths,
       int cellCount,
     );
+
+/// [mapSetHulls]'s vertex cap (D2, `MAX_HULL_POINTS` in map-ffi's
+/// `hulls.rs`) -- the FFI rejects a ring over this loudly;
+/// [_simplifyRingToCap] keeps this binding under the cap so it never sees
+/// the violation.
+const int _hullVertexCap = 64;
+
+/// Absolute turn angle (radians, `0..pi`) the boundary makes at `curr`,
+/// between edges `prev->curr` and `curr->next` -- `0` is dead straight, `pi`
+/// a full reversal. Flat (lng, lat) pairs; the angle is scale-invariant so
+/// degrees work as well as any projected unit for this comparison.
+double _turnAngle(List<double> prev, List<double> curr, List<double> next) {
+  final ax = curr[0] - prev[0], ay = curr[1] - prev[1];
+  final bx = next[0] - curr[0], by = next[1] - curr[1];
+  final cross = ax * by - ay * bx;
+  final dot = ax * bx + ay * by;
+  return math.atan2(cross, dot).abs();
+}
+
+/// D2's graceful path: if `ring` (flat lng/lat pairs, hull index `hullIndex`
+/// for the warning) exceeds [_hullVertexCap] points, repeatedly removes the
+/// vertex with the shallowest turn angle until it's at the cap --
+/// deterministic, convex in and out (dropping any vertex from a convex ring
+/// leaves it convex), bounded error (the shallowest-turn vertices contribute
+/// least to the silhouette). No-op under the cap. Logs a one-line warning
+/// naming the hull and its original point count so the app learns of the
+/// simplification without losing the hull.
+Float64List _simplifyRingToCap(Float64List ring, int hullIndex) {
+  final originalCount = ring.length ~/ 2;
+  if (originalCount <= _hullVertexCap) return ring;
+
+  final points = [
+    for (var i = 0; i < originalCount; i++) [ring[i * 2], ring[i * 2 + 1]],
+  ];
+  while (points.length > _hullVertexCap) {
+    final n = points.length;
+    var shallowestIndex = 0;
+    var shallowestAngle = double.infinity;
+    for (var i = 0; i < n; i++) {
+      final angle = _turnAngle(
+        points[(i - 1 + n) % n],
+        points[i],
+        points[(i + 1) % n],
+      );
+      if (angle < shallowestAngle) {
+        shallowestAngle = angle;
+        shallowestIndex = i;
+      }
+    }
+    points.removeAt(shallowestIndex);
+  }
+
+  debugPrint(
+    'MapPatina: hull $hullIndex ring simplified from $originalCount to '
+    '$_hullVertexCap points (FFI cap)',
+  );
+  return Float64List.fromList([for (final p in points) ...p]);
+}
 
 /// Hand-written bindings for the map engine's C ABI.
 /// Android: loads `libmap_ffi.so` (already resident via Kotlin's
@@ -461,36 +525,59 @@ class MapBindings {
     }
   }
 
-  /// Replaces [engine]'s hull set wholesale. [hulls] packs into four native
+  /// Replaces [engine]'s hull set wholesale. [hulls] packs into six native
   /// arrays (flat lng/lat degree boundaries, point counts, ring counts,
-  /// style indices) -- see [Hull]. An empty list clears the set. Not a hot
+  /// radii, alignment bytes, style indices) -- see [Hull]. Rings over the
+  /// FFI's 64-point cap are simplified first (see [_simplifyRingToCap]): the
+  /// FFI never sees more than 64. An empty list clears the set. Not a hot
   /// path (content cadence, like [mapSetPatinaCells]): mallocs native
   /// buffers per call.
   int mapSetHulls(Pointer<Void> engine, List<Hull> hulls) {
     if (hulls.isEmpty) {
-      return _mapSetHulls(engine, nullptr, 0, nullptr, nullptr, nullptr, 0);
+      return _mapSetHulls(
+        engine,
+        nullptr,
+        0,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        0,
+      );
     }
 
-    final totalPoints = hulls.fold<int>(
+    final packedRings = [
+      for (var i = 0; i < hulls.length; i++)
+        _simplifyRingToCap(hulls[i].ring, i),
+    ];
+    final totalPoints = packedRings.fold<int>(
       0,
-      (sum, hull) => sum + hull.ring.length ~/ 2,
+      (sum, ring) => sum + ring.length ~/ 2,
     );
     final boundariesBuf = malloc<Double>(totalPoints * 2);
     final pointCountsBuf = malloc<Uint32>(hulls.length);
     final ringsBuf = malloc<Float>(hulls.length);
+    final radiiBuf = malloc<Float>(hulls.length);
+    final alignsBuf = malloc<Uint8>(hulls.length);
     final stylesBuf = malloc<Uint8>(hulls.length);
     try {
       final boundariesView = boundariesBuf.asTypedList(totalPoints * 2);
       final pointCountsView = pointCountsBuf.asTypedList(hulls.length);
       final ringsView = ringsBuf.asTypedList(hulls.length);
+      final radiiView = radiiBuf.asTypedList(hulls.length);
+      final alignsView = alignsBuf.asTypedList(hulls.length);
       final stylesView = stylesBuf.asTypedList(hulls.length);
       var offset = 0;
       for (var i = 0; i < hulls.length; i++) {
         final hull = hulls[i];
-        boundariesView.setAll(offset, hull.ring);
-        offset += hull.ring.length;
-        pointCountsView[i] = hull.ring.length ~/ 2;
+        final ring = packedRings[i];
+        boundariesView.setAll(offset, ring);
+        offset += ring.length;
+        pointCountsView[i] = ring.length ~/ 2;
         ringsView[i] = hull.rings;
+        radiiView[i] = hull.radiusM;
+        alignsView[i] = hull.align.wire;
         stylesView[i] = hull.style;
       }
       return _mapSetHulls(
@@ -499,6 +586,8 @@ class MapBindings {
         totalPoints * 2,
         pointCountsBuf,
         ringsBuf,
+        radiiBuf,
+        alignsBuf,
         stylesBuf,
         hulls.length,
       );
@@ -506,6 +595,8 @@ class MapBindings {
       malloc.free(boundariesBuf);
       malloc.free(pointCountsBuf);
       malloc.free(ringsBuf);
+      malloc.free(radiiBuf);
+      malloc.free(alignsBuf);
       malloc.free(stylesBuf);
     }
   }

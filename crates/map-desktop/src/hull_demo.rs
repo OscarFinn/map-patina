@@ -8,7 +8,7 @@
 use glam::DVec2;
 
 use map_core::camera::{Camera, world_units_per_metre, world_y_to_lat};
-use map_core::render::{Engine, Hull, HullStyleEntry};
+use map_core::render::{Engine, Hull, HullAlign, HullStyleEntry};
 
 /// Regular-hull mode's ring radius, ground metres (~600m across).
 const REGULAR_RADIUS_M: f64 = 300.0;
@@ -41,6 +41,24 @@ const GALLERY_COLUMNS: usize = 4;
 // Spacing exceeds the diameter, so even adjacent (non-diagonal) hulls'
 // strips never touch.
 const _: () = assert!(GALLERY_SPACING_M > 2.0 * GALLERY_RADIUS_M);
+
+/// Rounded mode's ring count — one plain value, since this mode compares
+/// shape/radius/alignment, not style.
+const ROUNDED_RINGS: f32 = 2.0;
+/// Rounded mode's circle radius, ground metres.
+const ROUNDED_CIRCLE_RADIUS_M: f64 = 120.0;
+/// Rounded mode's capsule half-length and radius, ground metres.
+const ROUNDED_CAPSULE_HALF_LENGTH_M: f64 = 150.0;
+const ROUNDED_CAPSULE_RADIUS_M: f64 = 80.0;
+/// Rounded mode's alignment-trio polygon half-size and rounding radius,
+/// ground metres — chunky relative to the polygon so inside/centre/outside
+/// are visibly different from one another.
+const ROUNDED_TRIO_POLY_RADIUS_M: f64 = 150.0;
+const ROUNDED_TRIO_RADIUS_M: f64 = 100.0;
+/// Rounded mode's row spacing (centre-to-centre), ground metres — clear of
+/// the widest pair of adjacent shapes (capsule half-width 230 + trio
+/// half-width 250) with margin.
+const ROUNDED_SPACING_M: f64 = 600.0;
 
 /// Entries 0-7's shared edge colour, sRGB `#RRGGBB` — every hull shows the
 /// same edge->interior gradient; colour-by-style is an app concern, not
@@ -150,7 +168,7 @@ fn demo_styles() -> Vec<HullStyleEntry> {
 }
 
 /// `H` keybind cycle state: off -> regular -> sliver -> overlapping pair ->
-/// gallery -> off.
+/// gallery -> rounded -> off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Mode {
     #[default]
@@ -159,6 +177,7 @@ pub enum Mode {
     Sliver,
     OverlappingPair,
     Gallery,
+    Rounded,
 }
 
 impl Mode {
@@ -168,7 +187,8 @@ impl Mode {
             Mode::Regular => Mode::Sliver,
             Mode::Sliver => Mode::OverlappingPair,
             Mode::OverlappingPair => Mode::Gallery,
-            Mode::Gallery => Mode::Off,
+            Mode::Gallery => Mode::Rounded,
+            Mode::Rounded => Mode::Off,
         }
     }
 }
@@ -199,11 +219,15 @@ pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) {
             ),
             rings: REGULAR_RINGS,
             style: style_for_rings(REGULAR_RINGS),
+            radius: 0.0,
+            align: HullAlign::Inside,
         }],
         Mode::Sliver => vec![Hull {
             ring: sliver_ring(centre, world_per_m),
             rings: SLIVER_RINGS,
             style: style_for_rings(SLIVER_RINGS),
+            radius: 0.0,
+            align: HullAlign::Inside,
         }],
         Mode::OverlappingPair => vec![
             Hull {
@@ -216,6 +240,8 @@ pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) {
                 ),
                 rings: PAIR_RINGS,
                 style: style_for_rings(PAIR_RINGS),
+                radius: 0.0,
+                align: HullAlign::Inside,
             },
             Hull {
                 ring: regular_ring(
@@ -227,9 +253,12 @@ pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) {
                 ),
                 rings: PAIR_RINGS,
                 style: GHOST_INDEX,
+                radius: 0.0,
+                align: HullAlign::Inside,
             },
         ],
         Mode::Gallery => gallery_hulls(centre, world_per_m),
+        Mode::Rounded => rounded_hulls(centre, world_per_m),
     };
     engine.set_hulls(&hulls);
 }
@@ -280,13 +309,112 @@ fn gallery_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
                 ),
                 rings,
                 style: style_for_rings(rings),
+                radius: 0.0,
+                align: HullAlign::Inside,
             }
         })
         .collect()
 }
 
+/// A single-point ring (K = 1, circle) `offset_m` (east/north, ground
+/// metres) from `centre` — the hull's own `radius` supplies the shape.
+fn point_ring(centre: DVec2, world_per_m: f64, offset_m: DVec2) -> Vec<[f64; 2]> {
+    vec![[
+        centre.x + offset_m.x * world_per_m,
+        centre.y - offset_m.y * world_per_m,
+    ]]
+}
+
+/// A two-point ring (K = 2, capsule skeleton): a `half_length_m`-long
+/// east-west segment centred `offset_m` from `centre`.
+fn capsule_ring(
+    centre: DVec2,
+    world_per_m: f64,
+    offset_m: DVec2,
+    half_length_m: f64,
+) -> Vec<[f64; 2]> {
+    [-half_length_m, half_length_m]
+        .into_iter()
+        .map(|dx_m| {
+            [
+                centre.x + (offset_m.x + dx_m) * world_per_m,
+                centre.y - offset_m.y * world_per_m,
+            ]
+        })
+        .collect()
+}
+
+/// Rounded mode's five hulls, laid out in a row centred on `centre`: a
+/// circle (K = 1), a capsule (K = 2), then the SAME polygon rounded at
+/// inside/centre/outside alignment with a chunky radius — directly
+/// comparable side by side.
+fn rounded_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
+    let row_x = |slot: f64| DVec2::new(slot * ROUNDED_SPACING_M, 0.0);
+
+    vec![
+        Hull {
+            ring: point_ring(centre, world_per_m, row_x(-2.0)),
+            rings: ROUNDED_RINGS,
+            style: style_for_rings(ROUNDED_RINGS),
+            radius: ROUNDED_CIRCLE_RADIUS_M * world_per_m,
+            align: HullAlign::Inside, // ignored for K = 1
+        },
+        Hull {
+            ring: capsule_ring(
+                centre,
+                world_per_m,
+                row_x(-1.0),
+                ROUNDED_CAPSULE_HALF_LENGTH_M,
+            ),
+            rings: ROUNDED_RINGS,
+            style: style_for_rings(ROUNDED_RINGS),
+            radius: ROUNDED_CAPSULE_RADIUS_M * world_per_m,
+            align: HullAlign::Inside, // ignored for K = 2
+        },
+        Hull {
+            ring: regular_ring(
+                centre,
+                world_per_m,
+                row_x(0.0),
+                ROUNDED_TRIO_POLY_RADIUS_M,
+                REGULAR_POINTS,
+            ),
+            rings: ROUNDED_RINGS,
+            style: style_for_rings(ROUNDED_RINGS),
+            radius: ROUNDED_TRIO_RADIUS_M * world_per_m,
+            align: HullAlign::Inside,
+        },
+        Hull {
+            ring: regular_ring(
+                centre,
+                world_per_m,
+                row_x(1.0),
+                ROUNDED_TRIO_POLY_RADIUS_M,
+                REGULAR_POINTS,
+            ),
+            rings: ROUNDED_RINGS,
+            style: style_for_rings(ROUNDED_RINGS),
+            radius: ROUNDED_TRIO_RADIUS_M * world_per_m,
+            align: HullAlign::Centre,
+        },
+        Hull {
+            ring: regular_ring(
+                centre,
+                world_per_m,
+                row_x(2.0),
+                ROUNDED_TRIO_POLY_RADIUS_M,
+                REGULAR_POINTS,
+            ),
+            rings: ROUNDED_RINGS,
+            style: style_for_rings(ROUNDED_RINGS),
+            radius: ROUNDED_TRIO_RADIUS_M * world_per_m,
+            align: HullAlign::Outside,
+        },
+    ]
+}
+
 /// A long thin rectangle centred on `centre` — proves the strip-depth
-/// inradius clamp (`hull_field::strip_depth`).
+/// inradius clamp (`hull_field::strip_depth_from`).
 fn sliver_ring(centre: DVec2, world_per_m: f64) -> Vec<[f64; 2]> {
     let corners_m = [
         (-SLIVER_HALF_LENGTH_M, -SLIVER_HALF_WIDTH_M),
@@ -318,12 +446,13 @@ mod tests {
     }
 
     #[test]
-    fn mode_cycles_off_regular_sliver_pair_gallery_off() {
+    fn mode_cycles_off_regular_sliver_pair_gallery_rounded_off() {
         assert_eq!(Mode::Off.next(), Mode::Regular);
         assert_eq!(Mode::Regular.next(), Mode::Sliver);
         assert_eq!(Mode::Sliver.next(), Mode::OverlappingPair);
         assert_eq!(Mode::OverlappingPair.next(), Mode::Gallery);
-        assert_eq!(Mode::Gallery.next(), Mode::Off);
+        assert_eq!(Mode::Gallery.next(), Mode::Rounded);
+        assert_eq!(Mode::Rounded.next(), Mode::Off);
     }
 
     #[test]
@@ -366,5 +495,24 @@ mod tests {
         for (i, hull) in hulls.iter().enumerate() {
             assert_eq!(hull.style, i as u8);
         }
+    }
+
+    #[test]
+    fn rounded_hulls_are_a_circle_a_capsule_and_the_alignment_trio() {
+        let camera = test_camera();
+        let centre = camera.pose().centre;
+        let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
+        let hulls = rounded_hulls(centre, world_per_m);
+
+        assert_eq!(hulls.len(), 5);
+        assert_eq!(hulls[0].ring.len(), 1, "circle: K = 1");
+        assert_eq!(hulls[1].ring.len(), 2, "capsule: K = 2");
+        for hull in &hulls[2..] {
+            assert_eq!(hull.ring.len(), REGULAR_POINTS, "trio: same polygon");
+            assert_eq!(hull.radius, ROUNDED_TRIO_RADIUS_M * world_per_m);
+        }
+        assert_eq!(hulls[2].align, HullAlign::Inside);
+        assert_eq!(hulls[3].align, HullAlign::Centre);
+        assert_eq!(hulls[4].align, HullAlign::Outside);
     }
 }

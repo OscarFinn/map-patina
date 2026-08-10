@@ -14,16 +14,40 @@ use super::hull_ramp::HullStyleEntry;
 use super::strength_field::STRENGTH_FORMAT;
 use crate::camera::Camera;
 
-/// One hull: a convex boundary ring (normalized-mercator world coords, >= 3
-/// points, CONVEX — FFI validated) plus a fractional ring count and a
-/// style-table index. List order is z-order: with a replace blend and one
+/// One hull: a convex boundary ring (normalized-mercator world coords) plus
+/// an inflate radius, a rounding alignment, a fractional ring count, and a
+/// style-table index. `ring.len()` (K) selects the primitive: K = 1 is a
+/// circle (`radius` is its true radius), K = 2 a capsule (its skeleton
+/// segment), K >= 3 a rounded convex polygon — FFI-validated convex,
+/// `radius >= 0`. List order is z-order: with a replace blend and one
 /// instanced draw call, appending in list order gives painter's semantics
-/// for overlaps (see `build_sdf_pipeline`).
+/// for overlaps (see `build_pipeline`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hull {
     pub ring: Vec<[f64; 2]>,
     pub rings: f32,
     pub style: u8,
+    /// Inflate radius, world units (metres converted at the FFI boundary,
+    /// at the hull's own centroid latitude — plan D1). The primitive's
+    /// rounding radius for K >= 3; the shape's own radius for K = 1/2.
+    pub radius: f64,
+    /// Rounding alignment relative to `ring` (plan D5). Ignored for K < 3
+    /// (documented: a point/segment has no interior to align against).
+    pub align: HullAlign,
+}
+
+/// Where a hull's rounded footprint sits relative to the data ring `Hull`
+/// carries (plan D5): `Inside` keeps the footprint within the original ring
+/// (erode by the full radius, then inflate by it); `Centre` straddles the
+/// ring (erode by half the radius, inflate by the full radius); `Outside`
+/// leaves the ring untouched and inflates outward (pure Minkowski sum).
+/// Meaningless for K < 3 — `Hull::align` is ignored there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HullAlign {
+    #[default]
+    Inside,
+    Centre,
+    Outside,
 }
 
 /// `Hull::rings` quantisation step: bakes to 1/32-ring increments (~8 rings
@@ -107,7 +131,7 @@ fn edge_inward_normals(ring: &[[f64; 2]]) -> Vec<DVec2> {
 
 /// Min distance from `centroid` to any of `ring`'s edge lines — an
 /// approximate inradius (exact for a regular polygon, an underestimate
-/// otherwise). `strip_depth`'s geometry backstop.
+/// otherwise). `strip_depth_from`'s geometry backstop.
 fn approx_inradius(ring: &[[f64; 2]], normals: &[DVec2], centroid: DVec2) -> f64 {
     ring.iter()
         .zip(normals)
@@ -116,7 +140,9 @@ fn approx_inradius(ring: &[[f64; 2]], normals: &[DVec2], centroid: DVec2) -> f64
 }
 
 /// Longest pairwise vertex distance in `ring` — the hull's visual size (its
-/// long dimension), unlike inradius which measures the thin one.
+/// long dimension), unlike inradius which measures the thin one. `0.0` for
+/// a single-point ring (no pairs) — exactly a circle's own extent
+/// contribution (its radius already supplies the size).
 fn max_extent(ring: &[[f64; 2]]) -> f64 {
     let mut max = 0.0f64;
     for i in 0..ring.len() {
@@ -133,18 +159,64 @@ fn max_extent(ring: &[[f64; 2]]) -> f64 {
 /// old 0.25x-inradius look there.
 const STRIP_EXTENT_FRAC: f64 = 0.20;
 
-/// Edge-strip depth for `ring`: proportional to its longest extent (so a
-/// long thin sliver gets a strip sized off its visible length, not its thin
-/// cross-section), clamped to the full inradius so `d` never needs more than
-/// the incentre to saturate. Centroid-based `approx_inradius` never exceeds
-/// the true inradius (centroid is one candidate point among the sup the
-/// true inradius takes over), so the clamp is conservative. At the clamp a
-/// thin hull's strip fills its whole cross-section — gradient rim-to-rim,
-/// interior collapsed to a point.
-fn strip_depth(ring: &[[f64; 2]], normals: &[DVec2], centroid: DVec2) -> f64 {
-    let extent = max_extent(ring);
-    let inradius = approx_inradius(ring, normals, centroid);
+/// Edge-strip depth from an already-measured `extent`/`inradius` pair:
+/// proportional to extent (so a long thin sliver gets a strip sized off its
+/// visible length, not its thin cross-section), clamped to the full
+/// inradius so `d` never needs more than the incentre to saturate. Shared
+/// by every hull shape (K = 1/2/3+) — callers measure extent/inradius on
+/// whichever ring the shape's final, rounded footprint has (plan D5: the
+/// FINAL shape, not the bare data ring).
+fn strip_depth_from(extent: f64, inradius: f64) -> f64 {
     (STRIP_EXTENT_FRAC * extent).min(inradius)
+}
+
+/// Erodes convex `ring` (winding-normalized, with `normals` its inward edge
+/// normals) inward by `amount`: intersects the `amount`-offset half-plane of
+/// every edge, in edge order — convex-polygon erosion via successive
+/// half-plane clipping. Vertices whose edges vanish under the offset drop
+/// naturally (Sutherland-Hodgman); falls back to a single point at `ring`'s
+/// own centroid if `amount` erodes the polygon away entirely (callers clamp
+/// `amount` to the ring's inradius first, so this is a numerical-robustness
+/// backstop, not the common case).
+fn erode_ring(ring: &[[f64; 2]], normals: &[DVec2], amount: f64) -> Vec<[f64; 2]> {
+    if amount <= 0.0 {
+        return ring.to_vec();
+    }
+    let mut poly: Vec<DVec2> = ring.iter().map(|&[x, y]| DVec2::new(x, y)).collect();
+    for (i, &[x, y]) in ring.iter().enumerate() {
+        if poly.is_empty() {
+            break;
+        }
+        let edge_point = DVec2::new(x, y) + normals[i] * amount;
+        poly = clip_half_plane(&poly, edge_point, normals[i]);
+    }
+    if poly.is_empty() {
+        let centre = ring_centroid(ring);
+        return vec![[centre.x, centre.y]];
+    }
+    poly.into_iter().map(|p| [p.x, p.y]).collect()
+}
+
+/// One erosion step: Sutherland-Hodgman clip of convex `poly` against the
+/// half-plane `{p : n . (p - edge_point) >= 0}`. Keeps in-half vertices,
+/// inserts an intersection point at each in/out edge crossing.
+fn clip_half_plane(poly: &[DVec2], edge_point: DVec2, n: DVec2) -> Vec<DVec2> {
+    let side = |p: DVec2| n.dot(p - edge_point);
+    let len = poly.len();
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let curr = poly[i];
+        let prev = poly[(i + len - 1) % len];
+        let (curr_side, prev_side) = (side(curr), side(prev));
+        if (prev_side >= 0.0) != (curr_side >= 0.0) {
+            let t = prev_side / (prev_side - curr_side);
+            out.push(prev + (curr - prev) * t);
+        }
+        if curr_side >= 0.0 {
+            out.push(curr);
+        }
+    }
+    out
 }
 
 /// Placement transform for the hull pass: camera matrix x anchor
@@ -164,20 +236,20 @@ pub(super) const DEFAULT_HULL_STYLES: [HullStyleEntry; 2] = [
     HullStyleEntry::new([128, 128, 128, 140], [128, 128, 128, 0], 0),
 ];
 
-// SDF hull pass: draws one instance per hull over the engine's shared
-// unit-quad buffer (`render::mod`'s band-overlay/mask-pass one),
+// Hull pass: draws one instance per hull over the engine's shared unit-quad
+// buffer (`render::mod`'s band-overlay/mask-pass one),
 // `@builtin(instance_index)` indexing straight into the record storage
-// buffer below — see `build_sdf_pipeline`'s doc for why that beats a
-// per-vertex hull-index attribute here.
+// buffer below — see `build_pipeline`'s doc for why that beats a per-vertex
+// hull-index attribute here.
 
-/// Per-hull SDF record: `offset`/`count` index this hull's ring within the
-/// flat vertex storage buffer; `bbox_min`/`bbox_max` (anchor-relative) place
-/// the instanced unit quad, already inflation-ready (adding a radius here
-/// is `ring_bbox`'s job, not this struct's); `strip_depth`/`rings_q`/`style`
-/// bake the per-hull curve/wire values `hull_sdf.wgsl`'s fragment reads.
-/// Flat scalars only (no `[f32;2]`/vec members) so this matches
-/// `hull_sdf.wgsl`'s `HullRecord` byte-for-byte with no host/device
-/// alignment padding to reason about.
+/// Per-hull SDF record: `offset`/`count` index this hull's (possibly
+/// eroded — plan D5) ring within the flat vertex storage buffer;
+/// `bbox_min`/`bbox_max` (anchor-relative) place the instanced unit quad,
+/// already inflated by `radius` (`ring_bbox`'s job); `strip_depth`/
+/// `rings_q`/`style`/`radius` bake the per-hull curve/wire/shape values
+/// `hull_sdf.wgsl`'s fragment reads. Flat scalars only (no `[f32;2]`/vec
+/// members) so this matches `hull_sdf.wgsl`'s `HullRecord` byte-for-byte
+/// with no host/device alignment padding to reason about.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct HullRecord {
@@ -186,6 +258,7 @@ struct HullRecord {
     strip_depth: f32,
     rings_q: f32,
     style: f32,
+    radius: f32,
     bbox_min_x: f32,
     bbox_min_y: f32,
     bbox_max_x: f32,
@@ -194,8 +267,8 @@ struct HullRecord {
 
 /// One hull set's GPU-resident SDF resources: a flat anchor-relative ring-
 /// point buffer plus one `HullRecord` per hull, bound as
-/// `sdf_bind_group_layout` expects.
-pub(super) struct SdfHullSet {
+/// `bind_group_layout` expects.
+pub(super) struct HullSet {
     // Held only so the wgpu resources outlive `bind_group`'s use each frame
     // — never read directly (`render::mod`'s offscreen-target
     // texture/view pairing follows the same belt-and-braces convention).
@@ -207,10 +280,12 @@ pub(super) struct SdfHullSet {
     pub hull_count: u32,
 }
 
-/// Anchor-relative bounding box of `ring`, inflated by `r` — `r` is always
-/// 0.0 at every call site this step (radius isn't plumbed yet); passing it
-/// through here rather than hardcoding it is what makes wiring a real
-/// per-hull radius later a one-line change at the call site.
+/// Anchor-relative bounding box of `ring`, inflated by `r` — the caller
+/// passes the hull's FINAL ring (original, or the eroded core for `Inside`/
+/// `Centre` alignment — plan D5) and its full radius, so this always
+/// returns the finished shape's bbox: exact, since a convex ring's bbox
+/// grows by exactly `r` on every side under a Minkowski sum with a disk of
+/// radius `r`.
 fn ring_bbox(ring: &[[f64; 2]], anchor: DVec2, r: f64) -> ([f32; 2], [f32; 2]) {
     let mut min = DVec2::splat(f64::INFINITY);
     let mut max = DVec2::splat(f64::NEG_INFINITY);
@@ -227,18 +302,18 @@ fn ring_bbox(ring: &[[f64; 2]], anchor: DVec2, r: f64) -> ([f32; 2], [f32; 2]) {
     )
 }
 
-/// Bind group layout for the SDF pass's two storage buffers: the flat ring-
-/// point list (fragment-only — only the per-edge distance loop reads it)
-/// and the per-hull record list (vertex needs it for bbox placement,
+/// Bind group layout for the hull pass's two storage buffers: the flat
+/// ring-point list (fragment-only — only the per-edge distance loop reads
+/// it) and the per-hull record list (vertex needs it for bbox placement,
 /// fragment for the rest). Both read-only: this pass never writes them.
-pub(super) fn sdf_bind_group_layout(device: &Device) -> wgpu::BindGroupLayout {
+pub(super) fn bind_group_layout(device: &Device) -> wgpu::BindGroupLayout {
     let read_only_storage = wgpu::BindingType::Buffer {
         ty: wgpu::BufferBindingType::Storage { read_only: true },
         has_dynamic_offset: false,
         min_binding_size: None,
     };
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("SDF Hull Bind Group Layout"),
+        label: Some("Hull Bind Group Layout"),
         entries: &[
             wgpu::BindGroupLayoutEntry {
                 binding: 0,
@@ -256,43 +331,68 @@ pub(super) fn sdf_bind_group_layout(device: &Device) -> wgpu::BindGroupLayout {
     })
 }
 
-/// Builds `hulls`' SDF-path GPU resources plus the anchor they're relative
-/// to. `None` for an empty set (storage buffers can't be zero-sized, and
-/// there's nothing to draw anyway).
-pub(super) fn build_sdf_hull_set(
-    device: &Device,
-    hulls: &[Hull],
-    bind_group_layout: &wgpu::BindGroupLayout,
-) -> (Option<SdfHullSet>, DVec2) {
+/// Pure CPU-side hull-set build: per-hull rounding alignment (erosion, plan
+/// D5) and radius inflation (plan D1's metre-converted world-unit
+/// `radius`), producing the flat vertex/record arrays `build_hull_set`
+/// uploads verbatim. Split out from GPU-resource creation so this step's
+/// CPU logic (erosion, radius, alignment) unit-tests without a device —
+/// mirrors `empty_hull_set_builds_no_sdf_resources`'s no-device pattern.
+fn build_records(hulls: &[Hull]) -> (DVec2, Vec<[f32; 2]>, Vec<HullRecord>) {
     let anchor = centroid(hulls);
-    if hulls.is_empty() {
-        return (None, anchor);
-    }
-
     let mut points: Vec<[f32; 2]> = Vec::new();
     let mut records: Vec<HullRecord> = Vec::with_capacity(hulls.len());
 
     for hull in hulls {
-        let mut ring = hull.ring.clone();
-        normalize_winding(&mut ring);
+        let radius = hull.radius.max(0.0);
 
-        let ring_centre = ring_centroid(&ring);
-        let normals = edge_inward_normals(&ring);
-        let depth = strip_depth(&ring, &normals, ring_centre);
-        // Radius isn't plumbed yet (step 2): 0.0 inflation for now.
-        let (bbox_min, bbox_max) = ring_bbox(&ring, anchor, 0.0);
+        // K < 3 (circle/capsule): no interior to erode, alignment
+        // meaningless (plan D5) — the ring is the shape's skeleton, radius
+        // alone defines the silhouette.
+        let (core, extent, inradius) = if hull.ring.len() < 3 {
+            let skeleton_extent = max_extent(&hull.ring);
+            (hull.ring.clone(), skeleton_extent + 2.0 * radius, radius)
+        } else {
+            let mut ring = hull.ring.clone();
+            normalize_winding(&mut ring);
+            let normals = edge_inward_normals(&ring);
+            let ring_centre = ring_centroid(&ring);
+            let ring_inradius = approx_inradius(&ring, &normals, ring_centre);
+            // Erosion depth clamps to the ring's own inradius: past that the
+            // core would invert, so this is where it degenerates instead
+            // (plan D5) — `erode_ring` falls back to a point if it does.
+            let erosion = match hull.align {
+                HullAlign::Inside => radius,
+                HullAlign::Centre => radius * 0.5,
+                HullAlign::Outside => 0.0,
+            }
+            .min(ring_inradius.max(0.0));
+            let core = erode_ring(&ring, &normals, erosion);
+            let core_extent = max_extent(&core);
+            // Eroding a convex ring by `e` shrinks its inradius by exactly
+            // `e`; inflating the core by `radius` grows it back by exactly
+            // `radius` — both exact identities for a Minkowski disk sum.
+            (
+                core,
+                core_extent + 2.0 * radius,
+                ring_inradius - erosion + radius,
+            )
+        };
+
+        let depth = strip_depth_from(extent, inradius);
+        let (bbox_min, bbox_max) = ring_bbox(&core, anchor, radius);
 
         let offset = points.len() as u32;
-        for &[x, y] in &ring {
+        for &[x, y] in &core {
             points.push([(x - anchor.x) as f32, (y - anchor.y) as f32]);
         }
 
         records.push(HullRecord {
             offset,
-            count: ring.len() as u32,
+            count: core.len() as u32,
             strip_depth: depth as f32,
             rings_q: bake_rings_q(hull.rings),
             style: hull.style as f32 / 255.0,
+            radius: radius as f32,
             bbox_min_x: bbox_min[0],
             bbox_min_y: bbox_min[1],
             bbox_max_x: bbox_max[0],
@@ -300,18 +400,34 @@ pub(super) fn build_sdf_hull_set(
         });
     }
 
+    (anchor, points, records)
+}
+
+/// Builds `hulls`' hull-field GPU resources plus the anchor they're
+/// relative to. `None` for an empty set (storage buffers can't be
+/// zero-sized, and there's nothing to draw anyway).
+pub(super) fn build_hull_set(
+    device: &Device,
+    hulls: &[Hull],
+    bind_group_layout: &wgpu::BindGroupLayout,
+) -> (Option<HullSet>, DVec2) {
+    let (anchor, points, records) = build_records(hulls);
+    if hulls.is_empty() {
+        return (None, anchor);
+    }
+
     let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("SDF Hull Vertex Storage Buffer"),
+        label: Some("Hull Vertex Storage Buffer"),
         contents: bytemuck::cast_slice(&points),
         usage: BufferUsages::STORAGE,
     });
     let record_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("SDF Hull Record Storage Buffer"),
+        label: Some("Hull Record Storage Buffer"),
         contents: bytemuck::cast_slice(&records),
         usage: BufferUsages::STORAGE,
     });
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("SDF Hull Bind Group"),
+        label: Some("Hull Bind Group"),
         layout: bind_group_layout,
         entries: &[
             wgpu::BindGroupEntry {
@@ -326,7 +442,7 @@ pub(super) fn build_sdf_hull_set(
     });
 
     (
-        Some(SdfHullSet {
+        Some(HullSet {
             vertex_buffer,
             record_buffer,
             bind_group,
@@ -336,30 +452,30 @@ pub(super) fn build_sdf_hull_set(
     )
 }
 
-/// Builds the SDF hull pass's own render pipeline: transforms + writes G
-/// (edge distance), B (quantised rings), A (style index) — R untouched
-/// (write mask; `strength_field`'s pipeline owns it). No depth/stencil,
-/// replace blend (each hull's texel is this frame's only write; list order
-/// gives painter's semantics — see `Hull`'s doc). Instances a caller-owned
+/// Builds the hull pass's own render pipeline: transforms + writes G (edge
+/// distance), B (quantised rings), A (style index) — R untouched (write
+/// mask; `strength_field`'s pipeline owns it). No depth/stencil, replace
+/// blend (each hull's texel is this frame's only write; list order gives
+/// painter's semantics — see `Hull`'s doc). Instances a caller-owned
 /// unit-quad vertex/index buffer pair once per hull instead of drawing a
 /// bespoke mesh: `@builtin(instance_index)` gives `hull_sdf.wgsl` its record
 /// index for free, so no per-vertex hull-index attribute (and no bespoke
 /// per-hull quad buffer) is needed — the same unit quad `render::mod`
 /// already builds for the band overlay/mask pre-pass is reused as this
 /// pipeline's vertex buffer at draw time.
-pub(super) fn build_sdf_pipeline(
+pub(super) fn build_pipeline(
     device: &Device,
     bind_group_layout: &wgpu::BindGroupLayout,
 ) -> RenderPipeline {
     let shader = device.create_shader_module(ShaderModuleDescriptor {
-        label: Some("Hull SDF Shader"),
+        label: Some("Hull Shader"),
         source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("hull_sdf.wgsl"))),
     });
 
     device.create_render_pipeline(&RenderPipelineDescriptor {
-        label: Some("Hull SDF Pipeline"),
+        label: Some("Hull Pipeline"),
         layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("Hull SDF Pipeline Layout"),
+            label: Some("Hull Pipeline Layout"),
             bind_group_layouts: &[Some(bind_group_layout)],
             immediate_size: super::TILE_TRANSFORM_IMMEDIATE_BYTES,
         })),
@@ -415,15 +531,15 @@ mod tests {
         let ring = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
         let centroid = ring_centroid(&ring);
         let normals = edge_inward_normals(&ring);
+        let extent = max_extent(&ring);
+        let inradius = approx_inradius(&ring, &normals, centroid);
 
-        let d = strip_depth(&ring, &normals, centroid);
+        let d = strip_depth_from(extent, inradius);
 
-        let extent = 10.0 * std::f64::consts::SQRT_2;
-        assert!((d - STRIP_EXTENT_FRAC * extent).abs() < 1e-9);
-        assert!(
-            d < approx_inradius(&ring, &normals, centroid),
-            "clamp stays idle: d={d}"
-        );
+        let expected_extent = 10.0 * std::f64::consts::SQRT_2;
+        assert!((extent - expected_extent).abs() < 1e-9);
+        assert!((d - STRIP_EXTENT_FRAC * expected_extent).abs() < 1e-9);
+        assert!(d < inradius, "clamp stays idle: d={d}");
     }
 
     #[test]
@@ -435,33 +551,36 @@ mod tests {
         let ring = vec![[0.0, 0.0], [700.0, 0.0], [700.0, 60.0], [0.0, 60.0]];
         let centroid = ring_centroid(&ring);
         let normals = edge_inward_normals(&ring);
+        let extent = max_extent(&ring);
         let inradius = approx_inradius(&ring, &normals, centroid);
 
-        let d = strip_depth(&ring, &normals, centroid);
+        let d = strip_depth_from(extent, inradius);
 
         assert!((d - inradius).abs() < 1e-9, "clamp engages: d={d}");
         assert!((d - 30.0).abs() < 1e-9);
     }
 
-    // SDF hull pass CPU-side tests — see the `sdf_offscreen_tests` module
-    // below for the GPU-side d-sampling tests (D4 bar).
+    // Hull pass CPU-side tests — see the `offscreen_tests` module below for
+    // the GPU-side d-sampling tests (D4 bar).
 
     #[test]
     fn hull_record_layout_is_pinned() {
         assert_eq!(
             size_of::<HullRecord>(),
-            36,
-            "offset+count (8B) + strip_depth+rings_q+style (12B) + bbox_min/max (16B)"
+            40,
+            "offset+count (8B) + strip_depth+rings_q+style+radius (16B) + \
+             bbox_min/max (16B)"
         );
         assert_eq!(std::mem::offset_of!(HullRecord, offset), 0);
         assert_eq!(std::mem::offset_of!(HullRecord, count), 4);
         assert_eq!(std::mem::offset_of!(HullRecord, strip_depth), 8);
         assert_eq!(std::mem::offset_of!(HullRecord, rings_q), 12);
         assert_eq!(std::mem::offset_of!(HullRecord, style), 16);
-        assert_eq!(std::mem::offset_of!(HullRecord, bbox_min_x), 20);
-        assert_eq!(std::mem::offset_of!(HullRecord, bbox_min_y), 24);
-        assert_eq!(std::mem::offset_of!(HullRecord, bbox_max_x), 28);
-        assert_eq!(std::mem::offset_of!(HullRecord, bbox_max_y), 32);
+        assert_eq!(std::mem::offset_of!(HullRecord, radius), 20);
+        assert_eq!(std::mem::offset_of!(HullRecord, bbox_min_x), 24);
+        assert_eq!(std::mem::offset_of!(HullRecord, bbox_min_y), 28);
+        assert_eq!(std::mem::offset_of!(HullRecord, bbox_max_x), 32);
+        assert_eq!(std::mem::offset_of!(HullRecord, bbox_max_y), 36);
     }
 
     #[test]
@@ -485,14 +604,110 @@ mod tests {
         let anchor = centroid(&[]);
         assert_eq!(anchor, DVec2::ZERO);
     }
+
+    #[test]
+    fn build_records_applies_alignment_erosion_and_radius_per_hull() {
+        // 10x10 square centred at the origin (so the single hull's anchor
+        // lands there too) — inradius 5, radius 2: erosion is 2 (inside),
+        // 1 (centre), 0 (outside), so the eroded core's min x lands at
+        // -(5 - erosion) in every case, directly checkable against the
+        // uploaded, anchor-relative vertex data.
+        let ring = vec![[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]];
+        let radius = 2.0;
+
+        for (align, erosion) in [
+            (HullAlign::Inside, radius),
+            (HullAlign::Centre, radius * 0.5),
+            (HullAlign::Outside, 0.0),
+        ] {
+            let hull = Hull {
+                ring: ring.clone(),
+                rings: 1.0,
+                style: 3,
+                radius,
+                align,
+            };
+            let (anchor, points, records) = build_records(&[hull]);
+            assert_eq!(
+                anchor,
+                DVec2::ZERO,
+                "a single centred hull anchors at itself"
+            );
+            assert_eq!(records.len(), 1);
+            let record = records[0];
+
+            assert_eq!(
+                record.radius, radius as f32,
+                "{align:?}: record always carries the full radius"
+            );
+            assert_eq!(record.rings_q, bake_rings_q(1.0));
+            assert_eq!(record.style, 3.0 / 255.0);
+
+            let hull_points =
+                &points[record.offset as usize..(record.offset + record.count) as usize];
+            let min_x = hull_points
+                .iter()
+                .map(|p| p[0])
+                .fold(f32::INFINITY, f32::min);
+            let expected_min_x = -(5.0 - erosion) as f32;
+            assert!(
+                (min_x - expected_min_x).abs() < 1e-4,
+                "{align:?}: eroded core min x, got {min_x} want {expected_min_x}"
+            );
+
+            let expected_inradius = 5.0 - erosion + radius;
+            let expected_extent =
+                (min_x.abs() as f64) * 2.0 * std::f64::consts::SQRT_2 + 2.0 * radius;
+            let expected_depth = strip_depth_from(expected_extent, expected_inradius);
+            assert!(
+                (record.strip_depth as f64 - expected_depth).abs() < 1e-3,
+                "{align:?}: strip_depth, got {} want {expected_depth}",
+                record.strip_depth
+            );
+        }
+    }
+
+    #[test]
+    fn build_records_circle_and_capsule_skip_erosion() {
+        let circle = Hull {
+            ring: vec![[1.0, 1.0]],
+            rings: 0.5,
+            style: 0,
+            radius: 3.0,
+            align: HullAlign::Inside, // ignored for K = 1
+        };
+        let capsule = Hull {
+            ring: vec![[0.0, 0.0], [10.0, 0.0]],
+            rings: 0.5,
+            style: 0,
+            radius: 2.0,
+            align: HullAlign::Outside, // ignored for K = 2
+        };
+
+        let (_, circle_points, circle_records) = build_records(&[circle]);
+        assert_eq!(
+            circle_records[0].count, 1,
+            "circle ring passes through untouched"
+        );
+        assert_eq!(circle_records[0].radius, 3.0);
+        assert_eq!(circle_points.len(), 1);
+
+        let (_, capsule_points, capsule_records) = build_records(&[capsule]);
+        assert_eq!(
+            capsule_records[0].count, 2,
+            "capsule ring passes through untouched"
+        );
+        assert_eq!(capsule_records[0].radius, 2.0);
+        assert_eq!(capsule_points.len(), 2);
+    }
 }
 
-// SDF hull pass GPU tests — offscreen d-sampling against CPU-computed truth
-// at sampled points (polygon centre, edge midpoint, corner). Own headless
-// device (not `Engine::new_offscreen`) so these run the SDF pipeline
+// Hull pass GPU tests — offscreen d-sampling against CPU-computed truth at
+// sampled points (polygon centre, edge midpoint, corner). Own headless
+// device (not `Engine::new_offscreen`) so these run the hull pipeline
 // directly, without going through `Engine` at all.
 #[cfg(test)]
-mod sdf_offscreen_tests {
+mod offscreen_tests {
     use super::*;
 
     async fn test_device() -> (Device, wgpu::Queue) {
@@ -547,9 +762,9 @@ mod sdf_offscreen_tests {
         )
     }
 
-    /// Mirrors `hull_sdf.wgsl`'s per-fragment SDF exactly (r = 0 this step —
-    /// see the shader's own comment): `None` where the shader would
-    /// `discard`, else the same `clamp(depth / strip_depth, 0, 1)`.
+    /// Mirrors `hull_sdf.wgsl`'s per-fragment SDF exactly for the r = 0 test
+    /// hull below: `None` where the shader would `discard`, else the same
+    /// `clamp(depth / strip_depth, 0, 1)`.
     fn cpu_sdf_d(p: DVec2, ring: &[[f64; 2]], strip_depth: f64) -> Option<f64> {
         let n = ring.len();
         let mut edge_dist = f64::INFINITY;
@@ -576,32 +791,32 @@ mod sdf_offscreen_tests {
         [data[i], data[i + 1], data[i + 2], data[i + 3]]
     }
 
-    /// Renders `hull` alone through the SDF pipeline into a fresh `SIZE` x
+    /// Renders `hull` alone through the hull pipeline into a fresh `SIZE` x
     /// `SIZE` target (cleared to transparent black) and reads it back:
     /// `(rgba bytes, bytes_per_row)`.
-    async fn render_sdf_offscreen(hull: &Hull) -> (Vec<u8>, u32) {
+    async fn render_hull_offscreen(hull: &Hull) -> (Vec<u8>, u32) {
         let (device, queue) = test_device().await;
 
-        let bgl = sdf_bind_group_layout(&device);
-        let pipeline = build_sdf_pipeline(&device, &bgl);
-        let (sdf, _anchor) = build_sdf_hull_set(&device, std::slice::from_ref(hull), &bgl);
-        let sdf = sdf.expect("a real hull builds SDF resources");
+        let bgl = bind_group_layout(&device);
+        let pipeline = build_pipeline(&device, &bgl);
+        let (set, _anchor) = build_hull_set(&device, std::slice::from_ref(hull), &bgl);
+        let set = set.expect("a real hull builds GPU resources");
 
         let quad_vertices: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
         let quad_indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
         let quad_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("sdf test unit quad vertices"),
+            label: Some("hull test unit quad vertices"),
             contents: bytemuck::cast_slice(&quad_vertices),
             usage: BufferUsages::VERTEX,
         });
         let quad_ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("sdf test unit quad indices"),
+            label: Some("hull test unit quad indices"),
             contents: bytemuck::cast_slice(&quad_indices),
             usage: BufferUsages::INDEX,
         });
 
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("sdf test target"),
+            label: Some("hull test target"),
             size: wgpu::Extent3d {
                 width: SIZE,
                 height: SIZE,
@@ -618,7 +833,7 @@ mod sdf_offscreen_tests {
 
         let bytes_per_row = SIZE * 4;
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("sdf test readback"),
+            label: Some("hull test readback"),
             size: (bytes_per_row * SIZE) as u64,
             usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -627,7 +842,7 @@ mod sdf_offscreen_tests {
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("sdf test pass"),
+                label: Some("hull test pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
@@ -641,11 +856,11 @@ mod sdf_offscreen_tests {
                 ..Default::default()
             });
             pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, Some(&sdf.bind_group), &[]);
+            pass.set_bind_group(0, Some(&set.bind_group), &[]);
             pass.set_immediates(0, bytemuck::bytes_of(&test_transform()));
             pass.set_vertex_buffer(0, quad_vb.slice(..));
             pass.set_index_buffer(quad_ib.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..quad_indices.len() as u32, 0, 0..sdf.hull_count);
+            pass.draw_indexed(0..quad_indices.len() as u32, 0, 0..set.hull_count);
         }
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
@@ -689,11 +904,15 @@ mod sdf_offscreen_tests {
 
     /// 8x8-world-unit square centred at the origin — small enough to sit
     /// entirely inside `SIZE`x`SIZE` at `SCALE` with margin either side.
+    /// Radius 0: the D4 parity bar this test predates the radius plumbing,
+    /// unaffected by it.
     fn test_square() -> Hull {
         Hull {
             ring: vec![[-4.0, -4.0], [4.0, -4.0], [4.0, 4.0], [-4.0, 4.0]],
             rings: 1.0,
             style: 0,
+            radius: 0.0,
+            align: HullAlign::Inside,
         }
     }
 
@@ -704,9 +923,12 @@ mod sdf_offscreen_tests {
         normalize_winding(&mut ring);
         let ring_centre = ring_centroid(&ring);
         let normals = edge_inward_normals(&ring);
-        let depth = strip_depth(&ring, &normals, ring_centre);
+        let depth = strip_depth_from(
+            max_extent(&ring),
+            approx_inradius(&ring, &normals, ring_centre),
+        );
 
-        let (data, bytes_per_row) = pollster::block_on(render_sdf_offscreen(&hull));
+        let (data, bytes_per_row) = pollster::block_on(render_hull_offscreen(&hull));
 
         // 8-bit quantisation (+/- 1 step) plus f32 rounding slack.
         const TOLERANCE: f32 = 2.5 / 255.0;
@@ -759,11 +981,11 @@ mod sdf_offscreen_tests {
     }
 
     #[test]
-    fn build_sdf_hull_set_empty_is_none_multi_hull_count_matches() {
+    fn build_hull_set_empty_is_none_multi_hull_count_matches() {
         let (device, _queue) = pollster::block_on(test_device());
-        let bgl = sdf_bind_group_layout(&device);
+        let bgl = bind_group_layout(&device);
 
-        let (empty, anchor) = build_sdf_hull_set(&device, &[], &bgl);
+        let (empty, anchor) = build_hull_set(&device, &[], &bgl);
         assert!(empty.is_none());
         assert_eq!(anchor, DVec2::ZERO);
 
@@ -772,14 +994,18 @@ mod sdf_offscreen_tests {
                 ring: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
                 rings: 1.0,
                 style: 0,
+                radius: 0.0,
+                align: HullAlign::Inside,
             },
             Hull {
                 ring: vec![[5.0, 5.0], [6.0, 5.0], [6.0, 6.0], [5.0, 6.0]],
                 rings: 2.0,
                 style: 1,
+                radius: 0.0,
+                align: HullAlign::Inside,
             },
         ];
-        let (set, _anchor) = build_sdf_hull_set(&device, &hulls, &bgl);
+        let (set, _anchor) = build_hull_set(&device, &hulls, &bgl);
         assert_eq!(set.unwrap().hull_count, 2);
     }
 }

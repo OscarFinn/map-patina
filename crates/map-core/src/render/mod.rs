@@ -68,7 +68,7 @@ use gpu_tile::GpuTile;
 use strength_field::PatinaMesh;
 use tile_cache::TileCache;
 
-pub use hull_field::Hull;
+pub use hull_field::{Hull, HullAlign};
 pub use hull_ramp::HullStyleEntry;
 pub use strength_field::PatinaCell;
 pub use tile_cache::Activity;
@@ -326,13 +326,13 @@ pub struct Engine {
 
     /// Shared f64 anchor the current hull set's SDF resources are relative
     /// to — the centroid of the last-set hull set's ring points.
-    /// Meaningless while `hull_sdf` is `None`.
+    /// Meaningless while `hull_set` is `None`.
     hull_anchor: DVec2,
-    hull_sdf_bgl: wgpu::BindGroupLayout,
-    hull_sdf_pipeline: RenderPipeline,
+    hull_bgl: wgpu::BindGroupLayout,
+    hull_pipeline: RenderPipeline,
     /// Current hull set's SDF-path GPU resources, `None` when empty
     /// (`set_hulls`).
-    hull_sdf: Option<hull_field::SdfHullSet>,
+    hull_set: Option<hull_field::HullSet>,
     /// Hull style table, `Hull::style` indexes into this — the CPU-side
     /// source of truth `write_hull_ramp_texture` bakes
     /// (`hull_ramp::bake_ramp`) and uploads to `hull_styles_texture`, which
@@ -410,8 +410,8 @@ pub struct Engine {
 struct Pipelines {
     strength_bgl: wgpu::BindGroupLayout,
     strength_pipeline: RenderPipeline,
-    hull_sdf_bgl: wgpu::BindGroupLayout,
-    hull_sdf_pipeline: RenderPipeline,
+    hull_bgl: wgpu::BindGroupLayout,
+    hull_pipeline: RenderPipeline,
 
     checkerboard_pipeline: RenderPipeline,
     checkerboard_vertex_buffer: Buffer,
@@ -489,8 +489,8 @@ async fn request_adapter_and_device(
 fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
     let strength_bgl = strength_field::bind_group_layout(device);
     let strength_pipeline = strength_field::build_pipeline(device);
-    let hull_sdf_bgl = hull_field::sdf_bind_group_layout(device);
-    let hull_sdf_pipeline = hull_field::build_sdf_pipeline(device, &hull_sdf_bgl);
+    let hull_bgl = hull_field::bind_group_layout(device);
+    let hull_pipeline = hull_field::build_pipeline(device, &hull_bgl);
 
     let checkerboard_shader = device.create_shader_module(ShaderModuleDescriptor {
         label: Some("Checkerboard Shader"),
@@ -908,8 +908,8 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
     Pipelines {
         strength_bgl,
         strength_pipeline,
-        hull_sdf_bgl,
-        hull_sdf_pipeline,
+        hull_bgl,
+        hull_pipeline,
 
         checkerboard_pipeline,
         checkerboard_vertex_buffer,
@@ -1092,9 +1092,9 @@ impl Engine {
             patina_anchor: DVec2::ZERO,
 
             hull_anchor: DVec2::ZERO,
-            hull_sdf_bgl: pipelines.hull_sdf_bgl,
-            hull_sdf_pipeline: pipelines.hull_sdf_pipeline,
-            hull_sdf: None,
+            hull_bgl: pipelines.hull_bgl,
+            hull_pipeline: pipelines.hull_pipeline,
+            hull_set: None,
             hull_styles: hull_field::DEFAULT_HULL_STYLES.to_vec(),
             hull_styles_texture: pipelines.hull_styles_texture,
             hull_styles_bind_group: pipelines.hull_styles_bind_group,
@@ -1271,8 +1271,8 @@ impl Engine {
     /// trusted as-is — the FFI boundary (or, in the desktop harness, the
     /// caller) validates before this is reached.
     pub fn set_hulls(&mut self, hulls: &[Hull]) {
-        let (sdf, anchor) = hull_field::build_sdf_hull_set(&self.device, hulls, &self.hull_sdf_bgl);
-        self.hull_sdf = sdf;
+        let (set, anchor) = hull_field::build_hull_set(&self.device, hulls, &self.hull_bgl);
+        self.hull_set = set;
         self.hull_anchor = anchor;
     }
 
@@ -1563,9 +1563,9 @@ impl Engine {
 
             // Channel masks make cells/hulls draw order irrelevant between
             // the two (disjoint write masks) — cells-then-hulls anyway.
-            if let Some(sdf) = &self.hull_sdf {
-                pass.set_pipeline(&self.hull_sdf_pipeline);
-                pass.set_bind_group(0, Some(&sdf.bind_group), &[]);
+            if let Some(set) = &self.hull_set {
+                pass.set_pipeline(&self.hull_pipeline);
+                pass.set_bind_group(0, Some(&set.bind_group), &[]);
                 let transform = hull_field::hull_transform(camera, self.hull_anchor);
                 pass.set_immediates(0, bytemuck::bytes_of(&transform));
                 pass.set_vertex_buffer(0, self.unit_quad_vertex_buffer.slice(..));
@@ -1573,7 +1573,7 @@ impl Engine {
                     self.unit_quad_index_buffer.slice(..),
                     wgpu::IndexFormat::Uint32,
                 );
-                pass.draw_indexed(0..UNIT_QUAD_INDICES.len() as u32, 0, 0..sdf.hull_count);
+                pass.draw_indexed(0..UNIT_QUAD_INDICES.len() as u32, 0, 0..set.hull_count);
             }
         }
         {
@@ -2153,22 +2153,24 @@ mod offscreen_tests {
     #[test]
     fn set_hulls_populates_then_clearing_empties_the_sdf_resources() {
         let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
-        assert!(engine.hull_sdf.is_none(), "starts with no SDF resources");
+        assert!(engine.hull_set.is_none(), "starts with no SDF resources");
 
         let hull = Hull {
             ring: vec![[0.0, 0.0], [0.001, 0.0], [0.001, 0.001], [0.0, 0.001]],
             rings: 2.5,
             style: 0,
+            radius: 0.0,
+            align: HullAlign::Inside,
         };
         engine.set_hulls(&[hull]);
         assert!(
-            engine.hull_sdf.is_some(),
+            engine.hull_set.is_some(),
             "a real hull builds SDF resources"
         );
 
         engine.set_hulls(&[]);
         assert!(
-            engine.hull_sdf.is_none(),
+            engine.hull_set.is_none(),
             "an empty set clears the SDF resources"
         );
     }
@@ -2187,6 +2189,8 @@ mod offscreen_tests {
             ring: vec![[0.5, 0.5], [0.501, 0.5], [0.501, 0.501], [0.5, 0.501]],
             rings: 1.0,
             style: 0,
+            radius: 0.0,
+            align: HullAlign::Inside,
         }]);
         assert_eq!(engine.render_offscreen(&camera), Some(0));
     }
