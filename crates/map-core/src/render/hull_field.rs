@@ -146,7 +146,7 @@ fn max_extent(ring: &[[f64; 2]]) -> f64 {
 /// Fraction of a hull's longest extent its edge strip occupies at rest — by
 /// eye; extent ~= 2x inradius on roundish hulls, so this starts near the
 /// old 0.25x-inradius look there.
-const STRIP_EXTENT_FRAC: f64 = 0.25;
+const STRIP_EXTENT_FRAC: f64 = 0.20;
 
 /// Edge-strip depth for `ring`: proportional to its longest extent (so a
 /// long thin sliver gets a strip sized off its visible length, not its thin
