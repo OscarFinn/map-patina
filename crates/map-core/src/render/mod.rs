@@ -81,15 +81,11 @@ const CLEAR_COLOR: wgpu::Color = wgpu::Color {
     a: 1.0,
 };
 
-/// Bytes of immediate data the fill/line pipelines carry: one f32 4x4 matrix
-/// (the per-tile placement transform, see the module doc). Comfortably under
-/// every backend's guaranteed minimum (Vulkan/DX12: >=128B, Metal: 4096B).
-/// Still used by the mask pre-pass pipeline, which stays transform-only.
+/// Bytes of immediate data the fill/line/mask/strength/hull pipelines carry:
+/// one f32 4x4 matrix (the per-tile placement transform, see the module
+/// doc). Comfortably under every backend's guaranteed minimum (Vulkan/DX12:
+/// >=128B, Metal: 4096B).
 const TILE_TRANSFORM_IMMEDIATE_BYTES: u32 = 64;
-
-/// TEMP: bytes of immediate data the tile fill/line pipelines
-/// carry now: the placement transform plus a hull-look debug `vec4f`.
-const TILE_DEBUG_IMMEDIATE_BYTES: u32 = 80;
 
 /// Bytes of immediate data the band-overlay pipeline carries: the same 4x4
 /// placement matrix as the tile pipelines, plus this draw's tint (`vec4f`).
@@ -112,6 +108,14 @@ const LUT_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 
 /// LUT width: one column per strength value.
 const LUT_WIDTH: u32 = 256;
+
+/// Hull style table texture format: Srgb, so `textureLoad` returns linear
+/// RGB — colours cross the FFI boundary sRGB-encoded, decoded here at
+/// sample time (the LUT's own convention). Alpha passes through untouched.
+const HULL_STYLES_FORMAT: TextureFormat = TextureFormat::Rgba8UnormSrgb;
+
+/// Hull style table width: one texel per `Hull::style` index.
+const HULL_STYLES_WIDTH: u32 = 256;
 
 /// Tile-ownership stencil attachment's format: 8-bit stencil, no depth. Every
 /// pipeline drawn in the tile pass carries a `depth_stencil` state against
@@ -232,17 +236,6 @@ struct BandOverlayImmediate {
     color: [f32; 4],
 }
 
-/// TEMP: immediate data the tile fill/line pipelines set fresh
-/// per tile: placement transform plus the hull-look debug vec4 (mode + p1 +
-/// p2 + unused). Layout must match tile_fill.wgsl/tile_line.wgsl's
-/// `TileImmediate` struct exactly.
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct TileImmediate {
-    transform: Mat4,
-    debug: [f32; 4],
-}
-
 /// Alpha shared by every LOD band tint, so bands read as one system
 /// distinguished only by hue.
 const BAND_OVERLAY_ALPHA: f32 = 0.35;
@@ -334,10 +327,17 @@ pub struct Engine {
     /// centroid of the last-set hull set's ring points. Meaningless while
     /// `hull_mesh` is `None`.
     hull_anchor: DVec2,
-    /// Hull style table (RGBA), `Hull::style` indexes into this — stored
-    /// only at this point, no read path yet (the banding point adds one).
+    /// Hull style table (RGBA), `Hull::style` indexes into this — the CPU-side
+    /// source of truth `write_hull_styles_texture` uploads to
+    /// `hull_styles_texture`, which the tile fill/line shaders sample.
     /// Defaults to `hull_field::DEFAULT_HULL_STYLES`.
     hull_styles: Vec<[u8; 4]>,
+    /// Style table texture the tile fill/line shaders sample, 256x1
+    /// `HULL_STYLES_FORMAT`. Rewritten wholesale by
+    /// `write_hull_styles_texture`; not resize-dependent, unlike the
+    /// strength target.
+    hull_styles_texture: Texture,
+    hull_styles_bind_group: BindGroup,
 
     checkerboard_pipeline: RenderPipeline,
     checkerboard_vertex_buffer: Buffer,
@@ -388,10 +388,6 @@ pub struct Engine {
     line_widths_buffer: Buffer,
     line_widths_bind_group: BindGroup,
 
-    /// TEMP: hull-look debug vec4 (mode + p1 + p2 + unused) the
-    /// tile fill/line shaders read via `TileImmediate`. `set_hull_debug`.
-    hull_debug: [f32; 4],
-
     /// `None` until a caller supplies one (e.g. the desktop harness's
     /// `DiskTileSource`) — with no source, resident tiles are simply never
     /// loaded, and the engine draws void (plus the checkerboard, if enabled).
@@ -428,6 +424,9 @@ struct Pipelines {
     lut_texture: Texture,
     lut_bind_group: BindGroup,
     palette_srgb_target: bool,
+
+    hull_styles_texture: Texture,
+    hull_styles_bind_group: BindGroup,
 
     line_pipeline: RenderPipeline,
     line_widths_buffer: Buffer,
@@ -618,12 +617,52 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
             resource: BindingResource::TextureView(&lut_view),
         }],
     });
+
+    // Hull style table: same LUT pattern (fragment-only texture, no
+    // sampler), one texel per `Hull::style` index.
+    let hull_styles_texture = device.create_texture(&TextureDescriptor {
+        label: Some("Hull Styles Texture"),
+        size: Extent3d {
+            width: HULL_STYLES_WIDTH,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: HULL_STYLES_FORMAT,
+        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let hull_styles_view = hull_styles_texture.create_view(&Default::default());
+    let hull_styles_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("Hull Styles Bind Group Layout"),
+        entries: &[BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: TextureSampleType::Float { filterable: false },
+                view_dimension: TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }],
+    });
+    let hull_styles_bind_group = device.create_bind_group(&BindGroupDescriptor {
+        label: Some("Hull Styles Bind Group"),
+        layout: &hull_styles_bgl,
+        entries: &[BindGroupEntry {
+            binding: 0,
+            resource: BindingResource::TextureView(&hull_styles_view),
+        }],
+    });
+
     let fill_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
         label: Some("Tile Fill Pipeline"),
         layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Tile Fill Pipeline Layout"),
-            bind_group_layouts: &[Some(&lut_bgl), Some(&strength_bgl)],
-            immediate_size: TILE_DEBUG_IMMEDIATE_BYTES, // TEMP
+            bind_group_layouts: &[Some(&lut_bgl), Some(&strength_bgl), Some(&hull_styles_bgl)],
+            immediate_size: TILE_TRANSFORM_IMMEDIATE_BYTES,
         })),
         vertex: VertexState {
             module: &fill_shader,
@@ -698,8 +737,13 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
         label: Some("Tile Line Pipeline"),
         layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Tile Line Pipeline Layout"),
-            bind_group_layouts: &[Some(&line_widths_bgl), Some(&lut_bgl), Some(&strength_bgl)],
-            immediate_size: TILE_DEBUG_IMMEDIATE_BYTES, // TEMP
+            bind_group_layouts: &[
+                Some(&line_widths_bgl),
+                Some(&lut_bgl),
+                Some(&strength_bgl),
+                Some(&hull_styles_bgl),
+            ],
+            immediate_size: TILE_TRANSFORM_IMMEDIATE_BYTES,
         })),
         vertex: VertexState {
             module: &line_shader,
@@ -869,6 +913,9 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
         lut_bind_group,
         palette_srgb_target,
 
+        hull_styles_texture,
+        hull_styles_bind_group,
+
         line_pipeline,
         line_widths_buffer,
         line_widths_bind_group,
@@ -1030,6 +1077,8 @@ impl Engine {
             hull_mesh: None,
             hull_anchor: DVec2::ZERO,
             hull_styles: hull_field::DEFAULT_HULL_STYLES.to_vec(),
+            hull_styles_texture: pipelines.hull_styles_texture,
+            hull_styles_bind_group: pipelines.hull_styles_bind_group,
 
             checkerboard_pipeline: pipelines.checkerboard_pipeline,
             checkerboard_vertex_buffer: pipelines.checkerboard_vertex_buffer,
@@ -1064,13 +1113,12 @@ impl Engine {
             line_widths_buffer: pipelines.line_widths_buffer,
             line_widths_bind_group: pipelines.line_widths_bind_group,
 
-            hull_debug: [0.0; 4], // TEMP
-
             tile_source: None,
             tile_cache: TileCache::new(),
             content_activity: Activity::Settled,
         };
         engine.rebake_lut();
+        engine.write_hull_styles_texture();
         engine
     }
 
@@ -1214,20 +1262,47 @@ impl Engine {
     /// empty slice resets to the built-in default
     /// (`hull_field::DEFAULT_HULL_STYLES`) rather than clearing to nothing —
     /// unlike `set_hulls`/`set_patina_cells`, an empty style table has no
-    /// useful meaning. Stored only at this point; no read path yet (the
-    /// banding point adds one).
+    /// useful meaning. Also rewrites `hull_styles_texture`, so the tile
+    /// fill/line shaders read the new table from the next frame onward.
     pub fn set_hull_styles(&mut self, styles: &[[u8; 4]]) {
         self.hull_styles = if styles.is_empty() {
             hull_field::DEFAULT_HULL_STYLES.to_vec()
         } else {
             styles.to_vec()
         };
+        self.write_hull_styles_texture();
     }
 
-    /// TEMP: sets the hull-look debug vec4 (mode + p1 + p2 +
-    /// unused) the tile fill/line shaders read from the next frame onward.
-    pub fn set_hull_debug(&mut self, v: [f32; 4]) {
-        self.hull_debug = v;
+    /// Uploads `hull_styles` to `hull_styles_texture` wholesale: every one of
+    /// the texture's `HULL_STYLES_WIDTH` texels, `hull_styles`' entries first
+    /// then zeros beyond — an unset index reads alpha 0, invisible by
+    /// construction, no special casing needed at sample time. Shared by
+    /// `from_parts` (initial upload of the default table) and
+    /// `set_hull_styles`, so the write only happens in this one place.
+    fn write_hull_styles_texture(&self) {
+        let mut texels = [[0u8; 4]; HULL_STYLES_WIDTH as usize];
+        for (dst, src) in texels.iter_mut().zip(&self.hull_styles) {
+            *dst = *src;
+        }
+        self.queue.write_texture(
+            TexelCopyTextureInfo {
+                texture: &self.hull_styles_texture,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            bytemuck::cast_slice(&texels),
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(HULL_STYLES_WIDTH * 4),
+                rows_per_image: Some(1),
+            },
+            Extent3d {
+                width: HULL_STYLES_WIDTH,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
     }
 
     /// Tile-load activity as of the last `prepare_frame`.
@@ -1538,6 +1613,7 @@ impl Engine {
             pass.set_pipeline(&self.fill_pipeline);
             pass.set_bind_group(0, Some(&self.lut_bind_group), &[]);
             pass.set_bind_group(1, Some(&self.strength_bind_group), &[]);
+            pass.set_bind_group(2, Some(&self.hull_styles_bind_group), &[]);
             for &id in &setup.drawn {
                 let Some(gpu_tile) = self.tile_cache.get(id) else {
                     continue; // drawn only ever holds cached ids; defensive.
@@ -1547,12 +1623,7 @@ impl Engine {
                 };
                 pass.set_stencil_reference(setup.stencil_refs[&id] as u32);
                 let transform = tile_transform(camera, id);
-                // TEMP: debug vec4 rides the immediate alongside the transform.
-                let immediate = TileImmediate {
-                    transform,
-                    debug: self.hull_debug,
-                };
-                pass.set_immediates(0, bytemuck::bytes_of(&immediate));
+                pass.set_immediates(0, bytemuck::bytes_of(&transform));
                 pass.set_vertex_buffer(0, fill.vertex_buffer.slice(..));
                 pass.set_index_buffer(fill.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..fill.index_count, 0, 0..1);
@@ -1562,6 +1633,7 @@ impl Engine {
             pass.set_bind_group(0, Some(&self.line_widths_bind_group), &[]);
             pass.set_bind_group(1, Some(&self.lut_bind_group), &[]);
             pass.set_bind_group(2, Some(&self.strength_bind_group), &[]);
+            pass.set_bind_group(3, Some(&self.hull_styles_bind_group), &[]);
             for &id in &setup.drawn {
                 let Some(gpu_tile) = self.tile_cache.get(id) else {
                     continue; // drawn only ever holds cached ids; defensive.
@@ -1571,12 +1643,7 @@ impl Engine {
                 };
                 pass.set_stencil_reference(setup.stencil_refs[&id] as u32);
                 let transform = tile_transform(camera, id);
-                // TEMP: debug vec4 rides the immediate alongside the transform.
-                let immediate = TileImmediate {
-                    transform,
-                    debug: self.hull_debug,
-                };
-                pass.set_immediates(0, bytemuck::bytes_of(&immediate));
+                pass.set_immediates(0, bytemuck::bytes_of(&transform));
                 pass.set_vertex_buffer(0, line.vertex_buffer.slice(..));
                 pass.set_index_buffer(line.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..line.index_count, 0, 0..1);
@@ -2106,5 +2173,16 @@ mod offscreen_tests {
 
         engine.set_hull_styles(&[]);
         assert_eq!(engine.hull_styles, hull_field::DEFAULT_HULL_STYLES);
+    }
+
+    #[test]
+    fn set_hull_styles_then_render_offscreen_succeeds() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        engine.set_offscreen_targets(dummy_targets(&engine, 1));
+        let camera = test_camera();
+
+        engine.set_hull_styles(&[[10, 20, 30, 200], [40, 50, 60, 255]]);
+
+        assert_eq!(engine.render_offscreen(&camera), Some(0));
     }
 }

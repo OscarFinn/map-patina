@@ -1,10 +1,13 @@
 //! Harness-only synthetic hulls: a handful of fixed shapes around the camera
 //! centre, cycled by the `H` keybind (`app.rs`) via `Engine::set_hulls`
 //! directly — no FFI involved, this never crosses the boundary the app does.
+//! Also installs a demo style table (`Engine::set_hull_styles`), standing in
+//! for the app's own colour-by-size policy.
 
 use glam::DVec2;
 
 use map_core::camera::{Camera, world_units_per_metre, world_y_to_lat};
+use map_core::oklab::linear_channel_to_srgb;
 use map_core::render::{Engine, Hull};
 
 /// Regular-hull mode's ring radius, ground metres (~600m across).
@@ -25,6 +28,50 @@ const SLIVER_RINGS: f32 = 1.0;
 const PAIR_RADIUS_M: f64 = 200.0;
 const PAIR_OFFSET_M: f64 = 150.0;
 const PAIR_RINGS: f32 = 2.0;
+
+/// Demo style ramp's small-hull endpoint, linear RGB — mirrors the composed
+/// look's own size-driven colour (settled by eye alongside it).
+const RAMP_LOW: [f32; 3] = [0.72, 0.55, 0.82];
+/// Demo style ramp's large-hull endpoint, linear RGB.
+const RAMP_HIGH: [f32; 3] = [0.32, 0.10, 0.48];
+/// Demo ramp's entry count: one style-table slot per whole ring, 0-7.
+const RAMP_ENTRIES: usize = 8;
+/// Ghost hull's style-table entry: mid-grey at reduced master opacity.
+const GHOST_STYLE: [u8; 4] = [128, 128, 128, 140];
+/// Ghost hull's style-table index — one past the ramp's last entry.
+const GHOST_INDEX: u8 = RAMP_ENTRIES as u8;
+
+/// Maps a hull's fractional ring count to its demo style-table index: one
+/// ramp entry per whole ring, clamped to the ramp's range.
+fn style_for_rings(rings: f32) -> u8 {
+    rings.clamp(0.0, (RAMP_ENTRIES - 1) as f32) as u8
+}
+
+/// Encodes a linear 0-1 colour channel as an sRGB byte — `set_hull_styles`'s
+/// wire format (the style texture is Srgb, decoded back to linear on sample).
+fn encode_srgb_byte(linear: f32) -> u8 {
+    (linear_channel_to_srgb(linear) * 255.0).round() as u8
+}
+
+/// Builds the demo style table: entries 0-7 a `RAMP_LOW` -> `RAMP_HIGH`
+/// ramp linearly interpolated in linear RGB, alpha opaque; entry 8 the ghost
+/// grey. Installed once per `Off` -> non-`Off` transition (`cycle`), so the
+/// committed default table isn't the only thing ever on screen.
+fn demo_styles() -> Vec<[u8; 4]> {
+    let mut styles: Vec<[u8; 4]> = (0..RAMP_ENTRIES)
+        .map(|i| {
+            let t = i as f32 / (RAMP_ENTRIES - 1) as f32;
+            [
+                encode_srgb_byte(RAMP_LOW[0] + (RAMP_HIGH[0] - RAMP_LOW[0]) * t),
+                encode_srgb_byte(RAMP_LOW[1] + (RAMP_HIGH[1] - RAMP_LOW[1]) * t),
+                encode_srgb_byte(RAMP_LOW[2] + (RAMP_HIGH[2] - RAMP_LOW[2]) * t),
+                255,
+            ]
+        })
+        .collect();
+    styles.push(GHOST_STYLE);
+    styles
+}
 
 /// `H` keybind cycle state: off -> regular -> sliver -> overlapping pair -> off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -52,7 +99,11 @@ impl Mode {
 /// `camera`'s current pose (so a press after panning recentres it). Logs the
 /// new mode.
 pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) {
+    let previous = *mode;
     *mode = mode.next();
+    if previous == Mode::Off && *mode != Mode::Off {
+        engine.set_hull_styles(&demo_styles());
+    }
     log::info!("hull demo: {mode:?}");
     let centre = camera.pose().centre;
     let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
@@ -68,12 +119,12 @@ pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) {
                 REGULAR_POINTS,
             ),
             rings: REGULAR_RINGS,
-            style: 0,
+            style: style_for_rings(REGULAR_RINGS),
         }],
         Mode::Sliver => vec![Hull {
             ring: sliver_ring(centre, world_per_m),
             rings: SLIVER_RINGS,
-            style: 0,
+            style: style_for_rings(SLIVER_RINGS),
         }],
         Mode::OverlappingPair => vec![
             Hull {
@@ -85,7 +136,7 @@ pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) {
                     REGULAR_POINTS,
                 ),
                 rings: PAIR_RINGS,
-                style: 0,
+                style: style_for_rings(PAIR_RINGS),
             },
             Hull {
                 ring: regular_ring(
@@ -96,7 +147,7 @@ pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) {
                     REGULAR_POINTS,
                 ),
                 rings: PAIR_RINGS,
-                style: 1,
+                style: GHOST_INDEX,
             },
         ],
     };

@@ -2,7 +2,6 @@ mod app;
 mod hull_demo;
 mod palette;
 mod patina_demo;
-mod poc_rig; // TEMP
 
 use app::App;
 use winit::event_loop::EventLoop;

@@ -215,7 +215,8 @@ fn validate_style_count(style_count: usize) -> Result<(), String> {
 /// byte buffer, `style_count` entries (`<= 256`), `Hull::style`'s index
 /// space. `style_count == 0` resets to the engine's built-in default (any
 /// array pointer accepted in that case — see `Engine::set_hull_styles`).
-/// Takes effect next frame; stored only at this point (no read path yet).
+/// Takes effect next frame: rewrites the style table texture the tile
+/// fill/line shaders sample, keyed by `Hull::style`.
 ///
 /// # Safety
 /// `engine` must be null or a pointer previously returned by an init fn and
