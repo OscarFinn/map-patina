@@ -35,6 +35,7 @@
 
 mod gpu_tile;
 mod hull_field;
+mod hull_ramp;
 mod mesh;
 mod strength_field;
 mod tile_cache;
@@ -69,6 +70,7 @@ use strength_field::PatinaMesh;
 use tile_cache::TileCache;
 
 pub use hull_field::Hull;
+pub use hull_ramp::HullStyleEntry;
 pub use strength_field::PatinaCell;
 pub use tile_cache::Activity;
 
@@ -109,13 +111,17 @@ const LUT_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 /// LUT width: one column per strength value.
 const LUT_WIDTH: u32 = 256;
 
-/// Hull style table texture format: Srgb, so `textureLoad` returns linear
+/// Hull style ramp texture format: Srgb, so `textureLoad` returns linear
 /// RGB — colours cross the FFI boundary sRGB-encoded, decoded here at
 /// sample time (the LUT's own convention). Alpha passes through untouched.
 const HULL_STYLES_FORMAT: TextureFormat = TextureFormat::Rgba8UnormSrgb;
 
-/// Hull style table width: one texel per `Hull::style` index.
+/// Ramp texture width: one texel per edge-distance (t) step
+/// (`hull_ramp::bake_ramp`'s column count).
 const HULL_STYLES_WIDTH: u32 = 256;
+/// Ramp texture height: one row per `Hull::style` index
+/// (`hull_ramp::bake_ramp`'s row count).
+const HULL_STYLES_HEIGHT: u32 = 256;
 
 /// Tile-ownership stencil attachment's format: 8-bit stencil, no depth. Every
 /// pipeline drawn in the tile pass carries a `depth_stencil` state against
@@ -327,15 +333,16 @@ pub struct Engine {
     /// centroid of the last-set hull set's ring points. Meaningless while
     /// `hull_mesh` is `None`.
     hull_anchor: DVec2,
-    /// Hull style table (RGBA), `Hull::style` indexes into this — the CPU-side
-    /// source of truth `write_hull_styles_texture` uploads to
-    /// `hull_styles_texture`, which the tile fill/line shaders sample.
-    /// Defaults to `hull_field::DEFAULT_HULL_STYLES`.
-    hull_styles: Vec<[u8; 4]>,
-    /// Style table texture the tile fill/line shaders sample, 256x1
+    /// Hull style table, `Hull::style` indexes into this — the CPU-side
+    /// source of truth `write_hull_ramp_texture` bakes
+    /// (`hull_ramp::bake_ramp`) and uploads to `hull_styles_texture`, which
+    /// the tile fill/line shaders sample. Defaults to
+    /// `hull_field::DEFAULT_HULL_STYLES`.
+    hull_styles: Vec<HullStyleEntry>,
+    /// Ramp texture the tile fill/line shaders sample: 256(t) x 256(style)
     /// `HULL_STYLES_FORMAT`. Rewritten wholesale by
-    /// `write_hull_styles_texture`; not resize-dependent, unlike the
-    /// strength target.
+    /// `write_hull_ramp_texture`; not resize-dependent, unlike the strength
+    /// target.
     hull_styles_texture: Texture,
     hull_styles_bind_group: BindGroup,
 
@@ -621,13 +628,15 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
         }],
     });
 
-    // Hull style table: same LUT pattern (fragment-only texture, no
-    // sampler), one texel per `Hull::style` index.
+    // Hull style ramp: same LUT pattern (fragment-only texture, no
+    // sampler), one row per `Hull::style` index, one column per
+    // edge-distance (t) step — baked CPU-side (`hull_ramp::bake_ramp`), the
+    // shader just samples it.
     let hull_styles_texture = device.create_texture(&TextureDescriptor {
         label: Some("Hull Styles Texture"),
         size: Extent3d {
             width: HULL_STYLES_WIDTH,
-            height: 1,
+            height: HULL_STYLES_HEIGHT,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -1124,7 +1133,7 @@ impl Engine {
             content_activity: Activity::Settled,
         };
         engine.rebake_lut();
-        engine.write_hull_styles_texture();
+        engine.write_hull_ramp_texture();
         engine
     }
 
@@ -1264,32 +1273,30 @@ impl Engine {
     }
 
     /// Replaces the hull style table wholesale: full replacement, not
-    /// incremental. `styles` is RGBA per entry, indexed by `Hull::style`. An
-    /// empty slice resets to the built-in default
+    /// incremental. `styles` is one `HullStyleEntry` per index, indexed by
+    /// `Hull::style`. An empty slice resets to the built-in default
     /// (`hull_field::DEFAULT_HULL_STYLES`) rather than clearing to nothing —
     /// unlike `set_hulls`/`set_patina_cells`, an empty style table has no
-    /// useful meaning. Also rewrites `hull_styles_texture`, so the tile
-    /// fill/line shaders read the new table from the next frame onward.
-    pub fn set_hull_styles(&mut self, styles: &[[u8; 4]]) {
+    /// useful meaning. Bakes and rewrites `hull_styles_texture`, so the tile
+    /// fill/line shaders read the new ramp from the next frame onward.
+    pub fn set_hull_styles(&mut self, styles: &[HullStyleEntry]) {
         self.hull_styles = if styles.is_empty() {
             hull_field::DEFAULT_HULL_STYLES.to_vec()
         } else {
             styles.to_vec()
         };
-        self.write_hull_styles_texture();
+        self.write_hull_ramp_texture();
     }
 
-    /// Uploads `hull_styles` to `hull_styles_texture` wholesale: every one of
-    /// the texture's `HULL_STYLES_WIDTH` texels, `hull_styles`' entries first
-    /// then zeros beyond — an unset index reads alpha 0, invisible by
-    /// construction, no special casing needed at sample time. Shared by
-    /// `from_parts` (initial upload of the default table) and
-    /// `set_hull_styles`, so the write only happens in this one place.
-    fn write_hull_styles_texture(&self) {
-        let mut texels = [[0u8; 4]; HULL_STYLES_WIDTH as usize];
-        for (dst, src) in texels.iter_mut().zip(&self.hull_styles) {
-            *dst = *src;
-        }
+    /// Bakes `hull_styles` (`hull_ramp::bake_ramp`) and uploads the ramp to
+    /// `hull_styles_texture` wholesale: every one of its 256x256 texels,
+    /// style rows beyond `hull_styles.len()` baking all-zero — an unset
+    /// index reads alpha 0, invisible by construction, no special casing
+    /// needed at sample time. Shared by `from_parts` (initial bake of the
+    /// default table) and `set_hull_styles`, so the bake+upload only
+    /// happens in this one place.
+    fn write_hull_ramp_texture(&self) {
+        let ramp = hull_ramp::bake_ramp(&self.hull_styles);
         self.queue.write_texture(
             TexelCopyTextureInfo {
                 texture: &self.hull_styles_texture,
@@ -1297,15 +1304,15 @@ impl Engine {
                 origin: Origin3d::ZERO,
                 aspect: TextureAspect::All,
             },
-            bytemuck::cast_slice(&texels),
+            &ramp,
             TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(HULL_STYLES_WIDTH * 4),
-                rows_per_image: Some(1),
+                rows_per_image: Some(HULL_STYLES_HEIGHT),
             },
             Extent3d {
                 width: HULL_STYLES_WIDTH,
-                height: 1,
+                height: HULL_STYLES_HEIGHT,
                 depth_or_array_layers: 1,
             },
         );
@@ -2174,8 +2181,9 @@ mod offscreen_tests {
         let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
         assert_eq!(engine.hull_styles, hull_field::DEFAULT_HULL_STYLES);
 
-        engine.set_hull_styles(&[[1, 2, 3, 4]]);
-        assert_eq!(engine.hull_styles, vec![[1, 2, 3, 4]]);
+        let custom = HullStyleEntry::new([1, 2, 3, 4], [5, 6, 7, 8], 0);
+        engine.set_hull_styles(&[custom]);
+        assert_eq!(engine.hull_styles, vec![custom]);
 
         engine.set_hull_styles(&[]);
         assert_eq!(engine.hull_styles, hull_field::DEFAULT_HULL_STYLES);
@@ -2187,7 +2195,10 @@ mod offscreen_tests {
         engine.set_offscreen_targets(dummy_targets(&engine, 1));
         let camera = test_camera();
 
-        engine.set_hull_styles(&[[10, 20, 30, 200], [40, 50, 60, 255]]);
+        engine.set_hull_styles(&[
+            HullStyleEntry::new([10, 20, 30, 200], [40, 50, 60, 255], 0),
+            HullStyleEntry::new([40, 50, 60, 255], [10, 20, 30, 200], 1),
+        ]);
 
         assert_eq!(engine.render_offscreen(&camera), Some(0));
     }

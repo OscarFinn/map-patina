@@ -10,6 +10,7 @@ use wgpu::{
     RenderPipeline, RenderPipelineDescriptor, ShaderModuleDescriptor, ShaderSource, VertexState,
 };
 
+use super::hull_ramp::HullStyleEntry;
 use super::strength_field::STRENGTH_FORMAT;
 use crate::camera::{Camera, world_units_per_metre, world_y_to_lat};
 
@@ -51,7 +52,7 @@ pub(super) struct HullMesh {
 const RINGS_QUANT: f32 = 32.0;
 
 /// Edge-strip depth before the per-hull inradius clamp, ground metres.
-const BAND_DEPTH_M: f64 = 80.0;
+const BAND_DEPTH_M: f64 = 200.0;
 
 /// Centroid of every ring point across `hulls` — the shared f64 anchor a
 /// hull set's mesh is built relative to. `DVec2::ZERO` for an empty set
@@ -277,9 +278,13 @@ pub(super) fn hull_transform(camera: &Camera, anchor: DVec2) -> Mat4 {
 }
 
 /// Default hull style table: entry 0 a themed placeholder, entry 1 ghost
-/// grey. `Engine::set_hull_styles`'s reset target for an empty replacement —
-/// exact values are provisional, settled by eye at the banding point.
-pub(super) const DEFAULT_HULL_STYLES: [[u8; 4]; 2] = [[64, 160, 128, 200], [128, 128, 128, 140]];
+/// grey, both linear (curve 0) with the interior at the same RGB, alpha 0.
+/// `Engine::set_hull_styles`'s reset target for an empty replacement — exact
+/// values are provisional, settled by eye at the banding point.
+pub(super) const DEFAULT_HULL_STYLES: [HullStyleEntry; 2] = [
+    HullStyleEntry::new([64, 160, 128, 200], [64, 160, 128, 0], 0),
+    HullStyleEntry::new([128, 128, 128, 140], [128, 128, 128, 0], 0),
+];
 
 /// Builds the hull pass's own render pipeline: transforms + writes G (edge
 /// distance), B (quantised rings), A (style index) — R untouched (write

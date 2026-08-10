@@ -23,9 +23,11 @@ var lut: texture_2d<f32>;
 @group(2) @binding(0)
 var strength_tex: texture_2d<f32>;
 
-// Hull style table: `Hull::style` indexed row, RGB the hull colour (Srgb
-// format, so `textureLoad` returns it already linear), A the hull's master
-// opacity. An unset index reads alpha 0 — invisible by construction.
+// Hull style ramp: `Hull::style` indexed row (y), edge-distance step (x,
+// t = x/255). RGB the ramp colour (Srgb format, so `textureLoad` returns it
+// already linear), A the ramp alpha. Baked CPU-side (`hull_ramp::bake_ramp`):
+// OKLCH-interpolated colour, curve-shaped t, alpha lerped plain. An unset
+// style row bakes all-zero -> alpha 0, invisible by construction.
 @group(3) @binding(0)
 var hull_styles: texture_2d<f32>;
 
@@ -56,9 +58,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
 
     let d = texel.g; // 0 at hull edge -> 1 at strip depth.
     if d > 0.0 {
-        let style = textureLoad(hull_styles, vec2<i32>(i32(round(texel.a * 255.0)), 0), 0);
-        let sample = HullSample(d, texel.b * 255.0 / 32.0, style.rgb, style.a);
-        color = effect_glow(color, sample);
+        let style = i32(round(texel.a * 255.0));
+        let edge = textureLoad(hull_styles, vec2<i32>(0, style), 0);
+        let grad = textureLoad(hull_styles, vec2<i32>(i32(round(d * 255.0)), style), 0);
+        let sample = HullSample(d, texel.b * 255.0 / 32.0, edge.rgb, edge.a, grad.rgb, grad.a);
+        color = effect_gradient(color, sample);
         color = effect_rings(color, sample);
         color = effect_border(color, sample);
     }

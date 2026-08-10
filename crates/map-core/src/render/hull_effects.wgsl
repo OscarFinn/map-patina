@@ -1,26 +1,46 @@
 // Shared hull-effect fragment, stitched into both tile_fill.wgsl and
 // tile_line.wgsl by build.rs.
 
-// Per-fragment hull inputs shared by the effect functions.
+// Per-fragment hull inputs shared by the effect functions. `edge_col`/
+// `edge_a` and `grad_col`/`grad_a` are the ramp texture sampled at columns 0
+// and `d` respectively (`hull_ramp::bake_ramp`'s bake, sRGB texture already
+// decodes to linear).
 struct HullSample {
     d: f32, // Edge distance: 0 at hull edge -> 1 at strip depth.
     ring_count: f32, // Ring count at this fragment, whole + fractional.
-    hull_col: vec3f, // Hull colour, linear (Srgb texture already decodes).
-    master: f32, // Hull's master opacity, 0-1.
+    edge_col: vec3f, // Ramp colour at d=0 — the style's rim colour.
+    edge_a: f32, // Ramp alpha at d=0 — the style's master: rings/border scale by it.
+    grad_col: vec3f, // Ramp colour at this fragment's own d.
+    grad_a: f32, // Ramp alpha at this fragment's own d — the gradient's own weight.
 }
 
-const GLOW_STRENGTH: f32 = 0.55; // Edge glow's peak mix toward hull_col.
-const GLOW_FALLOFF: f32 = 2.0; // Edge glow's inward falloff exponent.
+// All-layer fade toward the interior, opt-in; 1.0 is a no-op.
+const MASTER_INTERIOR_FADE: f32 = 1.0;
 
-// 1: edge glow, fading hull_col back to the base map inward.
-fn effect_glow(color: vec3f, sample: HullSample) -> vec3f {
-    let weight = sample.master * GLOW_STRENGTH * pow(1.0 - sample.d, GLOW_FALLOFF);
-    return mix(color, sample.hull_col, weight);
+// Fade factor at edge-distance `d`, linear, shared by every effect's weight.
+fn interior_fade(d: f32) -> f32 {
+    return mix(1.0, MASTER_INTERIOR_FADE, d);
+}
+
+// 1: edge->interior gradient, replacing the old glow. `grad_a` is already
+// the baked weight (edge alpha at d=0, interior alpha at d=1) — it must not
+// be multiplied by edge_a again, or the edge term would square.
+fn effect_gradient(color: vec3f, sample: HullSample) -> vec3f {
+    let weight = sample.grad_a * interior_fade(sample.d);
+    return mix(color, sample.grad_col, weight);
 }
 
 const RING_PITCH: f32 = 0.25; // Ring spacing, edge-distance units.
-const RING_DUTY: f32 = 0.35; // Ring band width as a fraction of RING_PITCH.
-const RING_ALPHA: f32 = 0.18; // Ring layer's mix toward hull_col.
+const RING_DUTY: f32 = 0.15; // Ring band width as a fraction of RING_PITCH.
+const RING_ALPHA: f32 = 0.18; // Ring layer's mix toward its colour.
+// Ring/border colour source: false mixes toward edge_col (the rim colour,
+// today's look), true toward grad_col (the ramp at the fragment's own d).
+const RING_BORDER_FROM_GRADIENT: bool = true;
+
+// Colour rings/border mix toward, per RING_BORDER_FROM_GRADIENT.
+fn ring_border_color(sample: HullSample) -> vec3f {
+    return select(sample.edge_col, sample.grad_col, RING_BORDER_FROM_GRADIENT);
+}
 
 // 2: subtle rings at fixed pitch/duty, one band per whole ring plus a
 // partial band for the fractional remainder.
@@ -46,15 +66,17 @@ fn effect_rings(color: vec3f, sample: HullSample) -> vec3f {
         let ring = 1.0 - smoothstep(duty_half - fw, duty_half + fw, abs(d - centre));
         mask = max(mask, ring);
     }
-    return mix(color, sample.hull_col, mask * RING_ALPHA * sample.master);
+    let weight = mask * RING_ALPHA * sample.edge_a * interior_fade(d);
+    return mix(color, ring_border_color(sample), weight);
 }
 
-const BORDER_W: f32 = 0.06; // Border band width, edge-distance units.
-const BORDER_ALPHA: f32 = 0.9; // Border layer's mix toward hull_col.
+const BORDER_W: f32 = 0.04; // Border band width, edge-distance units.
+const BORDER_ALPHA: f32 = 1.0; // Border layer's mix toward its colour.
 
 // 3: crisp border on top.
 fn effect_border(color: vec3f, sample: HullSample) -> vec3f {
     let fw = fwidth(sample.d);
     let border = 1.0 - smoothstep(BORDER_W - fw, BORDER_W + fw, sample.d);
-    return mix(color, sample.hull_col, border * BORDER_ALPHA * sample.master);
+    let weight = border * BORDER_ALPHA * sample.edge_a * interior_fade(sample.d);
+    return mix(color, ring_border_color(sample), weight);
 }

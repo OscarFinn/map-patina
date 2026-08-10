@@ -1,7 +1,7 @@
 //! Hull entry points crossing the FFI boundary.
 
 use map_core::camera::lng_lat_to_world;
-use map_core::render::Hull;
+use map_core::render::{Hull, HullStyleEntry};
 
 use crate::MapEngine;
 use crate::error::MapStatus;
@@ -211,21 +211,35 @@ fn validate_style_count(style_count: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Replaces the engine's hull style table wholesale: `rgba` is a flat RGBA
-/// byte buffer, `style_count` entries (`<= 256`), `Hull::style`'s index
-/// space. `style_count == 0` resets to the engine's built-in default (any
-/// array pointer accepted in that case — see `Engine::set_hull_styles`).
-/// Takes effect next frame: rewrites the style table texture the tile
-/// fill/line shaders sample, keyed by `Hull::style`.
+/// Bytes per style entry: three RGBA quads (edge, interior, params).
+const STYLE_ENTRY_BYTES: usize = 12;
+
+/// Replaces the engine's hull style table wholesale: `styles` is a flat byte
+/// buffer, `style_count` entries of `STYLE_ENTRY_BYTES` bytes each (`<=
+/// 256`), `Hull::style`'s index space. Each entry is three RGBA quads:
+/// 1. edge — colour + alpha at d=0 (hull rim). Edge alpha doubles as the
+///    style's master: rings and border scale by it.
+/// 2. interior — colour + alpha at d=1, the uniform tint of the whole deep
+///    interior (d saturates at strip depth).
+/// 3. params — byte 0 = curve ID (0 = linear, 1 = pow ease-out, 2 =
+///    smoothstep; unknown IDs bake as linear); bytes 1-3 reserved, must be
+///    zero.
+///
+/// All-zero entry -> alphas 0 -> invisible, curve 0 = linear. `style_count
+/// == 0` resets to the engine's built-in default (any array pointer
+/// accepted in that case — see `Engine::set_hull_styles`). Takes effect next
+/// frame: the engine bakes an OKLCH-interpolated ramp and rewrites the ramp
+/// texture the tile fill/line shaders sample, keyed by `Hull::style`.
 ///
 /// # Safety
 /// `engine` must be null or a pointer previously returned by an init fn and
-/// not yet passed to `map_destroy`. If `style_count > 0`: `rgba` must be
-/// non-null and readable for `4 * style_count` contiguous u8s.
+/// not yet passed to `map_destroy`. If `style_count > 0`: `styles` must be
+/// non-null and readable for `STYLE_ENTRY_BYTES * style_count` contiguous
+/// u8s.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn map_set_hull_styles(
     engine: *mut MapEngine,
-    rgba: *const u8,
+    styles: *const u8,
     style_count: usize,
 ) -> i32 {
     crate::error::ffi_guard(|| {
@@ -242,19 +256,23 @@ pub unsafe extern "C" fn map_set_hull_styles(
             return MapStatus::Ok as i32;
         }
 
-        if rgba.is_null() {
-            return MapStatus::InvalidArgument.fail("map_set_hull_styles: null rgba pointer");
+        if styles.is_null() {
+            return MapStatus::InvalidArgument.fail("map_set_hull_styles: null styles pointer");
         }
 
         // Safety: the caller contract in `# Safety` guarantees this is
-        // readable for `4 * style_count` contiguous bytes.
-        let bytes = unsafe { std::slice::from_raw_parts(rgba, style_count * 4) };
-        let styles: Vec<[u8; 4]> = bytes
-            .chunks_exact(4)
-            .map(|c| [c[0], c[1], c[2], c[3]])
+        // readable for `STYLE_ENTRY_BYTES * style_count` contiguous bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(styles, style_count * STYLE_ENTRY_BYTES) };
+        let entries: Vec<HullStyleEntry> = bytes
+            .chunks_exact(STYLE_ENTRY_BYTES)
+            .map(|c| HullStyleEntry {
+                edge: [c[0], c[1], c[2], c[3]],
+                interior: [c[4], c[5], c[6], c[7]],
+                params: [c[8], c[9], c[10], c[11]],
+            })
             .collect();
 
-        e.engine.set_hull_styles(&styles);
+        e.engine.set_hull_styles(&entries);
         MapStatus::Ok as i32
     })
 }

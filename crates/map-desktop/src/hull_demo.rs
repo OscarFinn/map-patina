@@ -7,8 +7,7 @@
 use glam::DVec2;
 
 use map_core::camera::{Camera, world_units_per_metre, world_y_to_lat};
-use map_core::oklab::linear_channel_to_srgb;
-use map_core::render::{Engine, Hull};
+use map_core::render::{Engine, Hull, HullStyleEntry};
 
 /// Regular-hull mode's ring radius, ground metres (~600m across).
 const REGULAR_RADIUS_M: f64 = 300.0;
@@ -29,15 +28,26 @@ const PAIR_RADIUS_M: f64 = 200.0;
 const PAIR_OFFSET_M: f64 = 150.0;
 const PAIR_RINGS: f32 = 2.0;
 
-/// Demo style ramp's small-hull endpoint, linear RGB — mirrors the composed
-/// look's own size-driven colour (settled by eye alongside it).
-const RAMP_LOW: [f32; 3] = [0.72, 0.55, 0.82];
-/// Demo style ramp's large-hull endpoint, linear RGB.
-const RAMP_HIGH: [f32; 3] = [0.32, 0.10, 0.48];
+/// Demo style ramp's small-hull edge endpoint, sRGB `#RRGGBB` — mirrors the
+/// composed look's own size-driven colour (settled by eye alongside it).
+const RAMP_LOW: &str = "#b52351";
+/// Demo style ramp's large-hull edge endpoint, sRGB `#RRGGBB` — also every
+/// entry's interior wash colour (`INTERIOR_ALPHA`), so every hull's
+/// gradient fades from its own edge colour into one shared interior.
+const RAMP_HIGH: &str = "#15ea8e";
 /// Demo ramp's entry count: one style-table slot per whole ring, 0-7.
 const RAMP_ENTRIES: usize = 8;
-/// Ghost hull's style-table entry: mid-grey at reduced master opacity.
-const GHOST_STYLE: [u8; 4] = [128, 128, 128, 140];
+/// Entries 0-7's shared interior alpha — visible but translucent, so the
+/// wash reads as a fade rather than a flat fill.
+const INTERIOR_ALPHA: u8 = 0;
+/// Entry index that gets the pow curve instead of linear — one synthetic
+/// style shows a non-linear gradient falloff on screen (Regular mode, and
+/// OverlappingPair's first hull, both use `RAMP_ENTRIES`-indexed style 2).
+const POW_CURVE_ENTRY: usize = 2;
+/// Ghost hull's edge RGB, `#RRGGBB` — mid-grey.
+const GHOST_EDGE_RGB: &str = "#808080";
+/// Ghost hull's edge alpha — reduced master opacity.
+const GHOST_EDGE_ALPHA: u8 = 140;
 /// Ghost hull's style-table index — one past the ramp's last entry.
 const GHOST_INDEX: u8 = RAMP_ENTRIES as u8;
 
@@ -47,29 +57,67 @@ fn style_for_rings(rings: f32) -> u8 {
     rings.clamp(0.0, (RAMP_ENTRIES - 1) as f32) as u8
 }
 
-/// Encodes a linear 0-1 colour channel as an sRGB byte — `set_hull_styles`'s
-/// wire format (the style texture is Srgb, decoded back to linear on sample).
-fn encode_srgb_byte(linear: f32) -> u8 {
-    (linear_channel_to_srgb(linear) * 255.0).round() as u8
+/// Parses a paste-from-picker `#RRGGBB` string into raw sRGB wire bytes —
+/// `set_hull_styles`'s wire format expects sRGB-encoded bytes directly (the
+/// style texture is Srgb, decoded back to linear on sample), so these pass
+/// straight through with no further encoding. Panics with the offending
+/// string on anything but exactly 7 chars, a leading `#`, and 6
+/// case-insensitive hex digits (a dev harness: a bad paste should fail
+/// loudly at startup, not limp).
+fn parse_hex_rgb(hex: &str) -> [u8; 3] {
+    let digits = hex
+        .strip_prefix('#')
+        .filter(|d| d.len() == 6)
+        .unwrap_or_else(|| panic!("hull_demo: {hex:?} is not a '#RRGGBB' hex colour"));
+    let byte = |i: usize| {
+        u8::from_str_radix(&digits[i..i + 2], 16)
+            .unwrap_or_else(|_| panic!("hull_demo: {hex:?} has non-hex digits"))
+    };
+    [byte(0), byte(2), byte(4)]
 }
 
-/// Builds the demo style table: entries 0-7 a `RAMP_LOW` -> `RAMP_HIGH`
-/// ramp linearly interpolated in linear RGB, alpha opaque; entry 8 the ghost
-/// grey. Installed once per `Off` -> non-`Off` transition (`cycle`), so the
-/// committed default table isn't the only thing ever on screen.
-fn demo_styles() -> Vec<[u8; 4]> {
-    let mut styles: Vec<[u8; 4]> = (0..RAMP_ENTRIES)
+/// Linearly interpolates two sRGB-encoded byte channels in byte space —
+/// good enough for a two-hue demo spread; the real OKLCH gradient work
+/// happens in the engine bake.
+fn lerp_byte(a: u8, b: u8, t: f32) -> u8 {
+    (a as f32 + (b as f32 - a as f32) * t).round() as u8
+}
+
+/// Builds the demo style table: entries 0-7 keep the `RAMP_LOW` ->
+/// `RAMP_HIGH` edge ramp (opaque), each fading into a shared `RAMP_HIGH`
+/// interior wash (`INTERIOR_ALPHA`) — a visible two-colour gradient, the
+/// spread lerped directly in sRGB byte space (a demo shortcut; the real
+/// OKLCH gradient work happens in the engine bake), curve 0 except
+/// `POW_CURVE_ENTRY` (curve 1: Regular's style 2 vs Sliver's style 1 becomes
+/// a linear-vs-pow curve comparison on screen); entry 8 the ghost grey,
+/// unchanged opacity-only fade to alpha 0. Installed once per `Off` ->
+/// non-`Off` transition (`cycle`), so the committed default table isn't the
+/// only thing ever on screen.
+fn demo_styles() -> Vec<HullStyleEntry> {
+    let ramp_low = parse_hex_rgb(RAMP_LOW);
+    let ramp_high = parse_hex_rgb(RAMP_HIGH);
+    let mut styles: Vec<HullStyleEntry> = (0..RAMP_ENTRIES)
         .map(|i| {
             let t = i as f32 / (RAMP_ENTRIES - 1) as f32;
-            [
-                encode_srgb_byte(RAMP_LOW[0] + (RAMP_HIGH[0] - RAMP_LOW[0]) * t),
-                encode_srgb_byte(RAMP_LOW[1] + (RAMP_HIGH[1] - RAMP_LOW[1]) * t),
-                encode_srgb_byte(RAMP_LOW[2] + (RAMP_HIGH[2] - RAMP_LOW[2]) * t),
-                255,
-            ]
+            let edge_rgb = [
+                lerp_byte(ramp_low[0], ramp_high[0], t),
+                lerp_byte(ramp_low[1], ramp_high[1], t),
+                lerp_byte(ramp_low[2], ramp_high[2], t),
+            ];
+            let curve = if i == POW_CURVE_ENTRY { 1 } else { 0 };
+            HullStyleEntry::new(
+                [edge_rgb[0], edge_rgb[1], edge_rgb[2], 255],
+                [ramp_high[0], ramp_high[1], ramp_high[2], INTERIOR_ALPHA],
+                curve,
+            )
         })
         .collect();
-    styles.push(GHOST_STYLE);
+    let ghost_rgb = parse_hex_rgb(GHOST_EDGE_RGB);
+    styles.push(HullStyleEntry::new(
+        [ghost_rgb[0], ghost_rgb[1], ghost_rgb[2], GHOST_EDGE_ALPHA],
+        [ghost_rgb[0], ghost_rgb[1], ghost_rgb[2], 0],
+        0,
+    ));
     styles
 }
 
