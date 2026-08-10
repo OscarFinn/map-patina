@@ -1,7 +1,9 @@
-/// Hull type crossing to `map_set_hulls`.
+/// Hull and hull-style types crossing to `map_set_hulls` /
+/// `map_set_hull_styles`.
 library;
 
 import 'dart:typed_data' show Float64List;
+import 'dart:ui' show Color;
 
 /// One hull: a convex boundary ring (flat lng/lat degree pairs, canonical
 /// order, matching the pose boundary convention) plus a fractional ring
@@ -22,4 +24,40 @@ final class Hull {
 
   /// 0-255 index into the hull style table (see `setHullStyles`).
   final int style;
+}
+
+/// Edge-to-interior gradient shape a [HullStyle] bakes. Mirrors
+/// `map_set_hull_styles`'s curve-ID table (map-ffi/src/hulls.rs) -- that doc
+/// comment is the numbering's source of truth; these values are pinned by
+/// construction here.
+enum HullCurve {
+  linear(0),
+  pow(1),
+  smoothstep(2);
+
+  const HullCurve(this.wire);
+
+  /// The byte `map_set_hull_styles` reads as this curve's ID.
+  final int wire;
+}
+
+/// One hull style-table entry, crossing to `map_set_hull_styles`.
+/// The engine interpolates [edge] to [interior] in OKLCH, shaped by [curve].
+final class HullStyle {
+  HullStyle({
+    required this.edge,
+    Color? interior,
+    this.curve = HullCurve.linear,
+  }) : interior = interior ?? edge.withAlpha(0);
+
+  /// Colour + opacity at the hull rim (d=0). Alpha doubles as the style's
+  /// master opacity -- rings and border scale by it.
+  final Color edge;
+
+  /// Colour + opacity at full strip depth (d=1), the deep-interior tint.
+  /// Defaults to [edge] at alpha 0: fade to nothing.
+  final Color interior;
+
+  /// Gradient shape between [edge] and [interior].
+  final HullCurve curve;
 }

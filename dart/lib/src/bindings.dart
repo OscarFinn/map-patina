@@ -9,7 +9,7 @@ import 'dart:ui' show Color;
 
 import 'package:ffi/ffi.dart' show Utf8, Utf8Pointer, StringUtf8Pointer, malloc;
 
-import 'hulls.dart' show Hull;
+import 'hulls.dart' show Hull, HullStyle;
 import 'patina.dart' show PatinaCell;
 import 'style.dart' show MapTheme;
 
@@ -202,11 +202,11 @@ typedef _MapSetHullsDart =
 typedef _MapSetHullStylesNative =
     Int32 Function(
       Pointer<Void> engine,
-      Pointer<Uint8> rgba,
+      Pointer<Uint8> styles,
       IntPtr styleCount,
     );
 typedef _MapSetHullStylesDart =
-    int Function(Pointer<Void> engine, Pointer<Uint8> rgba, int styleCount);
+    int Function(Pointer<Void> engine, Pointer<Uint8> styles, int styleCount);
 
 typedef _MapSetPatinaCellsNative =
     Int32 Function(
@@ -424,14 +424,7 @@ class MapBindings {
   /// native buffers per call.
   int mapSetPatinaCells(Pointer<Void> engine, List<PatinaCell> cells) {
     if (cells.isEmpty) {
-      return _mapSetPatinaCells(
-        engine,
-        nullptr,
-        0,
-        nullptr,
-        nullptr,
-        0,
-      );
+      return _mapSetPatinaCells(engine, nullptr, 0, nullptr, nullptr, 0);
     }
 
     final totalPoints = cells.fold<int>(
@@ -517,26 +510,39 @@ class MapBindings {
     }
   }
 
-  /// Replaces [engine]'s hull style table wholesale. [styles] packs to RGBA
-  /// bytes per entry -- each [Color]'s own alpha IS the opacity byte,
-  /// channels converted the same way [mapSetTheme] does ([Color.r]/`.g`/
-  /// `.b`/`.a`), rounded to 0-255. An empty list resets to the engine's
-  /// built-in default (see `Engine::set_hull_styles`). Not a hot path: like
-  /// [mapSetHulls], mallocs a native buffer per call.
-  int mapSetHullStyles(Pointer<Void> engine, List<Color> styles) {
+  /// Replaces [engine]'s hull style table wholesale. [styles] packs to
+  /// `STYLE_ENTRY_BYTES`-byte entries -- edge RGBA, interior RGBA, `[curve
+  /// ID, 0, 0, 0]` -- see [HullStyle]. Channels convert the same way
+  /// [mapSetTheme] does ([Color.r]/`.g`/`.b`/`.a`), rounded to 0-255. An
+  /// empty list resets to the engine's built-in default (see
+  /// `Engine::set_hull_styles`). Not a hot path: like [mapSetHulls], mallocs
+  /// a native buffer per call.
+  int mapSetHullStyles(Pointer<Void> engine, List<HullStyle> styles) {
     if (styles.isEmpty) {
       return _mapSetHullStyles(engine, nullptr, 0);
     }
 
-    final buf = malloc<Uint8>(styles.length * 4);
+    const entryBytes = 12;
+    final buf = malloc<Uint8>(styles.length * entryBytes);
     try {
-      final view = buf.asTypedList(styles.length * 4);
+      final view = buf.asTypedList(styles.length * entryBytes);
       for (var i = 0; i < styles.length; i++) {
-        final color = styles[i];
-        view[i * 4] = (color.r * 255.0).round();
-        view[i * 4 + 1] = (color.g * 255.0).round();
-        view[i * 4 + 2] = (color.b * 255.0).round();
-        view[i * 4 + 3] = (color.a * 255.0).round();
+        final style = styles[i];
+        final base = i * entryBytes;
+        final edge = style.edge;
+        final interior = style.interior;
+        view[base] = (edge.r * 255.0).round();
+        view[base + 1] = (edge.g * 255.0).round();
+        view[base + 2] = (edge.b * 255.0).round();
+        view[base + 3] = (edge.a * 255.0).round();
+        view[base + 4] = (interior.r * 255.0).round();
+        view[base + 5] = (interior.g * 255.0).round();
+        view[base + 6] = (interior.b * 255.0).round();
+        view[base + 7] = (interior.a * 255.0).round();
+        view[base + 8] = style.curve.wire;
+        view[base + 9] = 0;
+        view[base + 10] = 0;
+        view[base + 11] = 0;
       }
       return _mapSetHullStyles(engine, buf, styles.length);
     } finally {

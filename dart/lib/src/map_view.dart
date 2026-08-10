@@ -146,7 +146,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // Last hull style table the app set, reapplied on engineCreated -- a
   // recreated engine boots with the built-in default table. Null means the
   // app has never called setHullStyles: the default is correct.
-  List<Color>? _lastSetHullStyles;
+  List<HullStyle>? _lastSetHullStyles;
 
   /// Previous tick's projected marker points, flat x/y pairs in logical px
   /// (NaN pair = behind camera). Null while there's no previous tick yet
@@ -511,7 +511,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
 
   // No engine, no-op -- callers already guard on _enginePtr where that
   // distinction matters (matches _writeStyle).
-  void _writeHullStyles(List<Color> styles) {
+  void _writeHullStyles(List<HullStyle> styles) {
     final address = _enginePtr;
     if (address == null) return;
     final engine = Pointer<Void>.fromAddress(address);
@@ -524,10 +524,12 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     }
   }
 
-  /// Replaces the map's hull style table wholesale. Remembered and
-  /// reapplied across engine recreation -- see [_lastSetHullStyles]. An
-  /// empty list resets to the engine's built-in default.
-  void setHullStyles(List<Color> styles) {
+  /// Replaces the map's hull style table wholesale. Each [HullStyle] carries
+  /// an edge colour (also the style's master opacity), an interior colour,
+  /// and a gradient curve -- see [HullStyle]. Remembered and reapplied
+  /// across engine recreation -- see [_lastSetHullStyles]. An empty list
+  /// resets to the engine's built-in default.
+  void setHullStyles(List<HullStyle> styles) {
     _lastSetHullStyles = styles;
     if (_enginePtr == null) return;
     _writeHullStyles(styles);
