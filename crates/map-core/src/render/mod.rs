@@ -578,7 +578,10 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
 
     let fill_shader = device.create_shader_module(ShaderModuleDescriptor {
         label: Some("Tile Fill Shader"),
-        source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("tile_fill.wgsl"))),
+        source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/tile_fill.wgsl"
+        )))),
     });
     let palette_srgb_target = color_format.is_srgb();
     let lut_texture = device.create_texture(&TextureDescriptor {
@@ -731,7 +734,10 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
 
     let line_shader = device.create_shader_module(ShaderModuleDescriptor {
         label: Some("Tile Line Shader"),
-        source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("tile_line.wgsl"))),
+        source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!(concat!(
+            env!("OUT_DIR"),
+            "/tile_line.wgsl"
+        )))),
     });
     let line_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
         label: Some("Tile Line Pipeline"),

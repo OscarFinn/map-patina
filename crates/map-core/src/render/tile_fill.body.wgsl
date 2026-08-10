@@ -34,15 +34,6 @@ fn vs_main(@location(0) pos: vec2f, @location(1) paint: u32) -> VsOut {
     return out;
 }
 
-// Hull composed-look layer tunables, settled by eye.
-const GLOW_STRENGTH: f32 = 0.55; // Edge glow's peak mix toward hull_col.
-const GLOW_FALLOFF: f32 = 2.0; // Edge glow's inward falloff exponent.
-const RING_PITCH: f32 = 0.125; // Ring spacing, edge-distance units.
-const RING_DUTY: f32 = 0.35; // Ring band width as a fraction of RING_PITCH.
-const RING_ALPHA: f32 = 0.18; // Ring layer's mix toward hull_col.
-const BORDER_W: f32 = 0.06; // Border band width, edge-distance units.
-const BORDER_ALPHA: f32 = 0.9; // Border layer's mix toward hull_col.
-
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4f {
     let texel = textureLoad(strength_tex, vec2<i32>(in.pos.xy), 0);
