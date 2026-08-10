@@ -214,6 +214,22 @@ fn validate_style_count(style_count: usize) -> Result<(), String> {
 /// Bytes per style entry: three RGBA quads (edge, interior, params).
 const STYLE_ENTRY_BYTES: usize = 12;
 
+/// Unpacks a flat byte buffer (`STYLE_ENTRY_BYTES`-byte chunks) into
+/// `HullStyleEntry`s, per this module's doc-comment byte layout. Pure
+/// function (no engine, no pointer) so it unit-tests standalone; assumes
+/// `bytes.len()` is a multiple of `STYLE_ENTRY_BYTES` (trailing partial
+/// bytes are dropped by `chunks_exact`).
+fn unpack_style_entries(bytes: &[u8]) -> Vec<HullStyleEntry> {
+    bytes
+        .chunks_exact(STYLE_ENTRY_BYTES)
+        .map(|c| HullStyleEntry {
+            edge: [c[0], c[1], c[2], c[3]],
+            interior: [c[4], c[5], c[6], c[7]],
+            params: [c[8], c[9], c[10], c[11]],
+        })
+        .collect()
+}
+
 /// Replaces the engine's hull style table wholesale: `styles` is a flat byte
 /// buffer, `style_count` entries of `STYLE_ENTRY_BYTES` bytes each (`<=
 /// 256`), `Hull::style`'s index space. Each entry is three RGBA quads:
@@ -222,8 +238,10 @@ const STYLE_ENTRY_BYTES: usize = 12;
 /// 2. interior — colour + alpha at d=1, the uniform tint of the whole deep
 ///    interior (d saturates at strip depth).
 /// 3. params — byte 0 = curve ID (0 = linear, 1 = pow ease-out, 2 =
-///    smoothstep; unknown IDs bake as linear); bytes 1-3 reserved, must be
-///    zero.
+///    smoothstep; unknown IDs bake as linear); byte 1 = gradient span (0 =
+///    unset = gradient runs the full strip; 1-255 = `value/255` of the
+///    strip the gradient completes over, holding the interior colour/alpha
+///    past it); bytes 2-3 reserved, must be zero.
 ///
 /// All-zero entry -> alphas 0 -> invisible, curve 0 = linear. `style_count
 /// == 0` resets to the engine's built-in default (any array pointer
@@ -263,16 +281,7 @@ pub unsafe extern "C" fn map_set_hull_styles(
         // Safety: the caller contract in `# Safety` guarantees this is
         // readable for `STYLE_ENTRY_BYTES * style_count` contiguous bytes.
         let bytes = unsafe { std::slice::from_raw_parts(styles, style_count * STYLE_ENTRY_BYTES) };
-        let entries: Vec<HullStyleEntry> = bytes
-            .chunks_exact(STYLE_ENTRY_BYTES)
-            .map(|c| HullStyleEntry {
-                edge: [c[0], c[1], c[2], c[3]],
-                interior: [c[4], c[5], c[6], c[7]],
-                params: [c[8], c[9], c[10], c[11]],
-            })
-            .collect();
-
-        e.engine.set_hull_styles(&entries);
+        e.engine.set_hull_styles(&unpack_style_entries(bytes));
         MapStatus::Ok as i32
     })
 }
@@ -423,5 +432,26 @@ mod tests {
     #[test]
     fn validate_style_count_256_is_accepted() {
         assert!(validate_style_count(256).is_ok());
+    }
+
+    #[test]
+    fn unpack_style_entries_reads_the_documented_byte_layout() {
+        #[rustfmt::skip]
+        let bytes = [
+            10, 20, 30, 255, // edge RGBA
+            40, 50, 60, 128, // interior RGBA
+            2, 77, 0, 0,     // params: curve=2, span=77, reserved=0,0
+        ];
+        let entries = unpack_style_entries(&bytes);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].edge, [10, 20, 30, 255]);
+        assert_eq!(entries[0].interior, [40, 50, 60, 128]);
+        assert_eq!(entries[0].params, [2, 77, 0, 0]);
+    }
+
+    #[test]
+    fn unpack_style_entries_drops_a_trailing_partial_chunk() {
+        let bytes = [0u8; STYLE_ENTRY_BYTES + 5];
+        assert_eq!(unpack_style_entries(&bytes).len(), 1);
     }
 }

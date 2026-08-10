@@ -44,6 +44,11 @@ const INTERIOR_ALPHA: u8 = 0;
 /// style shows a non-linear gradient falloff on screen (Regular mode, and
 /// OverlappingPair's first hull, both use `RAMP_ENTRIES`-indexed style 2).
 const POW_CURVE_ENTRY: usize = 2;
+/// Entry index that gets a shortened gradient span instead of the full
+/// strip — Sliver mode uses style 1, so it shows a visibly faster fade.
+const SPAN_ENTRY: usize = 1;
+/// `SPAN_ENTRY`'s span byte: `102/255` ≈ 0.4 of the strip.
+const SPAN_ENTRY_SPAN: u8 = 102;
 /// Ghost hull's edge RGB, `#RRGGBB` — mid-grey.
 const GHOST_EDGE_RGB: &str = "#808080";
 /// Ghost hull's edge alpha — reduced master opacity.
@@ -89,10 +94,11 @@ fn lerp_byte(a: u8, b: u8, t: f32) -> u8 {
 /// spread lerped directly in sRGB byte space (a demo shortcut; the real
 /// OKLCH gradient work happens in the engine bake), curve 0 except
 /// `POW_CURVE_ENTRY` (curve 1: Regular's style 2 vs Sliver's style 1 becomes
-/// a linear-vs-pow curve comparison on screen); entry 8 the ghost grey,
-/// unchanged opacity-only fade to alpha 0. Installed once per `Off` ->
-/// non-`Off` transition (`cycle`), so the committed default table isn't the
-/// only thing ever on screen.
+/// a linear-vs-pow curve comparison on screen); full gradient span except
+/// `SPAN_ENTRY` (shortened, so Sliver's style 1 also shows the span cutoff);
+/// entry 8 the ghost grey, unchanged opacity-only fade to alpha 0. Installed
+/// once per `Off` -> non-`Off` transition (`cycle`), so the committed
+/// default table isn't the only thing ever on screen.
 fn demo_styles() -> Vec<HullStyleEntry> {
     let ramp_low = parse_hex_rgb(RAMP_LOW);
     let ramp_high = parse_hex_rgb(RAMP_HIGH);
@@ -105,11 +111,16 @@ fn demo_styles() -> Vec<HullStyleEntry> {
                 lerp_byte(ramp_low[2], ramp_high[2], t),
             ];
             let curve = if i == POW_CURVE_ENTRY { 1 } else { 0 };
-            HullStyleEntry::new(
+            let entry = HullStyleEntry::new(
                 [edge_rgb[0], edge_rgb[1], edge_rgb[2], 255],
                 [ramp_high[0], ramp_high[1], ramp_high[2], INTERIOR_ALPHA],
                 curve,
-            )
+            );
+            if i == SPAN_ENTRY {
+                entry.with_span(SPAN_ENTRY_SPAN)
+            } else {
+                entry
+            }
         })
         .collect();
     let ghost_rgb = parse_hex_rgb(GHOST_EDGE_RGB);

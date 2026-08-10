@@ -6,8 +6,9 @@ use crate::oklab::{self, Oklch};
 
 /// One style entry crossing the FFI boundary: edge quad (colour+alpha at
 /// d=0), interior quad (colour+alpha at d=1), params quad (byte 0 = curve
-/// ID, bytes 1-3 reserved zero). 12 bytes total — FFI contract source of
-/// truth: `map_ffi::hulls::map_set_hull_styles`'s doc comment.
+/// ID, byte 1 = gradient span — 0 = unset = full strip, 1-255 = `value/255`
+/// of the strip — bytes 2-3 reserved zero). 12 bytes total — FFI contract
+/// source of truth: `map_ffi::hulls::map_set_hull_styles`'s doc comment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HullStyleEntry {
     pub edge: [u8; 4],
@@ -16,14 +17,22 @@ pub struct HullStyleEntry {
 }
 
 impl HullStyleEntry {
-    /// Builds an entry from edge/interior RGBA and a curve ID — params
-    /// bytes 1-3 are always the reserved zero.
+    /// Builds an entry from edge/interior RGBA and a curve ID — params byte
+    /// 1 (span) defaults to 0 (unset = full strip), bytes 2-3 are always the
+    /// reserved zero.
     pub const fn new(edge: [u8; 4], interior: [u8; 4], curve: u8) -> Self {
         HullStyleEntry {
             edge,
             interior,
             params: [curve, 0, 0, 0],
         }
+    }
+
+    /// Sets the gradient span byte (params byte 1) — 0 = unset = full strip;
+    /// 1-255 = span as `value/255` of the strip.
+    pub const fn with_span(mut self, span: u8) -> Self {
+        self.params[1] = span;
+        self
     }
 }
 
@@ -88,11 +97,13 @@ pub fn bake_ramp(entries: &[HullStyleEntry]) -> Vec<u8> {
 }
 
 /// Bakes one style's 256-step row into `row` (already `RAMP_STEPS * 4`
-/// bytes): OKLCH-lerped colour (curve-shaped t), plain-lerped alpha.
+/// bytes): OKLCH-lerped colour (span-remapped, curve-shaped t), plain-lerped
+/// alpha.
 fn bake_row(row: &mut [u8], entry: &HullStyleEntry) {
     let edge = oklab::srgb_to_oklch(rgb_bytes_to_unit(entry.edge));
     let interior = oklab::srgb_to_oklch(rgb_bytes_to_unit(entry.interior));
     let curve = HullCurve::from_u8(entry.params[0]);
+    let span = entry.params[1];
     let (edge_hue, interior_hue) = resolve_hues(edge, interior);
     let hue_arc = oklab::shortest_arc_hue(edge_hue, interior_hue);
 
@@ -101,7 +112,7 @@ fn bake_row(row: &mut [u8], entry: &HullStyleEntry) {
 
     for i in 0..RAMP_STEPS {
         let t = i as f32 / (RAMP_STEPS - 1) as f32;
-        let tc = curve.apply(t);
+        let tc = curve.apply(apply_span(t, span));
 
         let oklch = Oklch {
             l: lerp(edge.l, interior.l, tc),
@@ -138,6 +149,19 @@ fn resolve_hues(edge: Oklch, interior: Oklch) -> (f32, f32) {
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
+}
+
+/// Remaps linear strip progress `t` (0-1) by the params byte-1 span: 0 =
+/// unset = identity (gradient spans the full strip); 1-255 stretches `t` so
+/// the curve completes over `span/255` of the strip, holding at 1.0 (the
+/// interior) past it. Applied before the curve so the curve always shapes a
+/// 0-1 ramp regardless of span.
+fn apply_span(t: f32, span_byte: u8) -> f32 {
+    if span_byte == 0 {
+        t
+    } else {
+        (t / (span_byte as f32 / 255.0)).min(1.0)
+    }
 }
 
 fn rgb_bytes_to_unit(rgba: [u8; 4]) -> [f32; 3] {
@@ -237,6 +261,50 @@ mod tests {
         let entry = HullStyleEntry::new([200, 100, 50, 255], [10, 20, 220, 128], 0);
         let row = row_of(&[entry], 1); // row 1: never set
         assert!(row.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn span_zero_is_the_identity_remap() {
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            assert_eq!(apply_span(t, 0), t);
+        }
+    }
+
+    #[test]
+    fn span_128_reaches_interior_at_its_fraction_and_holds_beyond() {
+        let entry = HullStyleEntry::new([200, 100, 50, 255], [10, 20, 220, 128], 0).with_span(128);
+        let row = row_of(&[entry], 0);
+        // i=128: t = 128/255, span fraction = 128/255 -> t_span == 1.0 exactly.
+        for i in [128usize, 160, 224, 255] {
+            let got = column(&row, i);
+            for (g, e) in got.iter().zip(&entry.interior) {
+                assert!(
+                    g.abs_diff(*e) <= 1,
+                    "i={i}: {got:?} vs interior {:?}",
+                    entry.interior
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn span_composes_with_a_non_linear_curve() {
+        let entry = HullStyleEntry::new([0, 0, 0, 0], [0, 0, 0, 255], 1).with_span(128); // pow
+        let row = row_of(&[entry], 0);
+
+        // Within the span: t=64/255 remaps to t_span=0.5 (span fraction is
+        // 128/255), then the pow ease-out shapes it.
+        let t_span: f32 = 0.5;
+        let expected = (1.0 - (1.0 - t_span).powf(POW_EASE_K)) * 255.0;
+        let got = column(&row, 64)[3] as f32;
+        assert!(
+            (got - expected).abs() <= 1.0,
+            "got {got}, expected {expected}"
+        );
+
+        // Past the span: held at the interior alpha.
+        let got_past = column(&row, 200)[3];
+        assert_eq!(got_past, entry.interior[3]);
     }
 
     #[test]

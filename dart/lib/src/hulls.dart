@@ -42,13 +42,16 @@ enum HullCurve {
 }
 
 /// One hull style-table entry, crossing to `map_set_hull_styles`.
-/// The engine interpolates [edge] to [interior] in OKLCH, shaped by [curve].
+/// The engine interpolates [edge] to [interior] in OKLCH, shaped by [curve]
+/// over [span] of the strip.
 final class HullStyle {
   HullStyle({
     required this.edge,
     Color? interior,
     this.curve = HullCurve.linear,
-  }) : interior = interior ?? edge.withAlpha(0);
+    this.span = 1.0,
+  }) : interior = interior ?? edge.withAlpha(0),
+       assert(span > 0 && span <= 1, 'span must be > 0 and <= 1');
 
   /// Colour + opacity at the hull rim (d=0). Alpha doubles as the style's
   /// master opacity -- rings and border scale by it.
@@ -60,4 +63,9 @@ final class HullStyle {
 
   /// Gradient shape between [edge] and [interior].
   final HullCurve curve;
+
+  /// Fraction of the strip the gradient runs over, `(0, 1]`. Past it, the
+  /// interior colour/alpha holds. Defaults to 1.0: the gradient spans the
+  /// full strip.
+  final double span;
 }

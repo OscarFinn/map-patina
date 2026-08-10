@@ -512,11 +512,12 @@ class MapBindings {
 
   /// Replaces [engine]'s hull style table wholesale. [styles] packs to
   /// `STYLE_ENTRY_BYTES`-byte entries -- edge RGBA, interior RGBA, `[curve
-  /// ID, 0, 0, 0]` -- see [HullStyle]. Channels convert the same way
-  /// [mapSetTheme] does ([Color.r]/`.g`/`.b`/`.a`), rounded to 0-255. An
-  /// empty list resets to the engine's built-in default (see
-  /// `Engine::set_hull_styles`). Not a hot path: like [mapSetHulls], mallocs
-  /// a native buffer per call.
+  /// ID, span byte, 0, 0]` -- see [HullStyle]. Channels convert the same way
+  /// [mapSetTheme] does ([Color.r]/`.g`/`.b`/`.a`), rounded to 0-255. [span]
+  /// of 1.0 (unset) packs as 0; otherwise `(span * 255).round()` clamped to
+  /// 1-255, matching the FFI contract. An empty list resets to the engine's
+  /// built-in default (see `Engine::set_hull_styles`). Not a hot path: like
+  /// [mapSetHulls], mallocs a native buffer per call.
   int mapSetHullStyles(Pointer<Void> engine, List<HullStyle> styles) {
     if (styles.isEmpty) {
       return _mapSetHullStyles(engine, nullptr, 0);
@@ -540,7 +541,9 @@ class MapBindings {
         view[base + 6] = (interior.b * 255.0).round();
         view[base + 7] = (interior.a * 255.0).round();
         view[base + 8] = style.curve.wire;
-        view[base + 9] = 0;
+        view[base + 9] = style.span == 1.0
+            ? 0
+            : (style.span * 255.0).round().clamp(1, 255);
         view[base + 10] = 0;
         view[base + 11] = 0;
       }
