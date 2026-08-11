@@ -42,6 +42,12 @@ pub struct MapEngine {
     inertia: Inertia,
     animator: CameraAnimator,
     touch: TouchController,
+    // World-units-per-metre factor `map_set_hulls` converted each hull's
+    // radii with, index-aligned with `engine.hull_captures()` — `map-core`
+    // never learns metres/latitude, so `map_get_hull_capture_stats` needs
+    // this to convert its diagnostics back. Empty until the first
+    // `map_set_hulls` call.
+    hull_metre_factors: Vec<f64>,
     last_tick: Option<Instant>,
     // Harness's single monotonic timebase: touch timestamps are
     // `clock_zero.elapsed()` seconds. Rust monotonic only, never mixed with
