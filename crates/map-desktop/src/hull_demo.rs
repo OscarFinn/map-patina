@@ -8,7 +8,7 @@
 use glam::DVec2;
 
 use map_core::camera::{Camera, world_units_per_metre, world_y_to_lat};
-use map_core::render::{Engine, Hull, HullAlign, HullStyleEntry};
+use map_core::render::{Engine, Hull, HullStyleEntry, TraceSide};
 
 /// Regular-hull mode's ring radius, ground metres (~600m across).
 const REGULAR_RADIUS_M: f64 = 300.0;
@@ -219,15 +219,19 @@ pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) {
             ),
             rings: REGULAR_RINGS,
             style: style_for_rings(REGULAR_RINGS),
-            radius: 0.0,
-            align: HullAlign::Inside,
+            trace_radius: 0.0,
+            trace_side: TraceSide::Inside,
+            draw_radius: 0.0,
+            ensure_capture: false,
         }],
         Mode::Sliver => vec![Hull {
             ring: sliver_ring(centre, world_per_m),
             rings: SLIVER_RINGS,
             style: style_for_rings(SLIVER_RINGS),
-            radius: 0.0,
-            align: HullAlign::Inside,
+            trace_radius: 0.0,
+            trace_side: TraceSide::Inside,
+            draw_radius: 0.0,
+            ensure_capture: false,
         }],
         Mode::OverlappingPair => vec![
             Hull {
@@ -240,8 +244,10 @@ pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) {
                 ),
                 rings: PAIR_RINGS,
                 style: style_for_rings(PAIR_RINGS),
-                radius: 0.0,
-                align: HullAlign::Inside,
+                trace_radius: 0.0,
+                trace_side: TraceSide::Inside,
+                draw_radius: 0.0,
+                ensure_capture: false,
             },
             Hull {
                 ring: regular_ring(
@@ -253,8 +259,10 @@ pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) {
                 ),
                 rings: PAIR_RINGS,
                 style: GHOST_INDEX,
-                radius: 0.0,
-                align: HullAlign::Inside,
+                trace_radius: 0.0,
+                trace_side: TraceSide::Inside,
+                draw_radius: 0.0,
+                ensure_capture: false,
             },
         ],
         Mode::Gallery => gallery_hulls(centre, world_per_m),
@@ -309,8 +317,10 @@ fn gallery_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
                 ),
                 rings,
                 style: style_for_rings(rings),
-                radius: 0.0,
-                align: HullAlign::Inside,
+                trace_radius: 0.0,
+                trace_side: TraceSide::Inside,
+                draw_radius: 0.0,
+                ensure_capture: false,
             }
         })
         .collect()
@@ -345,19 +355,22 @@ fn capsule_ring(
 }
 
 /// Rounded mode's five hulls, laid out in a row centred on `centre`: a
-/// circle (K = 1), a capsule (K = 2), then the SAME polygon rounded at
-/// inside/centre/outside alignment with a chunky radius — directly
-/// comparable side by side.
+/// circle (K = 1), a capsule (K = 2), then the SAME polygon at three
+/// trace/draw dial settings — the old inside/centre/outside look —
+/// directly comparable side by side.
 fn rounded_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
     let row_x = |slot: f64| DVec2::new(slot * ROUNDED_SPACING_M, 0.0);
+    let trio_radius_m = ROUNDED_TRIO_RADIUS_M * world_per_m;
 
     vec![
         Hull {
             ring: point_ring(centre, world_per_m, row_x(-2.0)),
             rings: ROUNDED_RINGS,
             style: style_for_rings(ROUNDED_RINGS),
-            radius: ROUNDED_CIRCLE_RADIUS_M * world_per_m,
-            align: HullAlign::Inside, // ignored for K = 1
+            trace_radius: 0.0, // ignored for K = 1
+            trace_side: TraceSide::Inside,
+            draw_radius: ROUNDED_CIRCLE_RADIUS_M * world_per_m,
+            ensure_capture: false,
         },
         Hull {
             ring: capsule_ring(
@@ -368,8 +381,10 @@ fn rounded_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
             ),
             rings: ROUNDED_RINGS,
             style: style_for_rings(ROUNDED_RINGS),
-            radius: ROUNDED_CAPSULE_RADIUS_M * world_per_m,
-            align: HullAlign::Inside, // ignored for K = 2
+            trace_radius: 0.0, // ignored for K = 2
+            trace_side: TraceSide::Inside,
+            draw_radius: ROUNDED_CAPSULE_RADIUS_M * world_per_m,
+            ensure_capture: false,
         },
         Hull {
             ring: regular_ring(
@@ -381,8 +396,10 @@ fn rounded_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
             ),
             rings: ROUNDED_RINGS,
             style: style_for_rings(ROUNDED_RINGS),
-            radius: ROUNDED_TRIO_RADIUS_M * world_per_m,
-            align: HullAlign::Inside,
+            trace_radius: trio_radius_m, // old inside
+            trace_side: TraceSide::Inside,
+            draw_radius: trio_radius_m,
+            ensure_capture: false,
         },
         Hull {
             ring: regular_ring(
@@ -394,8 +411,10 @@ fn rounded_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
             ),
             rings: ROUNDED_RINGS,
             style: style_for_rings(ROUNDED_RINGS),
-            radius: ROUNDED_TRIO_RADIUS_M * world_per_m,
-            align: HullAlign::Centre,
+            trace_radius: trio_radius_m * 0.5, // old centre
+            trace_side: TraceSide::Inside,
+            draw_radius: trio_radius_m,
+            ensure_capture: false,
         },
         Hull {
             ring: regular_ring(
@@ -407,8 +426,10 @@ fn rounded_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
             ),
             rings: ROUNDED_RINGS,
             style: style_for_rings(ROUNDED_RINGS),
-            radius: ROUNDED_TRIO_RADIUS_M * world_per_m,
-            align: HullAlign::Outside,
+            trace_radius: 0.0, // old outside
+            trace_side: TraceSide::Inside,
+            draw_radius: trio_radius_m,
+            ensure_capture: false,
         },
     ]
 }
@@ -498,7 +519,7 @@ mod tests {
     }
 
     #[test]
-    fn rounded_hulls_are_a_circle_a_capsule_and_the_alignment_trio() {
+    fn rounded_hulls_are_a_circle_a_capsule_and_the_trace_draw_trio() {
         let camera = test_camera();
         let centre = camera.pose().centre;
         let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
@@ -507,12 +528,14 @@ mod tests {
         assert_eq!(hulls.len(), 5);
         assert_eq!(hulls[0].ring.len(), 1, "circle: K = 1");
         assert_eq!(hulls[1].ring.len(), 2, "capsule: K = 2");
+        let trio_radius_m = ROUNDED_TRIO_RADIUS_M * world_per_m;
         for hull in &hulls[2..] {
             assert_eq!(hull.ring.len(), REGULAR_POINTS, "trio: same polygon");
-            assert_eq!(hull.radius, ROUNDED_TRIO_RADIUS_M * world_per_m);
+            assert_eq!(hull.draw_radius, trio_radius_m);
+            assert_eq!(hull.trace_side, TraceSide::Inside);
         }
-        assert_eq!(hulls[2].align, HullAlign::Inside);
-        assert_eq!(hulls[3].align, HullAlign::Centre);
-        assert_eq!(hulls[4].align, HullAlign::Outside);
+        assert_eq!(hulls[2].trace_radius, trio_radius_m, "old inside");
+        assert_eq!(hulls[3].trace_radius, trio_radius_m * 0.5, "old centre");
+        assert_eq!(hulls[4].trace_radius, 0.0, "old outside");
     }
 }

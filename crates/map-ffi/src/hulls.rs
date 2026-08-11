@@ -1,7 +1,7 @@
 //! Hull entry points crossing the FFI boundary.
 
 use map_core::camera::{lng_lat_to_world, world_units_per_metre};
-use map_core::render::{Hull, HullAlign, HullStyleEntry};
+use map_core::render::{Hull, HullStyleEntry, TraceSide};
 
 use crate::MapEngine;
 use crate::error::MapStatus;
@@ -61,15 +61,18 @@ fn is_convex(ring: &[[f64; 2]]) -> bool {
     true
 }
 
-/// Wire byte -> `HullAlign` (plan D5): 0 inside, 1 centre, 2 outside,
-/// anything else inside — unknown bytes never fail the call, they just fall
-/// back to the default alignment.
-fn hull_align_from_wire(byte: u8) -> HullAlign {
-    match byte {
-        1 => HullAlign::Centre,
-        2 => HullAlign::Outside,
-        _ => HullAlign::Inside,
-    }
+/// Wire alignment byte -> trace/draw dial values, preserving the old
+/// inside/centre/outside behaviour on the current (pre-rework) wire
+/// contract: 0 inside, 1 centre, 2 outside, anything else inside — unknown
+/// bytes never fail the call, they just fall back to the default alignment.
+/// `radius` is the hull's already-converted world-unit radius.
+fn hull_trace_draw_from_wire(byte: u8, radius: f64) -> (f64, TraceSide, f64) {
+    let trace_radius = match byte {
+        1 => radius * 0.5,
+        2 => 0.0,
+        _ => radius,
+    };
+    (trace_radius, TraceSide::Inside, radius)
 }
 
 /// Converts `radius_m` (metres) to world units at `ring_deg`'s own centroid
@@ -87,7 +90,7 @@ fn hull_radius_world(ring_deg: &[[f64; 2]], radius_m: f32) -> f64 {
 /// every (lng, lat) pair finite and in range), plus per-hull: point count in
 /// `1..=64` (plan D2), convex ring for K >= 3 (K < 3 has no convexity to
 /// check), `rings` finite and >= 0, `radius` finite and >= 0 (> 0 required
-/// when K < 3 — plan D3), alignment byte per `hull_align_from_wire`. Pure
+/// when K < 3 — plan D3), alignment byte per `hull_trace_draw_from_wire`. Pure
 /// function (no engine) so it unit-tests standalone; `Err` carries the
 /// `map_set_hulls: ...` message.
 fn validate_hulls(
@@ -198,12 +201,15 @@ fn validate_hulls(
             .into_iter()
             .map(|[lng, lat]| lng_lat_to_world(lng, lat).to_array())
             .collect();
+        let (trace_radius, trace_side, draw_radius) = hull_trace_draw_from_wire(align_byte, radius);
         hulls.push(Hull {
             ring: world_ring,
             rings: r,
             style,
-            radius,
-            align: hull_align_from_wire(align_byte),
+            trace_radius,
+            trace_side,
+            draw_radius,
+            ensure_capture: false,
         });
         offset += n;
     }
@@ -531,7 +537,8 @@ mod tests {
     fn validate_hulls_zero_radius_on_a_polygon_is_accepted() {
         let boundaries = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0];
         let hulls = validate_hulls(&boundaries, &[3], &[1.0], &[0.0], &[0], &[0]).unwrap();
-        assert_eq!(hulls[0].radius, 0.0);
+        assert_eq!(hulls[0].draw_radius, 0.0);
+        assert_eq!(hulls[0].trace_radius, 0.0);
     }
 
     #[test]
@@ -564,7 +571,7 @@ mod tests {
         assert_eq!(hulls[0].rings, 2.5);
         assert_eq!(hulls[0].style, 7);
         assert_eq!(hulls[0].ring.len(), 4);
-        assert_eq!(hulls[0].align, HullAlign::Inside);
+        assert_eq!(hulls[0].trace_side, TraceSide::Inside);
         let expected_origin = lng_lat_to_world(0.0, 0.0).to_array();
         assert_eq!(hulls[0].ring[0], expected_origin);
     }
@@ -577,24 +584,26 @@ mod tests {
         let hulls = validate_hulls(&boundaries, &[4], &[1.0], &[100.0], &[0], &[0]).unwrap();
         let expected = 100.0 * world_units_per_metre(0.0005); // centroid lat
         assert!(
-            (hulls[0].radius - expected).abs() < 1e-12,
+            (hulls[0].draw_radius - expected).abs() < 1e-12,
             "got {} want {expected}",
-            hulls[0].radius
+            hulls[0].draw_radius
         );
     }
 
     #[test]
-    fn validate_hulls_alignment_bytes_map_and_unknown_falls_back_to_inside() {
+    fn validate_hulls_alignment_bytes_map_to_trace_radius_and_unknown_falls_back_to_inside() {
         let boundaries = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0];
-        for (byte, expected) in [
-            (0u8, HullAlign::Inside),
-            (1, HullAlign::Centre),
-            (2, HullAlign::Outside),
-            (3, HullAlign::Inside),
-            (255, HullAlign::Inside),
-        ] {
+        // radius_m 1.0 at the equator: draw_radius is the same world value
+        // in every case (only the trace fraction moves with the byte).
+        for (byte, expected_trace_frac) in [(0u8, 1.0), (1, 0.5), (2, 0.0), (3, 1.0), (255, 1.0)] {
             let hulls = validate_hulls(&boundaries, &[3], &[1.0], &[1.0], &[byte], &[0]).unwrap();
-            assert_eq!(hulls[0].align, expected, "byte {byte}");
+            assert_eq!(hulls[0].trace_side, TraceSide::Inside, "byte {byte}");
+            assert!(
+                (hulls[0].trace_radius - hulls[0].draw_radius * expected_trace_frac).abs() < 1e-12,
+                "byte {byte}: trace_radius {} draw_radius {}",
+                hulls[0].trace_radius,
+                hulls[0].draw_radius
+            );
         }
     }
 

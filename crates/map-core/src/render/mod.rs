@@ -68,7 +68,7 @@ use gpu_tile::GpuTile;
 use strength_field::PatinaMesh;
 use tile_cache::TileCache;
 
-pub use hull_field::{Hull, HullAlign};
+pub use hull_field::{Hull, HullCapture, HullCaptureSummary, TraceSide};
 pub use hull_ramp::HullStyleEntry;
 pub use strength_field::PatinaCell;
 pub use tile_cache::Activity;
@@ -333,6 +333,9 @@ pub struct Engine {
     /// Current hull set's SDF-path GPU resources, `None` when empty
     /// (`set_hulls`).
     hull_set: Option<hull_field::HullSet>,
+    /// Last `set_hulls` call's capture diagnostics, index-aligned with the
+    /// hull list it was given. Empty for an empty set.
+    hull_captures: Vec<HullCapture>,
     /// Hull style table, `Hull::style` indexes into this — the CPU-side
     /// source of truth `write_hull_ramp_texture` bakes
     /// (`hull_ramp::bake_ramp`) and uploads to `hull_styles_texture`, which
@@ -1095,6 +1098,7 @@ impl Engine {
             hull_bgl: pipelines.hull_bgl,
             hull_pipeline: pipelines.hull_pipeline,
             hull_set: None,
+            hull_captures: Vec::new(),
             hull_styles: hull_field::DEFAULT_HULL_STYLES.to_vec(),
             hull_styles_texture: pipelines.hull_styles_texture,
             hull_styles_bind_group: pipelines.hull_styles_bind_group,
@@ -1271,9 +1275,23 @@ impl Engine {
     /// trusted as-is — the FFI boundary (or, in the desktop harness, the
     /// caller) validates before this is reached.
     pub fn set_hulls(&mut self, hulls: &[Hull]) {
-        let (set, anchor) = hull_field::build_hull_set(&self.device, hulls, &self.hull_bgl);
+        let (set, anchor, captures) =
+            hull_field::build_hull_set(&self.device, hulls, &self.hull_bgl);
         self.hull_set = set;
         self.hull_anchor = anchor;
+        self.hull_captures = captures;
+    }
+
+    /// Last `set_hulls` call's per-hull capture diagnostics, index-aligned
+    /// with the hull list it was given. Dev/diagnostic surface — no
+    /// product-API stability guarantee.
+    pub fn hull_captures(&self) -> &[HullCapture] {
+        &self.hull_captures
+    }
+
+    /// Last `set_hulls` call's set-level capture counts.
+    pub fn hull_capture_summary(&self) -> HullCaptureSummary {
+        HullCaptureSummary::from_captures(&self.hull_captures)
     }
 
     /// Replaces the hull style table wholesale: full replacement, not
@@ -2159,13 +2177,22 @@ mod offscreen_tests {
             ring: vec![[0.0, 0.0], [0.001, 0.0], [0.001, 0.001], [0.0, 0.001]],
             rings: 2.5,
             style: 0,
-            radius: 0.0,
-            align: HullAlign::Inside,
+            trace_radius: 0.0,
+            trace_side: TraceSide::Inside,
+            draw_radius: 0.0,
+            ensure_capture: false,
         };
         engine.set_hulls(&[hull]);
         assert!(
             engine.hull_set.is_some(),
             "a real hull builds SDF resources"
+        );
+        assert_eq!(
+            engine.hull_capture_summary(),
+            HullCaptureSummary {
+                captured: 1,
+                total: 1
+            }
         );
 
         engine.set_hulls(&[]);
@@ -2173,6 +2200,7 @@ mod offscreen_tests {
             engine.hull_set.is_none(),
             "an empty set clears the SDF resources"
         );
+        assert!(engine.hull_captures().is_empty());
     }
 
     #[test]
@@ -2189,8 +2217,10 @@ mod offscreen_tests {
             ring: vec![[0.5, 0.5], [0.501, 0.5], [0.501, 0.501], [0.5, 0.501]],
             rings: 1.0,
             style: 0,
-            radius: 0.0,
-            align: HullAlign::Inside,
+            trace_radius: 0.0,
+            trace_side: TraceSide::Inside,
+            draw_radius: 0.0,
+            ensure_capture: false,
         }]);
         assert_eq!(engine.render_offscreen(&camera), Some(0));
     }
