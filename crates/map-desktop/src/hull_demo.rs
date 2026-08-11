@@ -106,6 +106,25 @@ const TINY_HULL_RADIUS_M: f64 = 4.0;
 /// TinyFloor mode's ring count.
 const TINY_HULL_RINGS: f32 = 2.0;
 
+/// Crowding mode's kite apex angle, ground degrees — sharper than
+/// `SHARP_LOBE_APEX_DEG` so the self-clamp bloat below is pronounced.
+const CROWDING_APEX_DEG: f64 = 16.0;
+/// Crowding mode's kite arm length / base bulge, ground metres — same scale
+/// as SharpLobe's kite.
+const CROWDING_ARM_M: f64 = 120.0;
+const CROWDING_BULGE_M: f64 = 50.0;
+/// Crowding mode's level pen (trace == draw), ground metres — bigger than
+/// the kite's own inradius (~14m at this apex/arm/bulge), forcing the
+/// inside-trace self-clamp: without a fence the drawn boundary would bulge
+/// past the ring by `CROWDING_PEN_M - inradius` on every side.
+const CROWDING_PEN_M: f64 = 45.0;
+/// Crowding mode's ring-to-ring gap, ground metres — well under twice the
+/// self-clamp bloat above (~62m), so the two hulls' drawn boundaries would
+/// cross without the fence clip.
+const CROWDING_GAP_M: f64 = 20.0;
+/// Crowding mode's ring count.
+const CROWDING_RINGS: f32 = 2.0;
+
 /// Entries 0-7's shared edge colour, sRGB `#RRGGBB` — every hull shows the
 /// same edge->interior gradient; colour-by-style is an app concern, not
 /// this harness's.
@@ -235,7 +254,7 @@ fn demo_styles() -> Vec<HullStyleEntry> {
 }
 
 /// `H` keybind cycle state: off -> regular -> sliver -> overlapping pair ->
-/// gallery -> rounded -> sharp lobe -> tiny floor -> off.
+/// gallery -> rounded -> sharp lobe -> tiny floor -> crowding -> off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Mode {
     #[default]
@@ -247,6 +266,7 @@ pub enum Mode {
     Rounded,
     SharpLobe,
     TinyFloor,
+    Crowding,
 }
 
 impl Mode {
@@ -259,7 +279,8 @@ impl Mode {
             Mode::Gallery => Mode::Rounded,
             Mode::Rounded => Mode::SharpLobe,
             Mode::SharpLobe => Mode::TinyFloor,
-            Mode::TinyFloor => Mode::Off,
+            Mode::TinyFloor => Mode::Crowding,
+            Mode::Crowding => Mode::Off,
         }
     }
 }
@@ -341,6 +362,7 @@ pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) -> String {
         Mode::Rounded => rounded_hulls(centre, world_per_m),
         Mode::SharpLobe => sharp_lobe_hulls(centre, world_per_m),
         Mode::TinyFloor => tiny_floor_hulls(centre, world_per_m),
+        Mode::Crowding => crowding_hulls(centre, world_per_m),
     };
     apply_hulls_with_capture_overlay(engine, hulls, *mode, world_per_m)
 }
@@ -680,6 +702,58 @@ fn tiny_floor_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
     }]
 }
 
+/// Vertically mirrors a `kite_ring` about its own apex (`ring[0]`, always
+/// the shape's local origin) — flips which way the body bulges without
+/// moving the apex, so two kites can be placed apex-to-apex (see
+/// `crowding_hulls`).
+fn mirror_kite_ring_ns(ring: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let apex_y = ring[0][1];
+    ring.iter().map(|&[x, y]| [x, 2.0 * apex_y - y]).collect()
+}
+
+/// Crowding mode's two hulls: identical `CROWDING_APEX_DEG` kites,
+/// `CROWDING_GAP_M` apart along the north-south axis with their apexes
+/// facing each other (one mirrored via `mirror_kite_ring_ns`, one plain) —
+/// each apex is provably the nearest point between the two rings, since
+/// every other vertex sits strictly further from the gap on its own side.
+/// Both use the level-pen policy (`trace_radius == draw_radius`,
+/// `TraceSide::Inside`, `ensure_capture` on): without the fence clip the
+/// self-clamp bloat (see `CROWDING_PEN_M`) would push the two boundaries
+/// across the gap; with it they show two clean parallel lines and both
+/// hulls still come out captured.
+fn crowding_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
+    let half_gap = CROWDING_GAP_M / 2.0;
+    let pen = CROWDING_PEN_M * world_per_m;
+    let ring_a = mirror_kite_ring_ns(&kite_ring(
+        centre,
+        world_per_m,
+        DVec2::new(0.0, -half_gap),
+        CROWDING_APEX_DEG,
+        CROWDING_ARM_M,
+        CROWDING_BULGE_M,
+    ));
+    let ring_b = kite_ring(
+        centre,
+        world_per_m,
+        DVec2::new(0.0, half_gap),
+        CROWDING_APEX_DEG,
+        CROWDING_ARM_M,
+        CROWDING_BULGE_M,
+    );
+    [ring_a, ring_b]
+        .into_iter()
+        .map(|ring| Hull {
+            ring,
+            rings: CROWDING_RINGS,
+            style: style_for_rings(CROWDING_RINGS),
+            trace_radius: pen,
+            trace_side: TraceSide::Inside,
+            draw_radius: pen,
+            ensure_capture: true,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn mode_cycles_off_regular_sliver_pair_gallery_rounded_sharp_lobe_tiny_floor_off() {
+    fn mode_cycles_off_regular_sliver_pair_gallery_rounded_sharp_lobe_tiny_floor_crowding_off() {
         assert_eq!(Mode::Off.next(), Mode::Regular);
         assert_eq!(Mode::Regular.next(), Mode::Sliver);
         assert_eq!(Mode::Sliver.next(), Mode::OverlappingPair);
@@ -706,7 +780,8 @@ mod tests {
         assert_eq!(Mode::Gallery.next(), Mode::Rounded);
         assert_eq!(Mode::Rounded.next(), Mode::SharpLobe);
         assert_eq!(Mode::SharpLobe.next(), Mode::TinyFloor);
-        assert_eq!(Mode::TinyFloor.next(), Mode::Off);
+        assert_eq!(Mode::TinyFloor.next(), Mode::Crowding);
+        assert_eq!(Mode::Crowding.next(), Mode::Off);
     }
 
     #[test]
@@ -888,5 +963,55 @@ mod tests {
 
         assert!(suffix.contains("1/1"));
         assert!(engine.hull_captures()[0].captured);
+    }
+
+    /// Smallest distance between any vertex of `a` and any vertex of `b` —
+    /// equals the true ring-to-ring (edge-inclusive) distance for
+    /// `crowding_hulls`'s two rings specifically: every vertex of one ring
+    /// sits on its own side of the gap, so no edge ever interpolates closer
+    /// than its own ring's nearest vertex.
+    fn min_ring_pair_distance(a: &[[f64; 2]], b: &[[f64; 2]]) -> f64 {
+        a.iter()
+            .flat_map(|&pa| b.iter().map(move |&pb| (pa, pb)))
+            .map(|([ax, ay], [bx, by])| ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt())
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    #[test]
+    fn crowding_hulls_is_two_facing_kites_captured_with_the_intended_ring_gap() {
+        let camera = test_camera();
+        let centre = camera.pose().centre;
+        let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
+        let hulls = crowding_hulls(centre, world_per_m);
+
+        assert_eq!(hulls.len(), 2);
+        for hull in &hulls {
+            assert!(hull.ring.len() >= 3, "K >= 3: kites, not skeleton shapes");
+            assert!(hull.ensure_capture);
+            assert_eq!(hull.trace_side, TraceSide::Inside);
+            assert_eq!(hull.trace_radius, hull.draw_radius, "level pen");
+        }
+
+        let gap = min_ring_pair_distance(&hulls[0].ring, &hulls[1].ring);
+        let expected = CROWDING_GAP_M * world_per_m;
+        assert!(
+            (gap - expected).abs() < expected * 1e-9,
+            "ring-to-ring gap: got {gap}, expected {expected}"
+        );
+    }
+
+    #[test]
+    fn capture_overlay_crowding_hulls_are_both_captured() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let camera = test_camera();
+        let centre = camera.pose().centre;
+        let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
+        let hulls = crowding_hulls(centre, world_per_m);
+
+        let suffix =
+            apply_hulls_with_capture_overlay(&mut engine, hulls, Mode::Crowding, world_per_m);
+
+        assert!(suffix.contains("2/2"));
+        assert!(engine.hull_captures().iter().all(|c| c.captured));
     }
 }
