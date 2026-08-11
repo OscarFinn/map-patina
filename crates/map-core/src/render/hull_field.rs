@@ -315,7 +315,6 @@ fn distance_to_ring(p: DVec2, ring: &[DVec2]) -> f64 {
 /// Degenerate (`a1 == a2` and/or `b1 == b2`) segments fall out for free:
 /// `nearest_point_on_segment` already guards its zero-length division,
 /// collapsing this to point-vs-segment or point-vs-point.
-#[allow(dead_code)] // unwired: fence-clip commit wires this into build_records
 fn segment_segment_distance(a1: DVec2, a2: DVec2, b1: DVec2, b2: DVec2) -> f64 {
     let straddles = |p: DVec2, q: DVec2, r: DVec2, s: DVec2| {
         let d1 = cross(p, q, r);
@@ -343,7 +342,6 @@ fn segment_segment_distance(a1: DVec2, a2: DVec2, b1: DVec2, b2: DVec2) -> f64 {
 /// module's rings are Voronoi-separated at the data layer), but stays
 /// honest rather than trusting that blindly: touching or overlapping rings
 /// still measure `0.0`.
-#[allow(dead_code)] // unwired: fence-clip commit wires this into build_records
 fn ring_ring_distance(a: &[[f64; 2]], b: &[[f64; 2]]) -> f64 {
     fn edges(ring: &[[f64; 2]]) -> Vec<(DVec2, DVec2)> {
         let n = ring.len();
@@ -373,7 +371,6 @@ fn ring_ring_distance(a: &[[f64; 2]], b: &[[f64; 2]]) -> f64 {
 /// matters — every hull in the set gets a clearance regardless of its own
 /// shape. `f64::INFINITY` for a hull with no neighbours (a single-hull or
 /// empty set) — nothing to be near.
-#[allow(dead_code)] // unwired: fence-clip commit wires this into build_records
 fn nearest_clearances(hulls: &[Hull]) -> Vec<f64> {
     (0..hulls.len())
         .map(|i| {
@@ -515,9 +512,13 @@ pub(super) const DEFAULT_HULL_STYLES: [HullStyleEntry; 2] = [
 /// (anchor-relative) place the instanced unit quad, already inflated by
 /// `radius` (the draw radius plus any outside trace — `ring_bbox`'s job);
 /// `strip_depth`/`rings_q`/`style`/`radius` bake the per-hull curve/wire/
-/// shape values `hull_sdf.wgsl`'s fragment reads. Flat scalars only (no
-/// `[f32;2]`/vec members) so this matches `hull_sdf.wgsl`'s `HullRecord`
-/// byte-for-byte with no host/device alignment padding to reason about.
+/// shape values `hull_sdf.wgsl`'s fragment reads. `fence_offset`/
+/// `fence_count` index the optional fence ring (the data ring, dilated by
+/// `fence_radius`) the same way, right after this hull's core points;
+/// `fence_count == 0` means no fence, and the shader skips the clip. Flat
+/// scalars only (no `[f32;2]`/vec members) so this matches `hull_sdf.wgsl`'s
+/// `HullRecord` byte-for-byte with no host/device alignment padding to
+/// reason about.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct HullRecord {
@@ -531,6 +532,9 @@ struct HullRecord {
     bbox_min_y: f32,
     bbox_max_x: f32,
     bbox_max_y: f32,
+    fence_offset: u32,
+    fence_count: u32,
+    fence_radius: f32,
 }
 
 /// One hull set's GPU-resident SDF resources: a flat anchor-relative ring-
@@ -607,21 +611,27 @@ pub(super) fn bind_group_layout(device: &Device) -> wgpu::BindGroupLayout {
 /// pattern.
 fn build_records(hulls: &[Hull]) -> (DVec2, Vec<[f32; 2]>, Vec<HullRecord>, Vec<HullCapture>) {
     let anchor = centroid(hulls);
+    let clearances = nearest_clearances(hulls);
     let mut points: Vec<[f32; 2]> = Vec::new();
     let mut records: Vec<HullRecord> = Vec::with_capacity(hulls.len());
     let mut captures: Vec<HullCapture> = Vec::with_capacity(hulls.len());
 
-    for hull in hulls {
+    for (i, hull) in hulls.iter().enumerate() {
         let draw_radius = hull.draw_radius.max(0.0);
+        let mut ring = hull.ring.clone();
+        normalize_winding(&mut ring);
+        // Per-hull fence budget (half the gap to the nearest neighbour) —
+        // `nearest_clearances` is set-level, computed once above.
+        let budget = clearances[i] / 2.0;
 
         // K < 3 (circle/capsule): no interior to trace, side meaningless —
         // the ring is the shape's skeleton, draw_radius alone defines the
         // silhouette. Trace always clamps to 0 here (no interior exists),
         // so the vertex (the shape's own skeleton) is trivially captured.
-        let (core, extent, inradius, dilation, capture) = if hull.ring.len() < 3 {
-            let skeleton_extent = max_extent(&hull.ring);
+        let (core, extent, inradius, dilation, capture) = if ring.len() < 3 {
+            let skeleton_extent = max_extent(&ring);
             (
-                hull.ring.clone(),
+                ring.clone(),
                 skeleton_extent + 2.0 * draw_radius,
                 draw_radius,
                 draw_radius,
@@ -633,8 +643,6 @@ fn build_records(hulls: &[Hull]) -> (DVec2, Vec<[f32; 2]>, Vec<HullRecord>, Vec<
                 },
             )
         } else {
-            let mut ring = hull.ring.clone();
-            normalize_winding(&mut ring);
             let normals = edge_inward_normals(&ring);
             let ring_centre = ring_centroid(&ring);
             let ring_inradius = approx_inradius(&ring, &normals, ring_centre);
@@ -725,6 +733,20 @@ fn build_records(hulls: &[Hull]) -> (DVec2, Vec<[f32; 2]>, Vec<HullRecord>, Vec<
             points.push([(x - anchor.x) as f32, (y - anchor.y) as f32]);
         }
 
+        // A fence needs `budget < dilation`: the core (pull points included)
+        // always lies inside the data ring, so `core ⊕ dilation ⊆ ring ⊕
+        // dilation`, and a fence at or past `dilation` could never cut it.
+        let has_fence = ring.len() >= 3 && budget.is_finite() && budget < dilation;
+        let (fence_offset, fence_count, fence_radius) = if has_fence {
+            let fence_offset = points.len() as u32;
+            for &[x, y] in &ring {
+                points.push([(x - anchor.x) as f32, (y - anchor.y) as f32]);
+            }
+            (fence_offset, ring.len() as u32, budget as f32)
+        } else {
+            (0, 0, 0.0f32)
+        };
+
         records.push(HullRecord {
             offset,
             count: core.len() as u32,
@@ -736,6 +758,9 @@ fn build_records(hulls: &[Hull]) -> (DVec2, Vec<[f32; 2]>, Vec<HullRecord>, Vec<
             bbox_min_y: bbox_min[1],
             bbox_max_x: bbox_max[0],
             bbox_max_y: bbox_max[1],
+            fence_offset,
+            fence_count,
+            fence_radius,
         });
         captures.push(capture);
     }
@@ -855,6 +880,71 @@ pub(super) fn build_pipeline(
     })
 }
 
+/// CPU mirror of `hull_sdf.wgsl`'s `poly_eval`: unsigned min edge distance
+/// plus the half-plane inside test for convex `ring`. `ring.len() == 1` is
+/// the circle branch (`inside` false, no half-plane test — matches the
+/// shader's explicit branch); `>= 2` runs the same edge loop the shader
+/// does, with `== 2` (capsule) falling through exactly as `poly_eval`'s doc
+/// explains. Shared by both `mod tests`' CPU-only wiring/sweep tests and
+/// `offscreen_tests`' GPU-vs-CPU parity tests.
+#[cfg(test)]
+fn cpu_poly_eval(p: DVec2, ring: &[[f64; 2]]) -> (f64, bool) {
+    let n = ring.len();
+    if n == 1 {
+        return (p.distance(DVec2::new(ring[0][0], ring[0][1])), false);
+    }
+    let mut edge_dist = f64::INFINITY;
+    let mut inside = true;
+    for i in 0..n {
+        let a = DVec2::new(ring[i][0], ring[i][1]);
+        let b = DVec2::new(ring[(i + 1) % n][0], ring[(i + 1) % n][1]);
+        let ab = b - a;
+        let t = ((p - a).dot(ab) / ab.dot(ab)).clamp(0.0, 1.0);
+        edge_dist = edge_dist.min(p.distance(a + ab * t));
+        let cross = ab.x * (p.y - a.y) - ab.y * (p.x - a.x);
+        if cross < 0.0 {
+            inside = false;
+        }
+    }
+    (edge_dist, inside)
+}
+
+/// CPU mirror of `fs_main`'s per-polygon rounding: `edge_dist + r` inside,
+/// `r - edge_dist` in the inflation ring, `None` past `r` — where the
+/// shader discards.
+#[cfg(test)]
+fn cpu_poly_depth(p: DVec2, ring: &[[f64; 2]], r: f64) -> Option<f64> {
+    let (edge_dist, inside) = cpu_poly_eval(p, ring);
+    if inside {
+        Some(edge_dist + r)
+    } else if edge_dist < r {
+        Some(r - edge_dist)
+    } else {
+        None
+    }
+}
+
+/// CPU mirror of `fs_main`'s full depth: the draw polygon's rounded depth,
+/// `min`-clipped against the fence polygon's when `fence` is `Some` — takes
+/// the same `(core, radius)`/`(fence ring, fence_radius)` data
+/// `build_records` actually produced. `None` if either side would discard.
+#[cfg(test)]
+fn cpu_final_depth(
+    p: DVec2,
+    core: &[[f64; 2]],
+    radius: f64,
+    fence: Option<(&[[f64; 2]], f64)>,
+) -> Option<f64> {
+    let draw_depth = cpu_poly_depth(p, core, radius)?;
+    match fence {
+        None => Some(draw_depth),
+        Some((fence_ring, fence_radius)) => {
+            let fence_depth = cpu_poly_depth(p, fence_ring, fence_radius)?;
+            Some(draw_depth.min(fence_depth))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -929,8 +1019,8 @@ mod tests {
         assert!((d - STRIP_EXTENT_FRAC * extent).abs() < 1e-12);
     }
 
-    // Ring-to-ring distance / per-set clearance tests (unwired — the
-    // fence-clip commit wires these into build_records).
+    // Ring-to-ring distance / per-set clearance tests — see build_records's
+    // fence-wiring tests below for the wired-in behaviour.
 
     #[test]
     fn segment_segment_distance_between_parallel_segments_is_the_perpendicular_gap() {
@@ -1129,9 +1219,9 @@ mod tests {
     fn hull_record_layout_is_pinned() {
         assert_eq!(
             size_of::<HullRecord>(),
-            40,
+            52,
             "offset+count (8B) + strip_depth+rings_q+style+radius (16B) + \
-             bbox_min/max (16B)"
+             bbox_min/max (16B) + fence_offset+fence_count+fence_radius (12B)"
         );
         assert_eq!(std::mem::offset_of!(HullRecord, offset), 0);
         assert_eq!(std::mem::offset_of!(HullRecord, count), 4);
@@ -1143,6 +1233,333 @@ mod tests {
         assert_eq!(std::mem::offset_of!(HullRecord, bbox_min_y), 28);
         assert_eq!(std::mem::offset_of!(HullRecord, bbox_max_x), 32);
         assert_eq!(std::mem::offset_of!(HullRecord, bbox_max_y), 36);
+        assert_eq!(std::mem::offset_of!(HullRecord, fence_offset), 40);
+        assert_eq!(std::mem::offset_of!(HullRecord, fence_count), 44);
+        assert_eq!(std::mem::offset_of!(HullRecord, fence_radius), 48);
+    }
+
+    // Fence-clip wiring tests — build_records's use of nearest_clearances.
+
+    #[test]
+    fn build_records_close_neighbour_gets_a_fence_matching_the_normalized_ring() {
+        // Squares at x in [0,2] and [5,7]: gap 3.0, budget 1.5 each — both
+        // well under the draw_radius (5.0) dilation, so both fence.
+        let a = plain_hull(axis_square(0.0), 5.0);
+        let b = plain_hull(axis_square(5.0), 5.0);
+        let hulls = vec![a.clone(), b.clone()];
+        let anchor = centroid(&hulls);
+        let (built_anchor, points, records, _) = build_records(&hulls);
+        assert_eq!(built_anchor, anchor);
+
+        for (i, hull) in hulls.iter().enumerate() {
+            let record = records[i];
+            assert_eq!(record.fence_count, hull.ring.len() as u32, "hull {i}");
+            assert_eq!(record.fence_radius, 1.5, "hull {i}: budget = gap(3.0)/2");
+
+            let mut expected = hull.ring.clone();
+            normalize_winding(&mut expected);
+            let fence_pts = &points[record.fence_offset as usize
+                ..(record.fence_offset + record.fence_count) as usize];
+            for (v, want) in fence_pts.iter().zip(&expected) {
+                assert!(
+                    (v[0] as f64 - (want[0] - anchor.x)).abs() < 1e-6
+                        && (v[1] as f64 - (want[1] - anchor.y)).abs() < 1e-6,
+                    "hull {i}: fence vertex {v:?} != expected anchor-relative {want:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn build_records_single_hull_gets_no_fence() {
+        let hull = plain_hull(axis_square(0.0), 5.0);
+        let (_, _, records, _) = build_records(&[hull]);
+        assert_eq!(records[0].fence_count, 0);
+        assert_eq!(records[0].fence_offset, 0);
+        assert_eq!(records[0].fence_radius, 0.0);
+    }
+
+    #[test]
+    fn build_records_k_below_3_hull_gets_no_fence_even_with_a_close_neighbour() {
+        let circle = plain_hull(vec![[0.0, 0.0]], 5.0);
+        let neighbour = plain_hull(axis_square(2.0), 5.0);
+        let (_, _, records, _) = build_records(&[circle, neighbour]);
+        assert_eq!(records[0].fence_count, 0, "K < 3 never fences");
+    }
+
+    #[test]
+    fn build_records_hull_with_budget_at_or_above_dilation_gets_no_fence() {
+        // Gap 3.0 (budget 1.5) is >= this hull's dilation (0.5 draw
+        // radius, inside trace): the fence could never cut anything.
+        let a = plain_hull(axis_square(0.0), 0.5);
+        let b = plain_hull(axis_square(5.0), 0.5);
+        let (_, _, records, _) = build_records(&[a, b]);
+        assert_eq!(records[0].fence_count, 0);
+        assert_eq!(records[1].fence_count, 0);
+    }
+
+    #[test]
+    fn capture_survives_the_fence_clip_for_a_sharp_kite_with_a_finite_budget() {
+        // trace/draw from ensure_capture_is_a_no_op_and_bit_identical_when_everything_already_captures's
+        // matrix: draw_radius (20) is generous enough that plain erosion
+        // already captures every vertex with margin — no vertex sits
+        // exactly on the draw radius's own boundary, so this isolates the
+        // fence's effect on an already-comfortably-captured draw shape,
+        // rather than ensure_capture's own pull-point boundary case.
+        let ring = kite_ring(20.0, 10.0, 2.0);
+        let kite = Hull {
+            ring: ring.clone(),
+            rings: 1.0,
+            style: 0,
+            trace_radius: 1.0,
+            trace_side: TraceSide::Inside,
+            draw_radius: 20.0,
+            ensure_capture: true,
+        };
+        // A K=1 neighbour straight above the kite's far tip: a small,
+        // finite budget well under the 20.0 draw radius, so the fence
+        // actually binds.
+        let half = (20.0f64 / 2.0).to_radians();
+        let far_tip_y = 10.0 * half.cos() + 2.0;
+        let neighbour = plain_hull(vec![[0.0, far_tip_y + 2.0]], 0.0);
+
+        let (anchor, points, records, captures) = build_records(&[kite, neighbour]);
+        assert!(
+            captures[0].captured,
+            "ensure_capture must capture the plain core"
+        );
+        let record = records[0];
+        assert!(record.fence_count > 0, "a close neighbour must fence");
+        assert!(
+            record.fence_radius < record.radius,
+            "the fence must actually bind (budget < dilation)"
+        );
+
+        let core: Vec<[f64; 2]> = points
+            [record.offset as usize..(record.offset + record.count) as usize]
+            .iter()
+            .map(|&[x, y]| [x as f64 + anchor.x, y as f64 + anchor.y])
+            .collect();
+        let fence: Vec<[f64; 2]> = points[record.fence_offset as usize
+            ..(record.fence_offset + record.fence_count) as usize]
+            .iter()
+            .map(|&[x, y]| [x as f64 + anchor.x, y as f64 + anchor.y])
+            .collect();
+
+        const EPS: f64 = 1e-9;
+        for &[x, y] in &ring {
+            let p = DVec2::new(x, y);
+            let depth = cpu_final_depth(
+                p,
+                &core,
+                record.radius as f64,
+                Some((&fence, record.fence_radius as f64)),
+            );
+            assert!(
+                depth.is_some_and(|d| d >= -EPS),
+                "vertex ({x},{y}) did not survive the clip: {depth:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn outside_trace_is_fenced_too_and_the_clip_binds() {
+        let a = Hull {
+            ring: axis_square(0.0),
+            rings: 1.0,
+            style: 0,
+            trace_radius: 10.0,
+            trace_side: TraceSide::Outside,
+            draw_radius: 1.0,
+            ensure_capture: false,
+        };
+        let b = Hull {
+            ring: axis_square(4.0),
+            rings: 1.0,
+            style: 0,
+            trace_radius: 0.0,
+            trace_side: TraceSide::Inside,
+            draw_radius: 0.5,
+            ensure_capture: false,
+        };
+        let hulls = vec![a, b];
+        let anchor = centroid(&hulls);
+        let (_, points, records, _) = build_records(&hulls);
+        let record_a = records[0];
+        assert!(record_a.fence_count > 0, "outside trace hulls fence too");
+        assert!(
+            (record_a.fence_radius as f64) < (record_a.radius as f64),
+            "the fence must actually bind"
+        );
+
+        let extract = |record: &HullRecord| -> (Vec<[f64; 2]>, Option<Vec<[f64; 2]>>) {
+            let core = points[record.offset as usize..(record.offset + record.count) as usize]
+                .iter()
+                .map(|&[x, y]| [x as f64 + anchor.x, y as f64 + anchor.y])
+                .collect();
+            let fence = if record.fence_count > 0 {
+                Some(
+                    points[record.fence_offset as usize
+                        ..(record.fence_offset + record.fence_count) as usize]
+                        .iter()
+                        .map(|&[x, y]| [x as f64 + anchor.x, y as f64 + anchor.y])
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            (core, fence)
+        };
+        let (core_a, fence_a) = extract(&record_a);
+        let record_b = records[1];
+        let (core_b, fence_b) = extract(&record_b);
+
+        // Dense grid over well past the unfenced (10 + 1 = 11) reach, fine
+        // enough to actually land on a point the clip removes.
+        const BOUND: f64 = 12.0;
+        const STEPS: i32 = 120;
+        const EPS: f64 = 1e-9;
+        let mut clip_binds = false;
+        let mut overlap = false;
+        for xi in 0..=STEPS {
+            for yi in 0..=STEPS {
+                let x = -BOUND + 2.0 * BOUND * xi as f64 / STEPS as f64;
+                let y = -BOUND + 2.0 * BOUND * yi as f64 / STEPS as f64;
+                let p = DVec2::new(x, y);
+
+                let unfenced_a = cpu_poly_depth(p, &core_a, record_a.radius as f64);
+                let final_a = cpu_final_depth(
+                    p,
+                    &core_a,
+                    record_a.radius as f64,
+                    fence_a.as_ref().map(|f| (f.as_slice(), record_a.fence_radius as f64)),
+                );
+                if unfenced_a.is_some_and(|d| d > EPS) && !final_a.is_some_and(|d| d > EPS) {
+                    clip_binds = true;
+                }
+
+                let final_b = cpu_final_depth(
+                    p,
+                    &core_b,
+                    record_b.radius as f64,
+                    fence_b.as_ref().map(|f| (f.as_slice(), record_b.fence_radius as f64)),
+                );
+                if final_a.is_some_and(|d| d > EPS) && final_b.is_some_and(|d| d > EPS) {
+                    overlap = true;
+                }
+            }
+        }
+        assert!(
+            clip_binds,
+            "the fence must remove coverage the unfenced draw shape had"
+        );
+        assert!(!overlap, "no-overlap must hold across the grid");
+    }
+
+    #[test]
+    fn two_hull_acceptance_sweep_never_overlaps() {
+        // Two kites, apexes facing each other along the y-axis: each
+        // kite's apex is its own ring's unique minimum-y vertex (every
+        // other vertex sits at wing_y or higher, both strictly positive
+        // for any apex_deg in (0, 180)), so reflecting one kite's ring
+        // through y -> -y - GAP makes the two apexes provably the nearest
+        // pair — ring_ring_distance is exactly GAP, no numeric fuzz.
+        const GAP: f64 = 4.0;
+        const ARM: f64 = 10.0;
+        const BULGE: f64 = 3.0;
+        // 8.0 is well past the sharper apexes' inradius (forces the trace
+        // self-clamp); 0.5 stays comfortably under every budget below.
+        const PEN_SIZES: [f64; 3] = [0.5, 2.0, 8.0];
+        const APEX_DEGS: [f64; 4] = [8.0, 30.0, 90.0, 150.0];
+        const EPS: f64 = 1e-9;
+        const GRID_STEPS: i32 = 60;
+
+        for &apex_deg in &APEX_DEGS {
+            let ring_a = kite_ring(apex_deg, ARM, BULGE);
+            let ring_b: Vec<[f64; 2]> = ring_a.iter().map(|&[x, y]| [x, -y - GAP]).collect();
+
+            for &pen in &PEN_SIZES {
+                for ensure_capture in [false, true] {
+                    let hull_a = Hull {
+                        ring: ring_a.clone(),
+                        rings: 1.0,
+                        style: 0,
+                        trace_radius: pen,
+                        trace_side: TraceSide::Inside,
+                        draw_radius: pen,
+                        ensure_capture,
+                    };
+                    let hull_b = Hull {
+                        ring: ring_b.clone(),
+                        ..hull_a.clone()
+                    };
+                    let hulls = vec![hull_a, hull_b];
+                    let anchor = centroid(&hulls);
+                    let (_, points, records, _) = build_records(&hulls);
+
+                    let extract = |record: &HullRecord| {
+                        let core: Vec<[f64; 2]> = points
+                            [record.offset as usize..(record.offset + record.count) as usize]
+                            .iter()
+                            .map(|&[x, y]| [x as f64 + anchor.x, y as f64 + anchor.y])
+                            .collect();
+                        let fence = if record.fence_count > 0 {
+                            Some((
+                                points[record.fence_offset as usize
+                                    ..(record.fence_offset + record.fence_count) as usize]
+                                    .iter()
+                                    .map(|&[x, y]| [x as f64 + anchor.x, y as f64 + anchor.y])
+                                    .collect::<Vec<_>>(),
+                                record.fence_radius as f64,
+                            ))
+                        } else {
+                            None
+                        };
+                        (core, record.radius as f64, fence)
+                    };
+                    let (core_a, r_a, fence_a) = extract(&records[0]);
+                    let (core_b, r_b, fence_b) = extract(&records[1]);
+
+                    let bbox_min_x =
+                        records[0].bbox_min_x.min(records[1].bbox_min_x) as f64 + anchor.x;
+                    let bbox_max_x =
+                        records[0].bbox_max_x.max(records[1].bbox_max_x) as f64 + anchor.x;
+                    let bbox_min_y =
+                        records[0].bbox_min_y.min(records[1].bbox_min_y) as f64 + anchor.y;
+                    let bbox_max_y =
+                        records[0].bbox_max_y.max(records[1].bbox_max_y) as f64 + anchor.y;
+
+                    for xi in 0..=GRID_STEPS {
+                        for yi in 0..=GRID_STEPS {
+                            let x = bbox_min_x
+                                + (bbox_max_x - bbox_min_x) * xi as f64 / GRID_STEPS as f64;
+                            let y = bbox_min_y
+                                + (bbox_max_y - bbox_min_y) * yi as f64 / GRID_STEPS as f64;
+                            let p = DVec2::new(x, y);
+
+                            let depth_a = cpu_final_depth(
+                                p,
+                                &core_a,
+                                r_a,
+                                fence_a.as_ref().map(|(f, r)| (f.as_slice(), *r)),
+                            );
+                            let depth_b = cpu_final_depth(
+                                p,
+                                &core_b,
+                                r_b,
+                                fence_b.as_ref().map(|(f, r)| (f.as_slice(), *r)),
+                            );
+                            assert!(
+                                !(depth_a.is_some_and(|d| d > EPS)
+                                    && depth_b.is_some_and(|d| d > EPS)),
+                                "apex {apex_deg} pen {pen} capture {ensure_capture}: \
+                                 overlap at ({x},{y}) depth_a={depth_a:?} depth_b={depth_b:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1835,22 +2252,10 @@ mod offscreen_tests {
 
     /// Mirrors `hull_sdf.wgsl`'s per-fragment SDF exactly for the r = 0 test
     /// hull below: `None` where the shader would `discard`, else the same
-    /// `clamp(depth / strip_depth, 0, 1)`.
+    /// `clamp(depth / strip_depth, 0, 1)`. Built on `cpu_poly_eval`, the
+    /// shared mirror also used for the fence-clip CPU tests.
     fn cpu_sdf_d(p: DVec2, ring: &[[f64; 2]], strip_depth: f64) -> Option<f64> {
-        let n = ring.len();
-        let mut edge_dist = f64::INFINITY;
-        let mut inside = true;
-        for i in 0..n {
-            let a = DVec2::new(ring[i][0], ring[i][1]);
-            let b = DVec2::new(ring[(i + 1) % n][0], ring[(i + 1) % n][1]);
-            let ab = b - a;
-            let t = ((p - a).dot(ab) / ab.dot(ab)).clamp(0.0, 1.0);
-            edge_dist = edge_dist.min(p.distance(a + ab * t));
-            let cross = ab.x * (p.y - a.y) - ab.y * (p.x - a.x);
-            if cross < 0.0 {
-                inside = false;
-            }
-        }
+        let (edge_dist, inside) = cpu_poly_eval(p, ring);
         if !inside {
             return None;
         }
