@@ -20,6 +20,10 @@ use map_core::patina::Theme;
 use map_core::render::Engine;
 use map_core::tiles::{DiskTileSource, HttpTileSource};
 
+/// Base window title — `hull_demo::cycle`'s capture-summary suffix appends
+/// after this while a hull demo is on.
+const WINDOW_TITLE_BASE: &str = "Patina Map";
+
 /// Initial window size, logical px: portrait phone aspect ratio.
 const WINDOW_WIDTH: f64 = 400.0;
 const WINDOW_HEIGHT: f64 = 800.0;
@@ -159,7 +163,7 @@ impl ApplicationHandler for App {
             event_loop
                 .create_window(
                     Window::default_attributes()
-                        .with_title("Patina Map")
+                        .with_title(WINDOW_TITLE_BASE)
                         .with_inner_size(LogicalSize::new(WINDOW_WIDTH, WINDOW_HEIGHT))
                         .with_resizable(true),
                 )
@@ -337,7 +341,11 @@ impl ApplicationHandler for App {
                         }
                         PhysicalKey::Code(KeyCode::KeyH) => {
                             if let Some(camera) = &self.camera {
-                                crate::hull_demo::cycle(&mut self.hull_mode, engine, camera);
+                                let suffix =
+                                    crate::hull_demo::cycle(&mut self.hull_mode, engine, camera);
+                                if let Some(window) = &self.window {
+                                    window.set_title(&format!("{WINDOW_TITLE_BASE}{suffix}"));
+                                }
                             }
                             true
                         }

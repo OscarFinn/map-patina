@@ -4,6 +4,15 @@
 //! Also installs a demo style table (`Engine::set_hull_styles`) — every
 //! entry shows the same full edge->interior gradient, varying only
 //! curve/span; colour-by-style is an app policy, not this harness's.
+//!
+//! Capture debug overlay: no text-rendering stack in this harness, so a
+//! miss is flagged on-screen the way the existing style system already
+//! can — an uncaptured hull's style is swapped to [WARNING_INDEX] (see
+//! `apply_hulls_with_capture_overlay`) — plus a captured/total count in the
+//! window title (`cycle`'s return value, applied by `app.rs`). Full
+//! per-hull numbers (requested/effective trace, worst miss, relaxed count)
+//! go to `log::info!`, a supplement to the on-screen flag, not a
+//! replacement for it.
 
 use glam::DVec2;
 
@@ -60,6 +69,43 @@ const ROUNDED_TRIO_RADIUS_M: f64 = 100.0;
 /// half-width 250) with margin.
 const ROUNDED_SPACING_M: f64 = 600.0;
 
+/// SharpLobe mode's kite apex angle, ground degrees — the brief's "~20°"
+/// sharp corner, shared by all four dial-combo entries.
+const SHARP_LOBE_APEX_DEG: f64 = 20.0;
+/// SharpLobe mode's kite arm length / base bulge, ground metres.
+const SHARP_LOBE_ARM_M: f64 = 120.0;
+const SHARP_LOBE_BULGE_M: f64 = 50.0;
+/// SharpLobe mode's trace radius, ground metres — shared by every dial
+/// combo; only draw radius and ensure_capture vary between them.
+const SHARP_LOBE_TRACE_M: f64 = 60.0;
+/// SharpLobe mode's two draw radii either side of the shared trace radius.
+const SHARP_LOBE_DRAW_BELOW_M: f64 = 40.0;
+const SHARP_LOBE_DRAW_ABOVE_M: f64 = 90.0;
+/// SharpLobe mode's ring count — one plain value, since this mode compares
+/// capture behaviour, not style.
+const SHARP_LOBE_RINGS: f32 = 2.0;
+/// SharpLobe mode's row spacing (centre-to-centre), ground metres.
+const SHARP_LOBE_SPACING_M: f64 = 500.0;
+/// Long-thin lobe variant's apex angle — sharper than SharpLobe's own kite,
+/// so `ensure_capture`'s pull-point "finger" reads as a pronounced spike
+/// rather than a subtle nudge.
+const LONG_LOBE_APEX_DEG: f64 = 8.0;
+const LONG_LOBE_ARM_M: f64 = 220.0;
+const LONG_LOBE_BULGE_M: f64 = 30.0;
+const LONG_LOBE_TRACE_M: f64 = 60.0;
+const LONG_LOBE_DRAW_M: f64 = 45.0;
+/// Long-thin lobe's row slot, `SHARP_LOBE_SPACING_M` units — half past the
+/// four-combo row's last slot, clear of it.
+const LONG_LOBE_SLOT: f64 = 2.5;
+
+/// TinyFloor mode's hull radius, ground metres — small enough that
+/// `STRIP_EXTENT_FRAC * extent` sits under `hull_field`'s stroke-depth
+/// floor, so the floor is what sets the strip depth here, not the extent
+/// term (see `hull_field::strip_depth_from`).
+const TINY_HULL_RADIUS_M: f64 = 4.0;
+/// TinyFloor mode's ring count.
+const TINY_HULL_RINGS: f32 = 2.0;
+
 /// Entries 0-7's shared edge colour, sRGB `#RRGGBB` — every hull shows the
 /// same edge->interior gradient; colour-by-style is an app concern, not
 /// this harness's.
@@ -91,6 +137,15 @@ const GHOST_EDGE_RGB: &str = "#808080";
 const GHOST_EDGE_ALPHA: u8 = 140;
 /// Ghost hull's style-table index — one past the ramp's last entry.
 const GHOST_INDEX: u8 = RAMP_ENTRIES as u8;
+/// Uncaptured-hull warning style's edge RGB — a red distinctly off the
+/// gradient/ghost palette, so a capture miss reads at a glance (see
+/// `apply_hulls_with_capture_overlay`).
+const WARNING_EDGE_RGB: &str = "#ff3b30";
+/// Warning style's interior alpha — solid-ish, so a miss reads as a filled
+/// flag rather than just a rim.
+const WARNING_INTERIOR_ALPHA: u8 = 200;
+/// Warning style's index — one past the ghost entry.
+const WARNING_INDEX: u8 = GHOST_INDEX + 1;
 
 /// Maps a hull's fractional ring count to its demo style-table index: one
 /// entry per whole ring, clamped to the table's range — selects a
@@ -128,7 +183,8 @@ fn parse_hex_rgb(hex: &str) -> [u8; 3] {
 /// `SPAN_ENTRY` (shortened, so Sliver's style 1 also shows the span
 /// cutoff), shortest-arc hue direction except `HUE_DIRECTION_ENTRY`
 /// (clockwise); entry 8 the ghost grey, unchanged opacity-only fade to
-/// alpha 0. Installed once per `Off` -> non-`Off` transition (`cycle`), so
+/// alpha 0; entry 9 (`WARNING_INDEX`) the capture-miss red, solid-ish
+/// interior. Installed once per `Off` -> non-`Off` transition (`cycle`), so
 /// the committed default table isn't the only thing ever on screen.
 fn demo_styles() -> Vec<HullStyleEntry> {
     let edge_rgb = parse_hex_rgb(GRADIENT_EDGE_HEX);
@@ -164,11 +220,22 @@ fn demo_styles() -> Vec<HullStyleEntry> {
         [ghost_rgb[0], ghost_rgb[1], ghost_rgb[2], 0],
         0,
     ));
+    let warning_rgb = parse_hex_rgb(WARNING_EDGE_RGB);
+    styles.push(HullStyleEntry::new(
+        [warning_rgb[0], warning_rgb[1], warning_rgb[2], 255],
+        [
+            warning_rgb[0],
+            warning_rgb[1],
+            warning_rgb[2],
+            WARNING_INTERIOR_ALPHA,
+        ],
+        0,
+    ));
     styles
 }
 
 /// `H` keybind cycle state: off -> regular -> sliver -> overlapping pair ->
-/// gallery -> rounded -> off.
+/// gallery -> rounded -> sharp lobe -> tiny floor -> off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Mode {
     #[default]
@@ -178,6 +245,8 @@ pub enum Mode {
     OverlappingPair,
     Gallery,
     Rounded,
+    SharpLobe,
+    TinyFloor,
 }
 
 impl Mode {
@@ -188,7 +257,9 @@ impl Mode {
             Mode::Sliver => Mode::OverlappingPair,
             Mode::OverlappingPair => Mode::Gallery,
             Mode::Gallery => Mode::Rounded,
-            Mode::Rounded => Mode::Off,
+            Mode::Rounded => Mode::SharpLobe,
+            Mode::SharpLobe => Mode::TinyFloor,
+            Mode::TinyFloor => Mode::Off,
         }
     }
 }
@@ -196,8 +267,9 @@ impl Mode {
 /// Advances `mode` to its next state and applies the corresponding hull set
 /// to `engine` — off clears, every other mode rebuilds fresh, centred on
 /// `camera`'s current pose (so a press after panning recentres it). Logs the
-/// new mode.
-pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) {
+/// new mode. Returns the window-title suffix `app.rs` appends after
+/// `Patina Map` — see `apply_hulls_with_capture_overlay`.
+pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) -> String {
     let previous = *mode;
     *mode = mode.next();
     if previous == Mode::Off && *mode != Mode::Off {
@@ -267,8 +339,63 @@ pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) {
         ],
         Mode::Gallery => gallery_hulls(centre, world_per_m),
         Mode::Rounded => rounded_hulls(centre, world_per_m),
+        Mode::SharpLobe => sharp_lobe_hulls(centre, world_per_m),
+        Mode::TinyFloor => tiny_floor_hulls(centre, world_per_m),
     };
+    apply_hulls_with_capture_overlay(engine, hulls, *mode, world_per_m)
+}
+
+/// Applies `hulls` to `engine`, reads back the resulting per-hull capture
+/// diagnostics, and — if any hull missed — re-applies once more with its
+/// style swapped to [WARNING_INDEX]: an on-screen flag via the existing
+/// style system rather than a bespoke text-rendering stack (see this
+/// module's doc). Logs each hull's full capture digest (`log::info!`) as a
+/// supplement to that on-screen flag. Returns the window-title suffix
+/// (empty for `Mode::Off`) `app.rs` appends after `Patina Map`.
+fn apply_hulls_with_capture_overlay(
+    engine: &mut Engine,
+    hulls: Vec<Hull>,
+    mode: Mode,
+    world_per_m: f64,
+) -> String {
     engine.set_hulls(&hulls);
+    if mode == Mode::Off {
+        return String::new();
+    }
+
+    let captures = engine.hull_captures().to_vec();
+    let summary = engine.hull_capture_summary();
+
+    for (i, capture) in captures.iter().enumerate() {
+        log::info!(
+            "hull_demo: hull {i} captured={} trace(req/eff)={:.1}/{:.1}m miss={:.2}m \
+             relaxed={}",
+            capture.captured,
+            hulls[i].trace_radius / world_per_m,
+            capture.effective_trace / world_per_m,
+            capture.worst_miss / world_per_m,
+            capture.relaxed_count,
+        );
+    }
+
+    if captures.iter().any(|c| !c.captured) {
+        let flagged: Vec<Hull> = hulls
+            .into_iter()
+            .zip(&captures)
+            .map(|(mut hull, capture)| {
+                if !capture.captured {
+                    hull.style = WARNING_INDEX;
+                }
+                hull
+            })
+            .collect();
+        engine.set_hulls(&flagged);
+    }
+
+    format!(
+        " — H:{mode:?} {}/{} hulls captured",
+        summary.captured, summary.total
+    )
 }
 
 /// One rounded-ish convex ring: `points` around a circle of `radius_m`,
@@ -449,6 +576,110 @@ fn sliver_ring(centre: DVec2, world_per_m: f64) -> Vec<[f64; 2]> {
         .collect()
 }
 
+/// A convex kite ring (4 vertices): an `apex_deg`-angle sharp corner at
+/// `offset_m`, `arm_len_m`-long edges out to the wing vertices,
+/// `base_bulge_m` further to the opposite vertex — ground-metre mirror of
+/// map-core's own `kite_ring` test helper (`hull_field.rs`), apex pointing
+/// south (screen up) from `offset_m`.
+fn kite_ring(
+    centre: DVec2,
+    world_per_m: f64,
+    offset_m: DVec2,
+    apex_deg: f64,
+    arm_len_m: f64,
+    base_bulge_m: f64,
+) -> Vec<[f64; 2]> {
+    let half = (apex_deg / 2.0).to_radians();
+    let wing_y = arm_len_m * half.cos();
+    let wing_x = arm_len_m * half.sin();
+    let local_m = [
+        (0.0, 0.0),
+        (wing_x, wing_y),
+        (0.0, wing_y + base_bulge_m),
+        (-wing_x, wing_y),
+    ];
+    local_m
+        .into_iter()
+        .map(|(dx_m, dy_m)| {
+            [
+                centre.x + (offset_m.x + dx_m) * world_per_m,
+                centre.y - (offset_m.y + dy_m) * world_per_m,
+            ]
+        })
+        .collect()
+}
+
+/// SharpLobe mode's five hulls in a row: the `SHARP_LOBE_APEX_DEG` kite at
+/// every ensure_capture x draw-above/below-trace combination, then the
+/// long-thin variant (ensure_capture on) so the pull-point "finger" look is
+/// judgable on its own, clear of the four-combo comparison.
+fn sharp_lobe_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
+    let row_x = |slot: f64| DVec2::new(slot * SHARP_LOBE_SPACING_M, 0.0);
+    let trace_radius = SHARP_LOBE_TRACE_M * world_per_m;
+
+    let combo = |slot: f64, draw_m: f64, ensure_capture: bool| Hull {
+        ring: kite_ring(
+            centre,
+            world_per_m,
+            row_x(slot),
+            SHARP_LOBE_APEX_DEG,
+            SHARP_LOBE_ARM_M,
+            SHARP_LOBE_BULGE_M,
+        ),
+        rings: SHARP_LOBE_RINGS,
+        style: style_for_rings(SHARP_LOBE_RINGS),
+        trace_radius,
+        trace_side: TraceSide::Inside,
+        draw_radius: draw_m * world_per_m,
+        ensure_capture,
+    };
+
+    vec![
+        combo(-2.0, SHARP_LOBE_DRAW_BELOW_M, false),
+        combo(-1.0, SHARP_LOBE_DRAW_ABOVE_M, false),
+        combo(0.0, SHARP_LOBE_DRAW_BELOW_M, true),
+        combo(1.0, SHARP_LOBE_DRAW_ABOVE_M, true),
+        Hull {
+            ring: kite_ring(
+                centre,
+                world_per_m,
+                row_x(LONG_LOBE_SLOT),
+                LONG_LOBE_APEX_DEG,
+                LONG_LOBE_ARM_M,
+                LONG_LOBE_BULGE_M,
+            ),
+            rings: SHARP_LOBE_RINGS,
+            style: style_for_rings(SHARP_LOBE_RINGS),
+            trace_radius: LONG_LOBE_TRACE_M * world_per_m,
+            trace_side: TraceSide::Inside,
+            draw_radius: LONG_LOBE_DRAW_M * world_per_m,
+            ensure_capture: true,
+        },
+    ]
+}
+
+/// TinyFloor mode's one hull: `TINY_HULL_RADIUS_M` is small enough that
+/// `STRIP_EXTENT_FRAC * extent` sits under `hull_field`'s stroke-depth
+/// floor, so the floor — not the extent term — sets the strip depth here.
+/// No trace/draw radius: this mode is about the floor, not rounding.
+fn tiny_floor_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
+    vec![Hull {
+        ring: regular_ring(
+            centre,
+            world_per_m,
+            DVec2::ZERO,
+            TINY_HULL_RADIUS_M,
+            REGULAR_POINTS,
+        ),
+        rings: TINY_HULL_RINGS,
+        style: style_for_rings(TINY_HULL_RINGS),
+        trace_radius: 0.0,
+        trace_side: TraceSide::Inside,
+        draw_radius: 0.0,
+        ensure_capture: false,
+    }]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,13 +698,15 @@ mod tests {
     }
 
     #[test]
-    fn mode_cycles_off_regular_sliver_pair_gallery_rounded_off() {
+    fn mode_cycles_off_regular_sliver_pair_gallery_rounded_sharp_lobe_tiny_floor_off() {
         assert_eq!(Mode::Off.next(), Mode::Regular);
         assert_eq!(Mode::Regular.next(), Mode::Sliver);
         assert_eq!(Mode::Sliver.next(), Mode::OverlappingPair);
         assert_eq!(Mode::OverlappingPair.next(), Mode::Gallery);
         assert_eq!(Mode::Gallery.next(), Mode::Rounded);
-        assert_eq!(Mode::Rounded.next(), Mode::Off);
+        assert_eq!(Mode::Rounded.next(), Mode::SharpLobe);
+        assert_eq!(Mode::SharpLobe.next(), Mode::TinyFloor);
+        assert_eq!(Mode::TinyFloor.next(), Mode::Off);
     }
 
     #[test]
@@ -537,5 +770,123 @@ mod tests {
         assert_eq!(hulls[2].trace_radius, trio_radius_m, "old inside");
         assert_eq!(hulls[3].trace_radius, trio_radius_m * 0.5, "old centre");
         assert_eq!(hulls[4].trace_radius, 0.0, "old outside");
+    }
+
+    #[test]
+    fn kite_ring_has_four_points_apex_at_the_offset() {
+        let camera = test_camera();
+        let centre = camera.pose().centre;
+        let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
+        let offset_m = DVec2::new(100.0, 0.0);
+        let ring = kite_ring(centre, world_per_m, offset_m, 20.0, 120.0, 50.0);
+
+        assert_eq!(ring.len(), 4);
+        let expected_apex = [
+            centre.x + offset_m.x * world_per_m,
+            centre.y - offset_m.y * world_per_m,
+        ];
+        assert!((ring[0][0] - expected_apex[0]).abs() < 1e-15);
+        assert!((ring[0][1] - expected_apex[1]).abs() < 1e-15);
+    }
+
+    #[test]
+    fn sharp_lobe_hulls_has_five_kites_with_the_expected_dial_combos() {
+        let camera = test_camera();
+        let centre = camera.pose().centre;
+        let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
+        let hulls = sharp_lobe_hulls(centre, world_per_m);
+
+        assert_eq!(hulls.len(), 5);
+        for hull in &hulls {
+            assert_eq!(hull.ring.len(), 4, "every entry is a 4-point kite");
+            assert_eq!(hull.trace_side, TraceSide::Inside);
+        }
+
+        let trace_m = SHARP_LOBE_TRACE_M * world_per_m;
+        assert_eq!(hulls[0].trace_radius, trace_m);
+        assert!(!hulls[0].ensure_capture);
+        assert_eq!(hulls[0].draw_radius, SHARP_LOBE_DRAW_BELOW_M * world_per_m);
+        assert!(!hulls[1].ensure_capture);
+        assert_eq!(hulls[1].draw_radius, SHARP_LOBE_DRAW_ABOVE_M * world_per_m);
+        assert!(hulls[2].ensure_capture);
+        assert_eq!(hulls[2].draw_radius, SHARP_LOBE_DRAW_BELOW_M * world_per_m);
+        assert!(hulls[3].ensure_capture);
+        assert_eq!(hulls[3].draw_radius, SHARP_LOBE_DRAW_ABOVE_M * world_per_m);
+
+        // Long-thin lobe: its own sharper apex/trace/draw, ensure_capture on.
+        assert!(hulls[4].ensure_capture);
+        assert_eq!(hulls[4].trace_radius, LONG_LOBE_TRACE_M * world_per_m);
+        assert_eq!(hulls[4].draw_radius, LONG_LOBE_DRAW_M * world_per_m);
+    }
+
+    #[test]
+    fn tiny_floor_hulls_is_one_small_k_gte_3_polygon() {
+        let camera = test_camera();
+        let centre = camera.pose().centre;
+        let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
+        let hulls = tiny_floor_hulls(centre, world_per_m);
+
+        assert_eq!(hulls.len(), 1);
+        assert_eq!(
+            hulls[0].ring.len(),
+            REGULAR_POINTS,
+            "K >= 3: a rounded polygon, not a point/capsule skeleton"
+        );
+        assert_eq!(hulls[0].draw_radius, 0.0);
+        assert_eq!(hulls[0].trace_radius, 0.0);
+    }
+
+    #[test]
+    fn capture_overlay_off_mode_clears_and_returns_an_empty_suffix() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let suffix = apply_hulls_with_capture_overlay(&mut engine, Vec::new(), Mode::Off, 1.0);
+        assert_eq!(suffix, "");
+        assert!(engine.hull_captures().is_empty());
+    }
+
+    #[test]
+    fn capture_overlay_reports_the_missed_and_ensure_captured_kites_correctly() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let camera = test_camera();
+        let centre = camera.pose().centre;
+        let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
+        let hulls = sharp_lobe_hulls(centre, world_per_m);
+
+        let suffix =
+            apply_hulls_with_capture_overlay(&mut engine, hulls, Mode::SharpLobe, world_per_m);
+
+        // The re-apply (uncaptured hulls get WARNING_INDEX) must leave the
+        // capture diagnostics themselves unchanged -- same geometry/dials.
+        let captures = engine.hull_captures();
+        assert_eq!(captures.len(), 5);
+        assert!(
+            !captures[0].captured,
+            "ensure_capture off, draw < trace, sharp apex: must miss"
+        );
+        assert!(
+            captures[2].captured,
+            "ensure_capture on: must always capture"
+        );
+        assert!(captures[4].captured, "long-thin lobe: ensure_capture on");
+
+        let summary = engine.hull_capture_summary();
+        assert!(summary.captured < summary.total, "at least one miss");
+        assert!(suffix.contains("SharpLobe"));
+        assert!(suffix.contains(&format!("{}/{}", summary.captured, summary.total)));
+    }
+
+    #[test]
+    fn capture_overlay_tiny_floor_hull_is_trivially_captured() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let camera = test_camera();
+        let centre = camera.pose().centre;
+        let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
+        let hulls = tiny_floor_hulls(centre, world_per_m);
+
+        let suffix =
+            apply_hulls_with_capture_overlay(&mut engine, hulls, Mode::TinyFloor, world_per_m);
+
+        assert!(suffix.contains("1/1"));
+        assert!(engine.hull_captures()[0].captured);
     }
 }

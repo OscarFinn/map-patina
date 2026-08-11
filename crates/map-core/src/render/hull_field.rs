@@ -206,15 +206,25 @@ fn max_extent(ring: &[[f64; 2]]) -> f64 {
 /// old 0.25x-inradius look there.
 const STRIP_EXTENT_FRAC: f64 = 0.20;
 
+/// Minimum edge-strip depth, world units — world units are mercator-scaled
+/// metres (exact only at the equator, acceptable across this app's
+/// latitudes; this module has no per-hull latitude to convert exactly
+/// with). Keeps a tiny hull's edge gradient from thinning to an invisible
+/// hairline as `STRIP_EXTENT_FRAC * extent` shrinks toward 0. Starting
+/// value only — picked by eye against the harness's tiny-hull demo, needs
+/// sign-off before it's load-bearing.
+const FLOOR: f64 = 5.0e-8;
+
 /// Edge-strip depth from an already-measured `extent`/`inradius` pair:
 /// proportional to extent (so a long thin sliver gets a strip sized off its
-/// visible length, not its thin cross-section), clamped to the full
-/// inradius so `d` never needs more than the incentre to saturate. Shared
-/// by every hull shape (K = 1/2/3+) — callers measure extent/inradius on
-/// whichever ring the shape's final, rounded footprint has (plan D5: the
-/// FINAL shape, not the bare data ring).
+/// visible length, not its thin cross-section), floored at `FLOOR` so a
+/// tiny hull still shows a real gradient, clamped to the full inradius so
+/// `d` never needs more than the incentre to saturate. Shared by every hull
+/// shape (K = 1/2/3+) — callers measure extent/inradius on whichever ring
+/// the shape's final, rounded footprint has (plan D5: the FINAL shape, not
+/// the bare data ring).
 fn strip_depth_from(extent: f64, inradius: f64) -> f64 {
-    (STRIP_EXTENT_FRAC * extent).min(inradius)
+    (STRIP_EXTENT_FRAC * extent).max(FLOOR).min(inradius)
 }
 
 /// Erodes convex `ring` (winding-normalized, with `normals` its inward edge
@@ -802,6 +812,33 @@ mod tests {
 
         assert!((d - inradius).abs() < 1e-9, "clamp engages: d={d}");
         assert!((d - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn strip_depth_floor_applies_when_the_extent_term_is_too_small() {
+        // extent term (2e-8) sits under FLOOR (5e-8), inradius (1e-6) sits
+        // well above it: the floor sets the depth, not the extent term.
+        let d = strip_depth_from(1e-7, 1e-6);
+        assert_eq!(d, FLOOR);
+    }
+
+    #[test]
+    fn strip_depth_floor_never_exceeds_the_inradius() {
+        // inradius itself (2e-8) sits under FLOOR (5e-8): the inradius
+        // clamp still wins, same as it would without a floor at all.
+        let d = strip_depth_from(1e-7, 2e-8);
+        assert_eq!(d, 2e-8);
+    }
+
+    #[test]
+    fn strip_depth_floor_is_negligible_for_realistically_sized_hulls() {
+        // World-unit-scale extent/inradius (order 1e-5, hundreds of metres
+        // at the equator): FLOOR is many orders of magnitude smaller, so
+        // the extent-proportional term governs exactly as before it existed.
+        let extent = 1.0e-5;
+        let inradius = 5.0e-6;
+        let d = strip_depth_from(extent, inradius);
+        assert!((d - STRIP_EXTENT_FRAC * extent).abs() < 1e-12);
     }
 
     // Hull pass CPU-side tests — see the `offscreen_tests` module below for
