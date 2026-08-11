@@ -210,8 +210,10 @@ typedef _MapSetHullsNative =
       IntPtr boundariesLen,
       Pointer<Uint32> pointCounts,
       Pointer<Float> rings,
-      Pointer<Float> radii,
-      Pointer<Uint8> aligns,
+      Pointer<Float> traceRadiiM,
+      Pointer<Uint8> traceSides,
+      Pointer<Float> drawRadiiM,
+      Pointer<Uint8> ensureCaptures,
       Pointer<Uint8> styles,
       IntPtr hullCount,
     );
@@ -222,10 +224,37 @@ typedef _MapSetHullsDart =
       int boundariesLen,
       Pointer<Uint32> pointCounts,
       Pointer<Float> rings,
-      Pointer<Float> radii,
-      Pointer<Uint8> aligns,
+      Pointer<Float> traceRadiiM,
+      Pointer<Uint8> traceSides,
+      Pointer<Float> drawRadiiM,
+      Pointer<Uint8> ensureCaptures,
       Pointer<Uint8> styles,
       int hullCount,
+    );
+
+// hull_count is `size_t` (map-ffi/src/hulls.rs) for both entry points --
+// IntPtr, matching map_set_hulls' own convention.
+typedef _MapGetHullCaptureStatsNative =
+    Int32 Function(
+      Pointer<Void> engine,
+      IntPtr hullCount,
+      Pointer<Uint8> capturedOut,
+      Pointer<Float> effectiveTraceMOut,
+      Pointer<Float> worstMissMOut,
+      Pointer<Uint32> relaxedCountOut,
+      Pointer<Int32> capturedCountOut,
+      Pointer<Int32> totalCountOut,
+    );
+typedef _MapGetHullCaptureStatsDart =
+    int Function(
+      Pointer<Void> engine,
+      int hullCount,
+      Pointer<Uint8> capturedOut,
+      Pointer<Float> effectiveTraceMOut,
+      Pointer<Float> worstMissMOut,
+      Pointer<Uint32> relaxedCountOut,
+      Pointer<Int32> capturedCountOut,
+      Pointer<Int32> totalCountOut,
     );
 
 typedef _MapSetHullStylesNative =
@@ -395,6 +424,23 @@ abstract class MapBindings {
   /// empty list resets to the engine's built-in default.
   int mapSetHullStyles(int engine, List<HullStyle> styles);
 
+  /// Writes the last `map_set_hulls` call's per-hull capture diagnostics
+  /// plus set-level counts into the caller's buffers. [hullCount] must equal
+  /// that call's own hull count (0 if none has been made) -- a mismatch is
+  /// rejected rather than silently truncated/padded. Dev-only diagnostic
+  /// surface; see [HullCaptureStats] for the typed result callers actually
+  /// want (`MapPatinaState.hullCaptureStats` builds one from this).
+  int mapGetHullCaptureStats(
+    int engine,
+    int hullCount,
+    Pointer<Uint8> capturedOut,
+    Pointer<Float> effectiveTraceMOut,
+    Pointer<Float> worstMissMOut,
+    Pointer<Uint32> relaxedCountOut,
+    Pointer<Int32> capturedCountOut,
+    Pointer<Int32> totalCountOut,
+  );
+
   void mapDestroy(int engine);
 
   /// The last failure message set on this thread by any `map-ffi` call.
@@ -481,6 +527,11 @@ class FfiMapBindings implements MapBindings {
             'map_set_hull_styles',
           )
           .asFunction(),
+      _mapGetHullCaptureStats = lib
+          .lookup<NativeFunction<_MapGetHullCaptureStatsNative>>(
+            'map_get_hull_capture_stats',
+          )
+          .asFunction(),
       _mapDestroy = lib
           .lookup<NativeFunction<_MapDestroyNative>>('map_destroy')
           .asFunction(),
@@ -541,6 +592,7 @@ class FfiMapBindings implements MapBindings {
   final _MapSetPatinaCellsDart _mapSetPatinaCells;
   final _MapSetHullsDart _mapSetHulls;
   final _MapSetHullStylesDart _mapSetHullStyles;
+  final _MapGetHullCaptureStatsDart _mapGetHullCaptureStats;
   final _MapDestroyDart _mapDestroy;
   final _MapLastErrorDart _mapLastError;
   final _MapSetTileSourceDart _mapSetTileSource;
@@ -687,6 +739,8 @@ class FfiMapBindings implements MapBindings {
         nullptr,
         nullptr,
         nullptr,
+        nullptr,
+        nullptr,
         0,
       );
     }
@@ -702,15 +756,19 @@ class FfiMapBindings implements MapBindings {
     final boundariesBuf = malloc<Double>(totalPoints * 2);
     final pointCountsBuf = malloc<Uint32>(hulls.length);
     final ringsBuf = malloc<Float>(hulls.length);
-    final radiiBuf = malloc<Float>(hulls.length);
-    final alignsBuf = malloc<Uint8>(hulls.length);
+    final traceRadiiBuf = malloc<Float>(hulls.length);
+    final traceSidesBuf = malloc<Uint8>(hulls.length);
+    final drawRadiiBuf = malloc<Float>(hulls.length);
+    final ensureCapturesBuf = malloc<Uint8>(hulls.length);
     final stylesBuf = malloc<Uint8>(hulls.length);
     try {
       final boundariesView = boundariesBuf.asTypedList(totalPoints * 2);
       final pointCountsView = pointCountsBuf.asTypedList(hulls.length);
       final ringsView = ringsBuf.asTypedList(hulls.length);
-      final radiiView = radiiBuf.asTypedList(hulls.length);
-      final alignsView = alignsBuf.asTypedList(hulls.length);
+      final traceRadiiView = traceRadiiBuf.asTypedList(hulls.length);
+      final traceSidesView = traceSidesBuf.asTypedList(hulls.length);
+      final drawRadiiView = drawRadiiBuf.asTypedList(hulls.length);
+      final ensureCapturesView = ensureCapturesBuf.asTypedList(hulls.length);
       final stylesView = stylesBuf.asTypedList(hulls.length);
       var offset = 0;
       for (var i = 0; i < hulls.length; i++) {
@@ -720,8 +778,10 @@ class FfiMapBindings implements MapBindings {
         offset += ring.length;
         pointCountsView[i] = ring.length ~/ 2;
         ringsView[i] = hull.rings;
-        radiiView[i] = hull.radiusM;
-        alignsView[i] = hull.align.wire;
+        traceRadiiView[i] = hull.traceRadiusM;
+        traceSidesView[i] = hull.traceSide.wire;
+        drawRadiiView[i] = hull.drawRadiusM;
+        ensureCapturesView[i] = hull.ensureCapture ? 1 : 0;
         stylesView[i] = hull.style;
       }
       return _mapSetHulls(
@@ -730,8 +790,10 @@ class FfiMapBindings implements MapBindings {
         totalPoints * 2,
         pointCountsBuf,
         ringsBuf,
-        radiiBuf,
-        alignsBuf,
+        traceRadiiBuf,
+        traceSidesBuf,
+        drawRadiiBuf,
+        ensureCapturesBuf,
         stylesBuf,
         hulls.length,
       );
@@ -739,8 +801,10 @@ class FfiMapBindings implements MapBindings {
       malloc.free(boundariesBuf);
       malloc.free(pointCountsBuf);
       malloc.free(ringsBuf);
-      malloc.free(radiiBuf);
-      malloc.free(alignsBuf);
+      malloc.free(traceRadiiBuf);
+      malloc.free(traceSidesBuf);
+      malloc.free(drawRadiiBuf);
+      malloc.free(ensureCapturesBuf);
       malloc.free(stylesBuf);
     }
   }
@@ -781,6 +845,27 @@ class FfiMapBindings implements MapBindings {
       malloc.free(buf);
     }
   }
+
+  @override
+  int mapGetHullCaptureStats(
+    int engine,
+    int hullCount,
+    Pointer<Uint8> capturedOut,
+    Pointer<Float> effectiveTraceMOut,
+    Pointer<Float> worstMissMOut,
+    Pointer<Uint32> relaxedCountOut,
+    Pointer<Int32> capturedCountOut,
+    Pointer<Int32> totalCountOut,
+  ) => _mapGetHullCaptureStats(
+    Pointer<Void>.fromAddress(engine),
+    hullCount,
+    capturedOut,
+    effectiveTraceMOut,
+    worstMissMOut,
+    relaxedCountOut,
+    capturedCountOut,
+    totalCountOut,
+  );
 
   @override
   void mapDestroy(int engine) => _mapDestroy(Pointer<Void>.fromAddress(engine));

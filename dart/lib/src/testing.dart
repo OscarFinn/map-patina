@@ -82,6 +82,9 @@ class RecordingMapBindings implements MapBindings {
     this.cannedUnprojection = const [0.0, 0.0],
     this.cannedNextWakeMs = -1,
     this.cannedLastError = '',
+    this.cannedHullCaptures = const [],
+    this.cannedHullCapturedCount = 0,
+    this.cannedHullTotalCount = 0,
   });
 
   /// Every call this fake has seen, in order.
@@ -104,6 +107,17 @@ class RecordingMapBindings implements MapBindings {
 
   /// Value [lastError] returns on every call.
   String cannedLastError;
+
+  /// Per-hull records [mapGetHullCaptureStats] cycles through into the
+  /// caller's buffers, same rule as [cannedProjection] -- empty means every
+  /// hull reports "not captured, 0 trace/miss/relaxed".
+  List<HullCapture> cannedHullCaptures;
+
+  /// Value [mapGetHullCaptureStats] writes to `captured_count_out`.
+  int cannedHullCapturedCount;
+
+  /// Value [mapGetHullCaptureStats] writes to `total_count_out`.
+  int cannedHullTotalCount;
 
   void _record(String method, Map<String, Object?> args) =>
       calls.add(RecordedCall(method, args));
@@ -227,6 +241,46 @@ class RecordingMapBindings implements MapBindings {
   @override
   int mapSetHullStyles(int engine, List<HullStyle> styles) {
     _record('mapSetHullStyles', {'engine': engine, 'styles': styles});
+    return MapStatus.ok;
+  }
+
+  @override
+  int mapGetHullCaptureStats(
+    int engine,
+    int hullCount,
+    Pointer<Uint8> capturedOut,
+    Pointer<Float> effectiveTraceMOut,
+    Pointer<Float> worstMissMOut,
+    Pointer<Uint32> relaxedCountOut,
+    Pointer<Int32> capturedCountOut,
+    Pointer<Int32> totalCountOut,
+  ) {
+    _record('mapGetHullCaptureStats', {
+      'engine': engine,
+      'hullCount': hullCount,
+    });
+    if (hullCount > 0) {
+      final capturedView = capturedOut.asTypedList(hullCount);
+      final traceView = effectiveTraceMOut.asTypedList(hullCount);
+      final missView = worstMissMOut.asTypedList(hullCount);
+      final relaxedView = relaxedCountOut.asTypedList(hullCount);
+      for (var i = 0; i < hullCount; i++) {
+        if (cannedHullCaptures.isEmpty) {
+          capturedView[i] = 0;
+          traceView[i] = 0.0;
+          missView[i] = 0.0;
+          relaxedView[i] = 0;
+          continue;
+        }
+        final capture = cannedHullCaptures[i % cannedHullCaptures.length];
+        capturedView[i] = capture.captured ? 1 : 0;
+        traceView[i] = capture.effectiveTraceM;
+        missView[i] = capture.worstMissM;
+        relaxedView[i] = capture.relaxedCount;
+      }
+    }
+    capturedCountOut.value = cannedHullCapturedCount;
+    totalCountOut.value = cannedHullTotalCount;
     return MapStatus.ok;
   }
 
