@@ -307,6 +307,94 @@ fn distance_to_ring(p: DVec2, ring: &[DVec2]) -> f64 {
     p.distance(nearest_point_on_ring(p, ring))
 }
 
+/// Min distance between segments `a1`-`a2` and `b1`-`b2`.
+/// `0.0` if they properly intersect (strict transversal crossing, both
+/// segments' endpoints on opposite sides of the other's line — via `cross`).
+/// Otherwise the minimum for two non-crossing segments always lands on an
+/// endpoint of one of them, so checking both directions covers it.
+/// Degenerate (`a1 == a2` and/or `b1 == b2`) segments fall out for free:
+/// `nearest_point_on_segment` already guards its zero-length division,
+/// collapsing this to point-vs-segment or point-vs-point.
+#[allow(dead_code)] // unwired: fence-clip commit wires this into build_records
+fn segment_segment_distance(a1: DVec2, a2: DVec2, b1: DVec2, b2: DVec2) -> f64 {
+    let straddles = |p: DVec2, q: DVec2, r: DVec2, s: DVec2| {
+        let d1 = cross(p, q, r);
+        let d2 = cross(p, q, s);
+        d1 != 0.0 && d2 != 0.0 && (d1 > 0.0) != (d2 > 0.0)
+    };
+    if straddles(a1, a2, b1, b2) && straddles(b1, b2, a1, a2) {
+        return 0.0;
+    }
+    [
+        b1.distance(nearest_point_on_segment(b1, a1, a2)),
+        b2.distance(nearest_point_on_segment(b2, a1, a2)),
+        a1.distance(nearest_point_on_segment(a1, b1, b2)),
+        a2.distance(nearest_point_on_segment(a2, b1, b2)),
+    ]
+    .into_iter()
+    .fold(f64::INFINITY, f64::min)
+}
+
+/// Min distance between rings `a` and `b`: min over every pair of their
+/// edges of `segment_segment_distance`.
+/// A `< 3`-point ring is its own skeleton — 1 point a degenerate segment
+/// (both endpoints equal), 2 points a single segment; either way one "edge"
+/// stands in for the whole ring. Assumes disjoint convex input (this
+/// module's rings are Voronoi-separated at the data layer), but stays
+/// honest rather than trusting that blindly: touching or overlapping rings
+/// still measure `0.0`.
+#[allow(dead_code)] // unwired: fence-clip commit wires this into build_records
+fn ring_ring_distance(a: &[[f64; 2]], b: &[[f64; 2]]) -> f64 {
+    fn edges(ring: &[[f64; 2]]) -> Vec<(DVec2, DVec2)> {
+        let n = ring.len();
+        let pt = |i: usize| DVec2::new(ring[i][0], ring[i][1]);
+        match n {
+            0 => Vec::new(),
+            1 => vec![(pt(0), pt(0))],
+            2 => vec![(pt(0), pt(1))],
+            _ => (0..n).map(|i| (pt(i), pt((i + 1) % n))).collect(),
+        }
+    }
+    let mut min = f64::INFINITY;
+    for &(a1, a2) in &edges(a) {
+        for &(b1, b2) in &edges(b) {
+            min = min.min(segment_segment_distance(a1, a2, b1, b2));
+        }
+    }
+    min
+}
+
+/// Per-hull nearest-neighbour clearance, index-aligned with `hulls`: for
+/// each hull, the min gap to any other hull in the set.
+/// A `K >= 3` neighbour's gap is `ring_ring_distance` to its own ring; a
+/// `K < 3` neighbour's silhouette is its skeleton dilated by its own
+/// `draw_radius`, so its gap is `ring_ring_distance` to that skeleton minus
+/// `draw_radius.max(0.0)`, floored at `0.0`. The hull's own `K` never
+/// matters — every hull in the set gets a clearance regardless of its own
+/// shape. `f64::INFINITY` for a hull with no neighbours (a single-hull or
+/// empty set) — nothing to be near.
+#[allow(dead_code)] // unwired: fence-clip commit wires this into build_records
+fn nearest_clearances(hulls: &[Hull]) -> Vec<f64> {
+    (0..hulls.len())
+        .map(|i| {
+            let mut min = f64::INFINITY;
+            for (j, other) in hulls.iter().enumerate() {
+                if j == i {
+                    continue;
+                }
+                let gap = ring_ring_distance(&hulls[i].ring, &other.ring);
+                let gap = if other.ring.len() < 3 {
+                    (gap - other.draw_radius.max(0.0)).max(0.0)
+                } else {
+                    gap
+                };
+                min = min.min(gap);
+            }
+            min
+        })
+        .collect()
+}
+
 /// Worst-case overshoot of `ring`'s own vertices past `draw_radius` from the
 /// core eroded by `trace`: `<= 0.0` means every vertex is captured.
 fn capture_worst_miss(ring: &[[f64; 2]], normals: &[DVec2], trace: f64, draw_radius: f64) -> f64 {
@@ -839,6 +927,199 @@ mod tests {
         let inradius = 5.0e-6;
         let d = strip_depth_from(extent, inradius);
         assert!((d - STRIP_EXTENT_FRAC * extent).abs() < 1e-12);
+    }
+
+    // Ring-to-ring distance / per-set clearance tests (unwired — the
+    // fence-clip commit wires these into build_records).
+
+    #[test]
+    fn segment_segment_distance_between_parallel_segments_is_the_perpendicular_gap() {
+        // Vertical segments, same y-range: the gap is pure horizontal
+        // separation, no endpoint gymnastics.
+        let d = segment_segment_distance(
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.0, 3.0),
+            DVec2::new(4.0, 0.0),
+            DVec2::new(4.0, 3.0),
+        );
+        assert!((d - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn segment_segment_distance_nearest_case_is_endpoint_to_endpoint() {
+        // A: (0,0)-(2,0) along the x-axis. B: (5,3)-(5,6) vertical, entirely
+        // past A's x-range and above A's y-range: neither segment's
+        // perpendicular foot lands on the other, so the minimum is realized
+        // at A's (2,0) and B's (5,3).
+        let d = segment_segment_distance(
+            DVec2::new(0.0, 0.0),
+            DVec2::new(2.0, 0.0),
+            DVec2::new(5.0, 3.0),
+            DVec2::new(5.0, 6.0),
+        );
+        let expected = (3.0f64 * 3.0 + 3.0 * 3.0).sqrt();
+        assert!((d - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn segment_segment_distance_handles_a_degenerate_point_segment() {
+        // a1 == a2: a K=1 point skeleton against a real segment.
+        let d = segment_segment_distance(
+            DVec2::new(1.0, 1.0),
+            DVec2::new(1.0, 1.0),
+            DVec2::new(0.0, 0.0),
+            DVec2::new(4.0, 0.0),
+        );
+        assert!(!d.is_nan());
+        assert!((d - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn segment_segment_distance_between_two_points_is_their_distance() {
+        // Both segments degenerate: two K=1 point skeletons.
+        let d = segment_segment_distance(
+            DVec2::new(0.0, 0.0),
+            DVec2::new(0.0, 0.0),
+            DVec2::new(3.0, 4.0),
+            DVec2::new(3.0, 4.0),
+        );
+        assert!(!d.is_nan());
+        assert!((d - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn segment_segment_distance_is_zero_when_segments_properly_intersect() {
+        // Classic X crossing at (1,1).
+        let d = segment_segment_distance(
+            DVec2::new(0.0, 0.0),
+            DVec2::new(2.0, 2.0),
+            DVec2::new(0.0, 2.0),
+            DVec2::new(2.0, 0.0),
+        );
+        assert_eq!(d, 0.0);
+    }
+
+    /// Triangle with a vertical base edge at `x = base_x` (from y=0 to y=2)
+    /// and an apex `apex_x` further along x — the facing edge the ring-
+    /// distance tests measure to/from.
+    fn facing_triangle(base_x: f64, apex_x: f64) -> Vec<[f64; 2]> {
+        vec![[base_x, 0.0], [base_x, 2.0], [apex_x, 1.0]]
+    }
+
+    #[test]
+    fn ring_ring_distance_between_two_triangles_with_facing_edges() {
+        // Base edges at x=2 and x=7, apexes pointing away from each other:
+        // the closest approach is exactly the facing-edge gap, 5.
+        let a = facing_triangle(2.0, 0.0);
+        let b = facing_triangle(7.0, 9.0);
+        let d = ring_ring_distance(&a, &b);
+        assert!((d - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ring_ring_distance_triangle_to_two_point_segment_ring() {
+        // Same facing-edge geometry, but b is a bare 2-point segment ring
+        // (a K=2 capsule skeleton) instead of a full triangle.
+        let a = facing_triangle(2.0, 0.0);
+        let b = vec![[7.0, 0.0], [7.0, 2.0]];
+        let d = ring_ring_distance(&a, &b);
+        assert!((d - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ring_ring_distance_triangle_to_one_point_ring() {
+        // Point (9,1) sits due right of a's base edge (x=2, y in [0,2]):
+        // nearest point on that edge is (2,1), 7 away. The other two edges
+        // (running back to the apex at x=0) are further still.
+        let a = facing_triangle(2.0, 0.0);
+        let b = vec![[9.0, 1.0]];
+        let d = ring_ring_distance(&a, &b);
+        assert!((d - 7.0).abs() < 1e-9);
+    }
+
+    fn axis_square(min_x: f64) -> Vec<[f64; 2]> {
+        vec![
+            [min_x, 0.0],
+            [min_x + 2.0, 0.0],
+            [min_x + 2.0, 2.0],
+            [min_x, 2.0],
+        ]
+    }
+
+    fn plain_hull(ring: Vec<[f64; 2]>, draw_radius: f64) -> Hull {
+        Hull {
+            ring,
+            rings: 1.0,
+            style: 0,
+            trace_radius: 0.0,
+            trace_side: TraceSide::Inside,
+            draw_radius,
+            ensure_capture: false,
+        }
+    }
+
+    #[test]
+    fn nearest_clearances_three_hulls_in_a_row_middle_uses_nearer_side() {
+        // Squares at x in [0,2], [5,7], [11,13]: gaps are 3 (left-middle)
+        // and 4 (middle-right), so the middle hull's clearance is the
+        // nearer 3, and the two end hulls each see their one real neighbour
+        // plus the far one (which loses).
+        let left = plain_hull(axis_square(0.0), 0.0);
+        let middle = plain_hull(axis_square(5.0), 0.0);
+        let right = plain_hull(axis_square(11.0), 0.0);
+
+        let clearances = nearest_clearances(&[left, middle, right]);
+        assert_eq!(clearances.len(), 3);
+        assert!((clearances[0] - 3.0).abs() < 1e-9, "left: {}", clearances[0]);
+        assert!(
+            (clearances[1] - 3.0).abs() < 1e-9,
+            "middle: nearer side wins: {}",
+            clearances[1]
+        );
+        assert!(
+            (clearances[2] - 4.0).abs() < 1e-9,
+            "right: {}",
+            clearances[2]
+        );
+    }
+
+    #[test]
+    fn nearest_clearances_k_below_3_neighbour_subtracts_draw_radius_and_floors_at_zero() {
+        // Square at x in [0,2], a K=1 circle at (5,1): raw ring gap is 3
+        // (square's x=2 edge to the point).
+        let square = plain_hull(axis_square(0.0), 0.0);
+        let circle = plain_hull(vec![[5.0, 1.0]], 1.5);
+
+        let clearances = nearest_clearances(&[square.clone(), circle.clone()]);
+        assert!(
+            (clearances[0] - 1.5).abs() < 1e-9,
+            "3.0 gap minus the circle's 1.5 draw_radius: {}",
+            clearances[0]
+        );
+        assert!(
+            (clearances[1] - 3.0).abs() < 1e-9,
+            "square neighbour isn't K<3, so its own draw_radius (0) doesn't matter \
+             and the circle's clearance is the plain gap: {}",
+            clearances[1]
+        );
+
+        // Same gap, but a draw_radius (10) larger than it: floors at 0
+        // instead of going negative.
+        let big_circle = plain_hull(vec![[5.0, 1.0]], 10.0);
+        let floored = nearest_clearances(&[square, big_circle]);
+        assert_eq!(floored[0], 0.0);
+    }
+
+    #[test]
+    fn nearest_clearances_single_hull_is_infinity() {
+        let hull = plain_hull(axis_square(0.0), 0.0);
+        let clearances = nearest_clearances(&[hull]);
+        assert_eq!(clearances, vec![f64::INFINITY]);
+    }
+
+    #[test]
+    fn nearest_clearances_empty_set_is_empty() {
+        assert_eq!(nearest_clearances(&[]), Vec::<f64>::new());
     }
 
     // Hull pass CPU-side tests — see the `offscreen_tests` module below for
