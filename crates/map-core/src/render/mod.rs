@@ -36,6 +36,7 @@
 mod gpu_tile;
 mod hull_debug;
 mod hull_field;
+mod hull_path;
 mod hull_ramp;
 mod mesh;
 mod strength_field;
