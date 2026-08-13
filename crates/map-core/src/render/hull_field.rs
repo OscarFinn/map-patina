@@ -602,6 +602,169 @@ pub(super) fn bind_group_layout(device: &Device) -> wgpu::BindGroupLayout {
     })
 }
 
+/// Per-hull core computation `build_records` bakes into the SDF record:
+/// the traced/captured core ring, the `(extent, inradius)` pair
+/// `strip_depth_from` needs, this hull's outward dilation radius, and its
+/// capture diagnostic. `ring` must already be winding-normalized
+/// (`normalize_winding`). Shared with `debug_paths` so its core outline
+/// always matches what actually gets drawn.
+fn compute_core(ring: &[[f64; 2]], hull: &Hull) -> (Vec<[f64; 2]>, f64, f64, f64, HullCapture) {
+    let draw_radius = hull.draw_radius.max(0.0);
+
+    // K < 3 (circle/capsule): no interior to trace, side meaningless —
+    // the ring is the shape's skeleton, draw_radius alone defines the
+    // silhouette. Trace always clamps to 0 here (no interior exists),
+    // so the vertex (the shape's own skeleton) is trivially captured.
+    if ring.len() < 3 {
+        let skeleton_extent = max_extent(ring);
+        return (
+            ring.to_vec(),
+            skeleton_extent + 2.0 * draw_radius,
+            draw_radius,
+            draw_radius,
+            HullCapture {
+                captured: true,
+                effective_trace: 0.0,
+                worst_miss: 0.0,
+                relaxed_count: 0,
+            },
+        );
+    }
+
+    let normals = edge_inward_normals(ring);
+    let ring_centre = ring_centroid(ring);
+    let ring_inradius = approx_inradius(ring, &normals, ring_centre);
+
+    let requested_trace = hull.trace_radius.max(0.0);
+    let effective_trace = match hull.trace_side {
+        // Inside trace clamps to the ring's own inradius: past that
+        // the inner line stops existing (the eroded core would
+        // invert), so this is where it degenerates instead
+        // (`erode_ring` falls back to a point if it does).
+        TraceSide::Inside => requested_trace.min(ring_inradius.max(0.0)),
+        // Outside trace never clamps: the outer line exists at any
+        // radius, so the request feeds the dilation untouched.
+        TraceSide::Outside => requested_trace,
+    };
+
+    // Inside trace erodes the core; outside trace leaves it
+    // untouched and instead adds to the outward dilation (dilation
+    // radii compose additively, so no erosion is needed there).
+    let erosion = match hull.trace_side {
+        TraceSide::Inside => effective_trace,
+        TraceSide::Outside => 0.0,
+    };
+    let core = erode_ring(ring, &normals, erosion);
+
+    // Worst miss, measured BEFORE any ensure_capture relaxation:
+    // how far the plain eroded core misses each original vertex by.
+    let worst_miss = capture_worst_miss(ring, &normals, erosion, draw_radius);
+
+    // ensure_capture only ever widens inside trace's core — outside
+    // trace's dilated ring already contains every one of its own
+    // vertices, so relaxing it would be a no-op anyway.
+    let (core, relaxed_count) = if hull.ensure_capture && hull.trace_side == TraceSide::Inside {
+        ensure_captured_core(ring, &core, draw_radius)
+    } else {
+        (core, 0)
+    };
+    let core_extent = max_extent(&core);
+    let dilation = draw_radius
+        + match hull.trace_side {
+            TraceSide::Inside => 0.0,
+            TraceSide::Outside => effective_trace,
+        };
+
+    // Captured, measured on the FINAL core (post pull points, when
+    // ensure_capture relaxed it).
+    let core_pts: Vec<DVec2> = core.iter().map(|&[x, y]| DVec2::new(x, y)).collect();
+    let captured = ring
+        .iter()
+        .all(|&[x, y]| distance_to_ring(DVec2::new(x, y), &core_pts) <= draw_radius);
+
+    let capture = HullCapture {
+        captured,
+        effective_trace,
+        worst_miss: worst_miss.max(0.0),
+        relaxed_count,
+    };
+
+    // The core's own inradius, recomputed directly on its actual
+    // (possibly pull-point-widened) geometry rather than derived
+    // from a uniform-erosion identity, which only holds when
+    // ensure_capture left the core untouched. `< 3` points (a fully
+    // collapsed core) has no interior of its own — `dilation` alone
+    // supplies it, same as the K < 3 branch above.
+    let core_inradius = if core.len() >= 3 {
+        let core_normals = edge_inward_normals(&core);
+        let core_centre = ring_centroid(&core);
+        approx_inradius(&core, &core_normals, core_centre)
+    } else {
+        0.0
+    };
+
+    (
+        core,
+        core_extent + 2.0 * dilation,
+        core_inradius + dilation,
+        dilation,
+        capture,
+    )
+}
+
+/// Whether a hull's fence cuts anything: a `>= 3`-vertex ring's fence
+/// needs `budget < dilation` — the core (pull points included) always
+/// lies inside the data ring, so `core ⊕ dilation ⊆ ring ⊕ dilation`, and
+/// a fence at or past `dilation` could never cut it.
+fn ring_gets_fence(ring_len: usize, dilation: f64, budget: f64) -> bool {
+    ring_len >= 3 && budget.is_finite() && budget < dilation
+}
+
+/// One hull's debug boundary data: the raw data ring plus `compute_core`'s
+/// actual core/dilation/fence output, kept in full f64 precision (not
+/// baked into `HullRecord`'s f32 wire format) — `hull_debug`'s dev outline
+/// pass draws these four paths without ever touching `hull_sdf.wgsl` or
+/// its CPU mirror.
+pub(super) struct DebugHullPaths {
+    pub ring: Vec<[f64; 2]>,
+    pub core: Vec<[f64; 2]>,
+    pub draw_radius: f64,
+    pub fence: Option<(Vec<[f64; 2]>, f64)>,
+}
+
+/// Builds `hulls`' debug boundary data: reuses `compute_core`/
+/// `nearest_clearances` exactly as `build_records` does, so the core
+/// path always matches what `build_records` actually draws — only the
+/// outward offset paths built from this data (`hull_debug`'s job) are
+/// independent of this crate's SDF path.
+pub(super) fn debug_paths(hulls: &[Hull]) -> (DVec2, Vec<DebugHullPaths>) {
+    let anchor = centroid(hulls);
+    let clearances = nearest_clearances(hulls);
+
+    let paths = hulls
+        .iter()
+        .enumerate()
+        .map(|(i, hull)| {
+            let mut ring = hull.ring.clone();
+            normalize_winding(&mut ring);
+            let budget = clearances[i] / 2.0;
+            let (core, _extent, _inradius, dilation, _capture) = compute_core(&ring, hull);
+
+            let fence =
+                ring_gets_fence(ring.len(), dilation, budget).then(|| (ring.clone(), budget));
+
+            DebugHullPaths {
+                ring,
+                core,
+                draw_radius: dilation,
+                fence,
+            }
+        })
+        .collect();
+
+    (anchor, paths)
+}
+
 /// Pure CPU-side hull-set build: per-hull trace (erosion or added dilation)
 /// and draw (inflation) radii, producing the flat vertex/record arrays
 /// `build_hull_set` uploads verbatim, plus the per-hull capture diagnostics
@@ -617,113 +780,13 @@ fn build_records(hulls: &[Hull]) -> (DVec2, Vec<[f32; 2]>, Vec<HullRecord>, Vec<
     let mut captures: Vec<HullCapture> = Vec::with_capacity(hulls.len());
 
     for (i, hull) in hulls.iter().enumerate() {
-        let draw_radius = hull.draw_radius.max(0.0);
         let mut ring = hull.ring.clone();
         normalize_winding(&mut ring);
         // Per-hull fence budget (half the gap to the nearest neighbour) —
         // `nearest_clearances` is set-level, computed once above.
         let budget = clearances[i] / 2.0;
 
-        // K < 3 (circle/capsule): no interior to trace, side meaningless —
-        // the ring is the shape's skeleton, draw_radius alone defines the
-        // silhouette. Trace always clamps to 0 here (no interior exists),
-        // so the vertex (the shape's own skeleton) is trivially captured.
-        let (core, extent, inradius, dilation, capture) = if ring.len() < 3 {
-            let skeleton_extent = max_extent(&ring);
-            (
-                ring.clone(),
-                skeleton_extent + 2.0 * draw_radius,
-                draw_radius,
-                draw_radius,
-                HullCapture {
-                    captured: true,
-                    effective_trace: 0.0,
-                    worst_miss: 0.0,
-                    relaxed_count: 0,
-                },
-            )
-        } else {
-            let normals = edge_inward_normals(&ring);
-            let ring_centre = ring_centroid(&ring);
-            let ring_inradius = approx_inradius(&ring, &normals, ring_centre);
-
-            let requested_trace = hull.trace_radius.max(0.0);
-            let effective_trace = match hull.trace_side {
-                // Inside trace clamps to the ring's own inradius: past that
-                // the inner line stops existing (the eroded core would
-                // invert), so this is where it degenerates instead
-                // (`erode_ring` falls back to a point if it does).
-                TraceSide::Inside => requested_trace.min(ring_inradius.max(0.0)),
-                // Outside trace never clamps: the outer line exists at any
-                // radius, so the request feeds the dilation untouched.
-                TraceSide::Outside => requested_trace,
-            };
-
-            // Inside trace erodes the core; outside trace leaves it
-            // untouched and instead adds to the outward dilation (dilation
-            // radii compose additively, so no erosion is needed there).
-            let erosion = match hull.trace_side {
-                TraceSide::Inside => effective_trace,
-                TraceSide::Outside => 0.0,
-            };
-            let core = erode_ring(&ring, &normals, erosion);
-
-            // Worst miss, measured BEFORE any ensure_capture relaxation:
-            // how far the plain eroded core misses each original vertex by.
-            let worst_miss = capture_worst_miss(&ring, &normals, erosion, draw_radius);
-
-            // ensure_capture only ever widens inside trace's core — outside
-            // trace's dilated ring already contains every one of its own
-            // vertices, so relaxing it would be a no-op anyway.
-            let (core, relaxed_count) =
-                if hull.ensure_capture && hull.trace_side == TraceSide::Inside {
-                    ensure_captured_core(&ring, &core, draw_radius)
-                } else {
-                    (core, 0)
-                };
-            let core_extent = max_extent(&core);
-            let dilation = draw_radius
-                + match hull.trace_side {
-                    TraceSide::Inside => 0.0,
-                    TraceSide::Outside => effective_trace,
-                };
-
-            // Captured, measured on the FINAL core (post pull points, when
-            // ensure_capture relaxed it).
-            let core_pts: Vec<DVec2> = core.iter().map(|&[x, y]| DVec2::new(x, y)).collect();
-            let captured = ring
-                .iter()
-                .all(|&[x, y]| distance_to_ring(DVec2::new(x, y), &core_pts) <= draw_radius);
-
-            let capture = HullCapture {
-                captured,
-                effective_trace,
-                worst_miss: worst_miss.max(0.0),
-                relaxed_count,
-            };
-
-            // The core's own inradius, recomputed directly on its actual
-            // (possibly pull-point-widened) geometry rather than derived
-            // from a uniform-erosion identity, which only holds when
-            // ensure_capture left the core untouched. `< 3` points (a fully
-            // collapsed core) has no interior of its own — `dilation` alone
-            // supplies it, same as the K < 3 branch above.
-            let core_inradius = if core.len() >= 3 {
-                let core_normals = edge_inward_normals(&core);
-                let core_centre = ring_centroid(&core);
-                approx_inradius(&core, &core_normals, core_centre)
-            } else {
-                0.0
-            };
-
-            (
-                core,
-                core_extent + 2.0 * dilation,
-                core_inradius + dilation,
-                dilation,
-                capture,
-            )
-        };
+        let (core, extent, inradius, dilation, capture) = compute_core(&ring, hull);
 
         let depth = strip_depth_from(extent, inradius);
         let (bbox_min, bbox_max) = ring_bbox(&core, anchor, dilation);
@@ -733,19 +796,16 @@ fn build_records(hulls: &[Hull]) -> (DVec2, Vec<[f32; 2]>, Vec<HullRecord>, Vec<
             points.push([(x - anchor.x) as f32, (y - anchor.y) as f32]);
         }
 
-        // A fence needs `budget < dilation`: the core (pull points included)
-        // always lies inside the data ring, so `core ⊕ dilation ⊆ ring ⊕
-        // dilation`, and a fence at or past `dilation` could never cut it.
-        let has_fence = ring.len() >= 3 && budget.is_finite() && budget < dilation;
-        let (fence_offset, fence_count, fence_radius) = if has_fence {
-            let fence_offset = points.len() as u32;
-            for &[x, y] in &ring {
-                points.push([(x - anchor.x) as f32, (y - anchor.y) as f32]);
-            }
-            (fence_offset, ring.len() as u32, budget as f32)
-        } else {
-            (0, 0, 0.0f32)
-        };
+        let (fence_offset, fence_count, fence_radius) =
+            if ring_gets_fence(ring.len(), dilation, budget) {
+                let fence_offset = points.len() as u32;
+                for &[x, y] in &ring {
+                    points.push([(x - anchor.x) as f32, (y - anchor.y) as f32]);
+                }
+                (fence_offset, ring.len() as u32, budget as f32)
+            } else {
+                (0, 0, 0.0f32)
+            };
 
         records.push(HullRecord {
             offset,
@@ -1160,7 +1220,11 @@ mod tests {
 
         let clearances = nearest_clearances(&[left, middle, right]);
         assert_eq!(clearances.len(), 3);
-        assert!((clearances[0] - 3.0).abs() < 1e-9, "left: {}", clearances[0]);
+        assert!(
+            (clearances[0] - 3.0).abs() < 1e-9,
+            "left: {}",
+            clearances[0]
+        );
         assert!(
             (clearances[1] - 3.0).abs() < 1e-9,
             "middle: nearer side wins: {}",
@@ -1258,8 +1322,8 @@ mod tests {
 
             let mut expected = hull.ring.clone();
             normalize_winding(&mut expected);
-            let fence_pts = &points[record.fence_offset as usize
-                ..(record.fence_offset + record.fence_count) as usize];
+            let fence_pts = &points
+                [record.fence_offset as usize..(record.fence_offset + record.fence_count) as usize];
             for (v, want) in fence_pts.iter().zip(&expected) {
                 assert!(
                     (v[0] as f64 - (want[0] - anchor.x)).abs() < 1e-6
@@ -1340,8 +1404,8 @@ mod tests {
             .iter()
             .map(|&[x, y]| [x as f64 + anchor.x, y as f64 + anchor.y])
             .collect();
-        let fence: Vec<[f64; 2]> = points[record.fence_offset as usize
-            ..(record.fence_offset + record.fence_count) as usize]
+        let fence: Vec<[f64; 2]> = points
+            [record.fence_offset as usize..(record.fence_offset + record.fence_count) as usize]
             .iter()
             .map(|&[x, y]| [x as f64 + anchor.x, y as f64 + anchor.y])
             .collect();
@@ -1432,7 +1496,9 @@ mod tests {
                     p,
                     &core_a,
                     record_a.radius as f64,
-                    fence_a.as_ref().map(|f| (f.as_slice(), record_a.fence_radius as f64)),
+                    fence_a
+                        .as_ref()
+                        .map(|f| (f.as_slice(), record_a.fence_radius as f64)),
                 );
                 if unfenced_a.is_some_and(|d| d > EPS) && !final_a.is_some_and(|d| d > EPS) {
                     clip_binds = true;
@@ -1442,7 +1508,9 @@ mod tests {
                     p,
                     &core_b,
                     record_b.radius as f64,
-                    fence_b.as_ref().map(|f| (f.as_slice(), record_b.fence_radius as f64)),
+                    fence_b
+                        .as_ref()
+                        .map(|f| (f.as_slice(), record_b.fence_radius as f64)),
                 );
                 if final_a.is_some_and(|d| d > EPS) && final_b.is_some_and(|d| d > EPS) {
                     overlap = true;
@@ -2187,6 +2255,365 @@ mod tests {
                 total: 4,
             }
         );
+    }
+
+    // Predicted-path property tests: geometry built independently (plain
+    // vector math), then checked against the CPU mirror at those points —
+    // proving the drawn boundary really is the rolling-circle offset of
+    // the core, not just internally self-consistent.
+
+    /// Outward unit normal per edge of winding-normalized `ring` — the
+    /// negation of `edge_inward_normals`.
+    fn outward_normals(ring: &[[f64; 2]]) -> Vec<DVec2> {
+        edge_inward_normals(ring).iter().map(|&n| -n).collect()
+    }
+
+    /// Interior points along each edge of `ring`, paired with that edge's
+    /// outward unit normal — the anchors the parallel-edge offset predicts
+    /// from.
+    fn edge_sample_bases(ring: &[[f64; 2]]) -> Vec<(DVec2, DVec2)> {
+        const FRACS: [f64; 3] = [0.25, 0.5, 0.75];
+        let normals = outward_normals(ring);
+        let n = ring.len();
+        let mut bases = Vec::new();
+        for i in 0..n {
+            let a = DVec2::new(ring[i][0], ring[i][1]);
+            let b = DVec2::new(ring[(i + 1) % n][0], ring[(i + 1) % n][1]);
+            for &f in &FRACS {
+                bases.push((a + (b - a) * f, normals[i]));
+            }
+        }
+        bases
+    }
+
+    /// Sample directions across vertex `i`'s outward normal cone (between
+    /// its two adjacent edges' outward normals) at the given `fracs` of
+    /// the cone's span, paired with the vertex itself — the anchors the
+    /// rounded-corner arc predicts from.
+    fn vertex_sample_bases_at(ring: &[[f64; 2]], i: usize, fracs: &[f64]) -> Vec<(DVec2, DVec2)> {
+        let normals = outward_normals(ring);
+        let n = ring.len();
+        let prev = normals[(i + n - 1) % n];
+        let next = normals[i];
+        let angle_prev = prev.y.atan2(prev.x);
+        let mut angle_next = next.y.atan2(next.x);
+        if angle_next < angle_prev {
+            angle_next += std::f64::consts::TAU;
+        }
+        let vertex = DVec2::new(ring[i][0], ring[i][1]);
+        fracs
+            .iter()
+            .map(|&f| {
+                let angle = angle_prev + (angle_next - angle_prev) * f;
+                (vertex, DVec2::new(angle.cos(), angle.sin()))
+            })
+            .collect()
+    }
+
+    /// `vertex_sample_bases_at` at five fracs spread across the whole cone
+    /// — the default sweep for a single-primitive vertex arc (no other
+    /// primitive's boundary to cross near the cone's tangent ends).
+    fn vertex_sample_bases(ring: &[[f64; 2]], i: usize) -> Vec<(DVec2, DVec2)> {
+        const FRACS: [f64; 5] = [0.1, 0.3, 0.5, 0.7, 0.9];
+        vertex_sample_bases_at(ring, i, &FRACS)
+    }
+
+    /// Asserts `base + dir * r` sits on `ring`'s own rounded boundary (the
+    /// mirror's raw edge distance equals `r`, strictly outside `ring`
+    /// itself), and that scaling `r` in by `1e-3` reads inside while
+    /// scaling it out reads outside.
+    fn assert_predicted_boundary(base: DVec2, dir: DVec2, ring: &[[f64; 2]], r: f64) {
+        let on_tol = 1e-6 * r;
+        let p = base + dir * r;
+        let (edge_dist, inside) = cpu_poly_eval(p, ring);
+        assert!(!inside, "predicted boundary point {p:?} reads inside");
+        assert!(
+            (edge_dist - r).abs() < on_tol,
+            "predicted boundary point {p:?}: edge_dist {edge_dist} != r {r}"
+        );
+
+        let inner = base + dir * (r * (1.0 - 1e-3));
+        let outer = base + dir * (r * (1.0 + 1e-3));
+        assert!(
+            cpu_poly_depth(inner, ring, r).is_some_and(|d| d > 0.0),
+            "inner probe {inner:?} not read as inside"
+        );
+        assert!(
+            cpu_poly_depth(outer, ring, r).is_none(),
+            "outer probe {outer:?} not read as outside"
+        );
+    }
+
+    #[test]
+    fn edge_offsets_lie_on_the_drawn_boundary() {
+        // Square, uniform draw r, no trace: the core is the ring itself,
+        // so the predicted parallel-edge offset is exactly r along each
+        // edge's outward normal.
+        let ring = vec![[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]];
+        let r = 2.0;
+        let hull = plain_hull(ring, r);
+        let (anchor, points, records, _) = build_records(&[hull]);
+        let record = records[0];
+        let core: Vec<[f64; 2]> = points
+            [record.offset as usize..(record.offset + record.count) as usize]
+            .iter()
+            .map(|&[x, y]| [x as f64 + anchor.x, y as f64 + anchor.y])
+            .collect();
+
+        for (base, normal) in edge_sample_bases(&core) {
+            assert_predicted_boundary(base, normal, &core, r);
+        }
+    }
+
+    #[test]
+    fn vertex_arcs_lie_on_the_drawn_boundary() {
+        let ring = vec![[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]];
+        let r = 2.0;
+        let hull = plain_hull(ring, r);
+        let (anchor, points, records, _) = build_records(&[hull]);
+        let record = records[0];
+        let core: Vec<[f64; 2]> = points
+            [record.offset as usize..(record.offset + record.count) as usize]
+            .iter()
+            .map(|&[x, y]| [x as f64 + anchor.x, y as f64 + anchor.y])
+            .collect();
+
+        for i in 0..core.len() {
+            for (base, dir) in vertex_sample_bases(&core, i) {
+                assert_predicted_boundary(base, dir, &core, r);
+            }
+        }
+    }
+
+    #[test]
+    fn sharp_apex_recedes_from_the_boundary_without_ensure_capture() {
+        // apex_deg 20 (half-angle 10deg): inradius ~1.37 comfortably
+        // clears the level pen (1.0), so trace == draw hits no self-clamp
+        // — the tip's own erode-then-dilate opening is what's on test.
+        let ring = kite_ring(20.0, 10.0, 2.0);
+        let pen = 1.0;
+        let mut normalized = ring.clone();
+        normalize_winding(&mut normalized);
+        let normals = edge_inward_normals(&normalized);
+        let centroid = ring_centroid(&normalized);
+        let inradius = approx_inradius(&normalized, &normals, centroid);
+        assert!(
+            pen < inradius,
+            "pen must clear the inradius self-clamp: inradius {inradius}"
+        );
+
+        let hull = Hull {
+            ring: ring.clone(),
+            rings: 1.0,
+            style: 0,
+            trace_radius: pen,
+            trace_side: TraceSide::Inside,
+            draw_radius: pen,
+            ensure_capture: false,
+        };
+        let (anchor, points, records, captures) = build_records(&[hull]);
+        assert!(
+            !captures[0].captured,
+            "sharp apex must miss without ensure_capture"
+        );
+
+        let record = records[0];
+        let core: Vec<[f64; 2]> = points
+            [record.offset as usize..(record.offset + record.count) as usize]
+            .iter()
+            .map(|&[x, y]| [x as f64 + anchor.x, y as f64 + anchor.y])
+            .collect();
+
+        // Independent miter-recession prediction: eroding the apex's
+        // half-angle by `pen` pushes the sharp corner back to
+        // pen / sin(half) along the bisector; dilating that corner by
+        // `pen` (not restoring it — dilation rounds rather than un-erodes)
+        // leaves the boundary short of the original apex by the
+        // difference.
+        let apex = DVec2::new(0.0, 0.0); // kite_ring's fixed apex vertex
+        let half = (20.0f64 / 2.0).to_radians();
+        let eroded_y = pen / half.sin();
+        let expected_miss = eroded_y - pen;
+        assert!(
+            expected_miss > 1e-3 * pen,
+            "recession too small to be a meaningful test: {expected_miss}"
+        );
+
+        let (edge_dist, inside) = cpu_poly_eval(apex, &core);
+        assert!(!inside, "apex must not read inside the core");
+        let miss = edge_dist - pen;
+        let on_tol = 1e-6 * pen;
+        assert!(
+            (miss - expected_miss).abs() < on_tol,
+            "apex miss {miss} != predicted miter recession {expected_miss}"
+        );
+        assert!(miss > 0.0, "apex must recede strictly");
+        assert!(
+            cpu_poly_depth(apex, &core, pen).is_none(),
+            "apex must not be on the drawn boundary"
+        );
+    }
+
+    #[test]
+    fn ensure_capture_pull_point_arc_and_apex_lie_on_the_drawn_boundary() {
+        let ring = kite_ring(20.0, 10.0, 2.0);
+        let pen = 1.0;
+        let hull = Hull {
+            ring: ring.clone(),
+            rings: 1.0,
+            style: 0,
+            trace_radius: pen,
+            trace_side: TraceSide::Inside,
+            draw_radius: pen,
+            ensure_capture: true,
+        };
+        let (anchor, points, records, captures) = build_records(&[hull]);
+        assert!(captures[0].captured, "ensure_capture must capture the apex");
+
+        let record = records[0];
+        let core: Vec<[f64; 2]> = points
+            [record.offset as usize..(record.offset + record.count) as usize]
+            .iter()
+            .map(|&[x, y]| [x as f64 + anchor.x, y as f64 + anchor.y])
+            .collect();
+
+        // Independent reconstruction of ensure_captured_core's own pull
+        // point for the apex, recomputed here rather than trusted: the
+        // plain eroded core, the apex's nearest point on it, and the
+        // point exactly `pen` back along that line.
+        let mut normalized = ring.clone();
+        normalize_winding(&mut normalized);
+        let normals = edge_inward_normals(&normalized);
+        let plain_core: Vec<DVec2> = erode_ring(&normalized, &normals, pen)
+            .into_iter()
+            .map(|[x, y]| DVec2::new(x, y))
+            .collect();
+        let apex = DVec2::new(0.0, 0.0);
+        let nearest = nearest_point_on_ring(apex, &plain_core);
+        let dist = apex.distance(nearest);
+        assert!(dist > pen, "apex must be uncaptured by the plain core");
+        let pull_point = apex + (nearest - apex) * (pen / dist);
+
+        // (a) the apex itself lies on the drawn boundary: it is exactly
+        // `pen` from its own pull point by construction.
+        let on_tol = 1e-6 * pen;
+        let (apex_edge_dist, apex_inside) = cpu_poly_eval(apex, &core);
+        assert!(!apex_inside);
+        assert!(
+            (apex_edge_dist - pen).abs() < on_tol,
+            "apex not on the drawn boundary: edge_dist {apex_edge_dist} want {pen}"
+        );
+
+        // (b) the pull point must survive into the relaxed core unmoved —
+        // find it, then sample its rounded arc.
+        let pull_idx = core
+            .iter()
+            .position(|&[x, y]| (x - pull_point.x).abs() < 1e-6 && (y - pull_point.y).abs() < 1e-6)
+            .expect("the pull point must survive into the relaxed core");
+        for (base, dir) in vertex_sample_bases(&core, pull_idx) {
+            assert_predicted_boundary(base, dir, &core, pen);
+        }
+    }
+
+    #[test]
+    fn fence_and_draw_offsets_predict_the_final_min_depth_boundary() {
+        // Big square (inradius 5), trace 1.0, draw 3.0: net edge offset
+        // (draw - trace = 2.0) and net corner offset (draw -
+        // trace*sqrt(2) = 1.5858, the 90-degree miter factor) differ, so
+        // a budget between them (1.8) makes the fence bind along edges
+        // and draw bind at corners of the very same hull.
+        let ring = vec![[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]];
+        let trace = 1.0;
+        let draw = 3.0;
+        const BUDGET: f64 = 1.8;
+        let hull = Hull {
+            ring: ring.clone(),
+            rings: 1.0,
+            style: 0,
+            trace_radius: trace,
+            trace_side: TraceSide::Inside,
+            draw_radius: draw,
+            ensure_capture: false,
+        };
+        // Placed so ring_ring_distance is exactly 2*BUDGET (nearest point
+        // on the right edge — y=0 is within its span).
+        let neighbour = plain_hull(vec![[5.0 + 2.0 * BUDGET, 0.0]], 0.0);
+
+        let (anchor, points, records, _) = build_records(&[hull, neighbour]);
+        let record = records[0];
+        assert!(record.fence_count > 0, "close neighbour must fence");
+        assert!((record.fence_radius as f64 - BUDGET).abs() < 1e-6);
+        assert!((record.radius as f64 - draw).abs() < 1e-6);
+
+        let core: Vec<[f64; 2]> = points
+            [record.offset as usize..(record.offset + record.count) as usize]
+            .iter()
+            .map(|&[x, y]| [x as f64 + anchor.x, y as f64 + anchor.y])
+            .collect();
+        let fence: Vec<[f64; 2]> = points
+            [record.fence_offset as usize..(record.fence_offset + record.fence_count) as usize]
+            .iter()
+            .map(|&[x, y]| [x as f64 + anchor.x, y as f64 + anchor.y])
+            .collect();
+
+        let on_tol = 1e-6 * draw;
+
+        // Edges: BUDGET (1.8) < draw - trace (2.0), so the fence's own
+        // offset is the smaller, binding one.
+        for (base, normal) in edge_sample_bases(&fence) {
+            let on = base + normal * BUDGET;
+            let (edge_dist, inside) = cpu_poly_eval(on, &fence);
+            assert!(!inside);
+            assert!((edge_dist - BUDGET).abs() < on_tol);
+
+            let inner = base + normal * (BUDGET * (1.0 - 1e-3));
+            let outer = base + normal * (BUDGET * (1.0 + 1e-3));
+            assert!(
+                cpu_final_depth(inner, &core, draw, Some((&fence, BUDGET)))
+                    .is_some_and(|d| d > 0.0),
+                "edge inner probe {inner:?} must read inside the final boundary"
+            );
+            assert!(
+                cpu_final_depth(outer, &core, draw, Some((&fence, BUDGET))).is_none(),
+                "edge outer probe {outer:?} must read outside the final boundary"
+            );
+            assert!(
+                cpu_poly_depth(outer, &core, draw).is_some(),
+                "edge outer probe {outer:?}: draw alone would still cover it — fence is the actor"
+            );
+        }
+
+        // Corners: draw - trace*sqrt(2) (1.5858) < BUDGET (1.8), so draw's
+        // own rounding is the smaller, binding one near the corner's own
+        // bisector. That comparison inverts near the cone's tangent ends
+        // (it smoothly rejoins the edge case, where fence binds), so only
+        // the bisector-centred band is sampled here — the tangent ends are
+        // a real, expected crossover, not this test's concern.
+        const CORNER_FRACS: [f64; 3] = [0.4, 0.5, 0.6];
+        for i in 0..core.len() {
+            for (base, dir) in vertex_sample_bases_at(&core, i, &CORNER_FRACS) {
+                let on = base + dir * draw;
+                let (edge_dist, inside) = cpu_poly_eval(on, &core);
+                assert!(!inside);
+                assert!((edge_dist - draw).abs() < on_tol);
+
+                let inner = base + dir * (draw * (1.0 - 1e-3));
+                let outer = base + dir * (draw * (1.0 + 1e-3));
+                assert!(
+                    cpu_final_depth(inner, &core, draw, Some((&fence, BUDGET)))
+                        .is_some_and(|d| d > 0.0),
+                    "corner inner probe {inner:?} must read inside the final boundary"
+                );
+                assert!(
+                    cpu_final_depth(outer, &core, draw, Some((&fence, BUDGET))).is_none(),
+                    "corner outer probe {outer:?} must read outside the final boundary"
+                );
+                assert!(
+                    cpu_poly_depth(outer, &fence, BUDGET).is_some(),
+                    "corner outer probe {outer:?}: the fence alone would still cover it — draw is the actor"
+                );
+            }
+        }
     }
 }
 

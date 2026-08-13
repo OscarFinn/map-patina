@@ -34,6 +34,7 @@
 //! ancestor's content via the ownership machinery below, instead of a hole.
 
 mod gpu_tile;
+mod hull_debug;
 mod hull_field;
 mod hull_ramp;
 mod mesh;
@@ -336,6 +337,15 @@ pub struct Engine {
     /// Last `set_hulls` call's capture diagnostics, index-aligned with the
     /// hull list it was given. Empty for an empty set.
     hull_captures: Vec<HullCapture>,
+
+    hull_debug_pipeline: RenderPipeline,
+    /// Current hull set's dev debug-outline geometry (vertex buffer, vertex
+    /// count) — rebuilt only in `set_hulls`, not per frame. `None` for an
+    /// empty hull set.
+    hull_debug_lines: Option<(Buffer, u32)>,
+    /// Hull debug-outline overlay toggle, off by default — dev diagnostic
+    /// (`set_hull_debug_outlines`), never exposed through FFI.
+    hull_debug_enabled: bool,
     /// Hull style table, `Hull::style` indexes into this — the CPU-side
     /// source of truth `write_hull_ramp_texture` bakes
     /// (`hull_ramp::bake_ramp`) and uploads to `hull_styles_texture`, which
@@ -415,6 +425,7 @@ struct Pipelines {
     strength_pipeline: RenderPipeline,
     hull_bgl: wgpu::BindGroupLayout,
     hull_pipeline: RenderPipeline,
+    hull_debug_pipeline: RenderPipeline,
 
     checkerboard_pipeline: RenderPipeline,
     checkerboard_vertex_buffer: Buffer,
@@ -494,6 +505,7 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
     let strength_pipeline = strength_field::build_pipeline(device);
     let hull_bgl = hull_field::bind_group_layout(device);
     let hull_pipeline = hull_field::build_pipeline(device, &hull_bgl);
+    let hull_debug_pipeline = hull_debug::build_pipeline(device, color_format);
 
     let checkerboard_shader = device.create_shader_module(ShaderModuleDescriptor {
         label: Some("Checkerboard Shader"),
@@ -913,6 +925,7 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
         strength_pipeline,
         hull_bgl,
         hull_pipeline,
+        hull_debug_pipeline,
 
         checkerboard_pipeline,
         checkerboard_vertex_buffer,
@@ -1099,6 +1112,9 @@ impl Engine {
             hull_pipeline: pipelines.hull_pipeline,
             hull_set: None,
             hull_captures: Vec::new(),
+            hull_debug_pipeline: pipelines.hull_debug_pipeline,
+            hull_debug_lines: None,
+            hull_debug_enabled: false,
             hull_styles: hull_field::DEFAULT_HULL_STYLES.to_vec(),
             hull_styles_texture: pipelines.hull_styles_texture,
             hull_styles_bind_group: pipelines.hull_styles_bind_group,
@@ -1280,6 +1296,16 @@ impl Engine {
         self.hull_set = set;
         self.hull_anchor = anchor;
         self.hull_captures = captures;
+        self.hull_debug_lines = hull_debug::build_lines(&self.device, hulls);
+    }
+
+    /// Sets the dev hull debug-outline overlay on/off (default off): four
+    /// bright line loops per hull (data ring, core, draw-offset boundary,
+    /// fence-offset boundary) drawn over the normal render, letting the
+    /// shader's fill edge be checked by eye against an independently
+    /// computed boundary path. Dev diagnostic — never exposed through FFI.
+    pub fn set_hull_debug_outlines(&mut self, enabled: bool) {
+        self.hull_debug_enabled = enabled;
     }
 
     /// Last `set_hulls` call's per-hull capture diagnostics, index-aligned
@@ -1716,6 +1742,18 @@ impl Engine {
                         pass.draw_indexed(0..UNIT_QUAD_INDICES.len() as u32, 0, 0..1);
                     }
                 }
+            }
+
+            // Dev hull debug-outline overlay: last, so its line loops sit on
+            // top of the finished tile content (fills+lines+band overlay).
+            if self.hull_debug_enabled
+                && let Some((buffer, count)) = &self.hull_debug_lines
+            {
+                pass.set_pipeline(&self.hull_debug_pipeline);
+                let transform = hull_field::hull_transform(camera, self.hull_anchor);
+                pass.set_immediates(0, bytemuck::bytes_of(&transform));
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..*count, 0..1);
             }
         }
         encoder.finish()

@@ -142,6 +142,18 @@ pub struct App {
     // `H` keybind cycle state: off -> regular -> sliver -> overlapping pair
     // -> off (see `hull_demo`).
     hull_mode: crate::hull_demo::Mode,
+    // `H`'s last title suffix, remembered so the `O` keybind can rebuild the
+    // full title without erasing it (and vice versa).
+    hull_suffix: String,
+    // `O` keybind state: dev hull debug-outline overlay, off by default.
+    hull_debug_outlines: bool,
+}
+
+/// Window title suffix for the `O` hull debug-outline toggle, appended
+/// after `hull_demo`'s own `H`-cycle suffix so neither key's press erases
+/// the other's on-screen state.
+fn outline_title_suffix(enabled: bool) -> &'static str {
+    if enabled { " — outlines" } else { "" }
 }
 
 impl App {
@@ -341,11 +353,27 @@ impl ApplicationHandler for App {
                         }
                         PhysicalKey::Code(KeyCode::KeyH) => {
                             if let Some(camera) = &self.camera {
-                                let suffix =
+                                self.hull_suffix =
                                     crate::hull_demo::cycle(&mut self.hull_mode, engine, camera);
-                                if let Some(window) = &self.window {
-                                    window.set_title(&format!("{WINDOW_TITLE_BASE}{suffix}"));
-                                }
+                            }
+                            if let Some(window) = &self.window {
+                                window.set_title(&format!(
+                                    "{WINDOW_TITLE_BASE}{}{}",
+                                    self.hull_suffix,
+                                    outline_title_suffix(self.hull_debug_outlines)
+                                ));
+                            }
+                            true
+                        }
+                        PhysicalKey::Code(KeyCode::KeyO) => {
+                            self.hull_debug_outlines = !self.hull_debug_outlines;
+                            engine.set_hull_debug_outlines(self.hull_debug_outlines);
+                            if let Some(window) = &self.window {
+                                window.set_title(&format!(
+                                    "{WINDOW_TITLE_BASE}{}{}",
+                                    self.hull_suffix,
+                                    outline_title_suffix(self.hull_debug_outlines)
+                                ));
                             }
                             true
                         }
