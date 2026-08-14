@@ -1,9 +1,5 @@
-//! Trace-path construction: a convex ring plus a trace radius reduced to the
-//! line the pen strokes — the inward offset region, plus the middle-line
-//! spines that stand in for it where the shape is thinner than 2x trace.
-
-// Pure geometry; the outline pass is what will consume it.
-#![allow(dead_code)]
+//! Trace-path construction: the data ring's own points moved inward along
+//! their bisectors, each carrying the size that fits where it landed.
 
 use glam::DVec2;
 
@@ -11,34 +7,80 @@ use glam::DVec2;
 /// unit-vector quantities, scaled by the ring's bbox diagonal for lengths.
 const EPS_REL: f64 = 1e-9;
 
-/// The line a hull's pen strokes for a given trace radius.
-pub(super) struct TracePath {
-    /// Convex offset-region polygon; empty when the whole shape is thinner
-    /// than 2x trace.
-    pub region: Vec<[f64; 2]>,
-    /// Collapsed middle-line pieces: straight segments (a, b).
-    pub spines: Vec<([f64; 2], [f64; 2])>,
+/// One moved ring point: where it landed, and the radius of the circle that
+/// fits there — its distance to the nearest ring edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PathPoint {
+    pub pos: [f64; 2],
+    pub fitted: f64,
 }
 
-/// Trace path of convex `ring` (any winding, K >= 1) at radius `trace`.
-/// `trace` clamps at 0; a ring with no interior to offset into (K < 3, or
-/// K >= 3 with vanishing area) is its own path — region empty, spines the
-/// ring's skeleton, `trace` ignored. Mirrors the engine's existing K < 3
-/// rule: a point/segment has no inside to trace.
+/// The line a hull's pen strokes: the data ring with every point moved
+/// inward, in ring order, wound counter-clockwise.
+pub(super) type TracePath = Vec<PathPoint>;
+
+/// Trace path of convex `ring` (any winding, K >= 1) at radius `trace`: each
+/// ring point slid along its inward bisector by `trace`, stopping early where
+/// it reaches the middle of the shape or where its edge would fold.
+/// `trace` clamps at 0. A ring with no interior to slide into (K < 3, or
+/// K >= 3 with vanishing area) is its own path, every point fitting 0 —
+/// the engine's existing K < 3 rule: a point or a segment has no inside.
+/// Two passes: every point's slide is chosen on its own, then any point that
+/// dived past its neighbours is pulled back onto their chord. `fitted` is
+/// read off the final position, so the circle a point carries is the one that
+/// fits where it actually ended up.
 pub(super) fn trace_path(ring: &[[f64; 2]], trace: f64) -> TracePath {
+    build_path(ring, trace).0
+}
+
+/// `trace_path`'s own build, plus the chord-repair passes it took — the count
+/// the tests hold to its cap.
+fn build_path(ring: &[[f64; 2]], trace: f64) -> (TracePath, usize) {
     let trace = trace.max(0.0);
     let raw: Vec<DVec2> = ring.iter().map(|&[x, y]| DVec2::new(x, y)).collect();
     let eps = EPS_REL * extent(&raw);
     let pts = prepare_ring(raw, eps);
 
     if pts.len() < 3 || polygon_area(&pts).abs() <= eps * extent(&pts) {
-        return skeleton_path(&pts);
+        let path = pts
+            .into_iter()
+            .map(|p| PathPoint {
+                pos: to_arr(p),
+                fitted: 0.0,
+            })
+            .collect();
+        return (path, 0);
     }
 
     let edges = edge_lines(&pts);
-    TracePath {
-        region: offset_region(&pts, &edges, trace, eps),
-        spines: spines(&pts, &edges, trace, eps),
+    let mut slides: Vec<Slide> = (0..pts.len())
+        .map(|i| desired_slide(&pts, &edges, i, trace))
+        .collect();
+    let passes = repair_chords(&pts, &mut slides, eps);
+
+    let path = (0..pts.len())
+        .map(|i| {
+            let pos = slides[i].landing(pts[i]);
+            PathPoint {
+                pos: to_arr(pos),
+                fitted: fitted_size(&edges, pos),
+            }
+        })
+        .collect();
+    (path, passes)
+}
+
+/// How far a ring point travels, and which way.
+#[derive(Clone, Copy)]
+struct Slide {
+    dir: DVec2,
+    distance: f64,
+}
+
+impl Slide {
+    /// Where this slide puts ring point `p`.
+    fn landing(&self, p: DVec2) -> DVec2 {
+        p + self.dir * self.distance
     }
 }
 
@@ -48,17 +90,6 @@ pub(super) fn trace_path(ring: &[[f64; 2]], trace: f64) -> TracePath {
 struct EdgeLine {
     n: DVec2,
     c: f64,
-}
-
-/// One medial-axis edge: the stretch of edges `i` and `j`'s bisector where
-/// both are the ring's nearest edge. `leaf` marks an adjacent pair, whose
-/// stretch ends at their shared ring vertex — oriented so `a` is that vertex.
-struct MedialEdge {
-    a: DVec2,
-    b: DVec2,
-    clearance_a: f64,
-    clearance_b: f64,
-    leaf: bool,
 }
 
 /// Each edge of counter-clockwise `pts` as its inward half-plane: rotating an
@@ -75,207 +106,92 @@ fn edge_lines(pts: &[DVec2]) -> Vec<EdgeLine> {
         .collect()
 }
 
-/// Points at clearance >= `trace` from every edge line: the ring successively
-/// clipped by each inward half-plane pushed in by `trace`. Empty once the
-/// shape is thinner than 2x trace anywhere — a collapsed region degenerates
-/// to a sliver or a point, and neither is returned as a polygon.
-fn offset_region(pts: &[DVec2], edges: &[EdgeLine], trace: f64, eps: f64) -> Vec<[f64; 2]> {
-    if trace <= 0.0 {
-        return pts.iter().copied().map(to_arr).collect();
-    }
-    let mut poly = pts.to_vec();
-    for edge in edges {
-        if poly.is_empty() {
-            break;
-        }
-        poly = clip_half_plane(&poly, edge.n, edge.c + trace);
-    }
-    dedup_ring(&mut poly, eps);
-    if poly.len() < 3 || polygon_area(&poly).abs() <= eps * extent(&poly) {
-        return Vec::new();
-    }
-    poly.into_iter().map(to_arr).collect()
-}
+/// Ring point `i`'s own slide: along the bisector of its two edges, by
+/// `trace` or to the middle, whichever comes first.
+/// The middle is where a wall other than its own two becomes as near: its own
+/// walls fall behind at `sin_half` per unit travelled and edge `l` at
+/// `n_l . bisector`, so the two meet after `gap_l / (sin_half - n_l .
+/// bisector)`, and only ever ahead of the point where that closing rate is
+/// positive.
+/// A zero-width spike (its two edges facing exactly opposite) has no bisector
+/// to travel: the point stays put.
+fn desired_slide(pts: &[DVec2], edges: &[EdgeLine], i: usize, trace: f64) -> Slide {
+    let k = pts.len();
+    let prev = (i + k - 1) % k;
+    let p = pts[i];
+    let bisector = (edges[prev].n + edges[i].n).normalize_or_zero();
+    let sin_half = edges[i].n.dot(bisector);
 
-/// One offset step: Sutherland-Hodgman clip of convex `poly` against the
-/// half-plane `{p : n . p >= c}`. Keeps in-half vertices, inserting an
-/// intersection point at each in/out crossing.
-fn clip_half_plane(poly: &[DVec2], n: DVec2, c: f64) -> Vec<DVec2> {
-    let len = poly.len();
-    let mut out = Vec::with_capacity(len + 1);
-    for i in 0..len {
-        let curr = poly[i];
-        let prev = poly[(i + len - 1) % len];
-        let (curr_side, prev_side) = (n.dot(curr) - c, n.dot(prev) - c);
-        if (prev_side >= 0.0) != (curr_side >= 0.0) {
-            out.push(prev + (curr - prev) * (prev_side / (prev_side - curr_side)));
-        }
-        if curr_side >= 0.0 {
-            out.push(curr);
-        }
-    }
-    out
-}
-
-/// The medial edges' stretches at clearance below `trace`, with every leaf
-/// branch started `trace` along itself from its ring vertex — the point a
-/// `trace`-wide pen still reaches that vertex from.
-/// Floor: a leaf shorter than `trace` collapses onto its junction rather than
-/// past it, so the crown around the deepest interior locus always survives
-/// and the spine list is never empty for K >= 3 and `trace > 0`.
-fn spines(pts: &[DVec2], edges: &[EdgeLine], trace: f64, eps: f64) -> Vec<([f64; 2], [f64; 2])> {
-    if trace <= 0.0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for edge in medial_edges(pts, edges, eps) {
-        let (ca, cb) = (edge.clearance_a, edge.clearance_b);
-        if ca >= trace && cb >= trace {
+    let mut distance = trace;
+    for (l, edge) in edges.iter().enumerate() {
+        if l == i || l == prev {
             continue;
         }
-        // Clearance runs linearly along a medial edge (one ring edge stays
-        // nearest all along it), so the below-trace stretch is one interval.
-        let (t0, t1) = if cb >= trace {
-            (0.0, (trace - ca) / (cb - ca))
-        } else if ca >= trace {
-            ((trace - ca) / (cb - ca), 1.0)
-        } else {
-            (0.0, 1.0)
-        };
-
-        let full = edge.b - edge.a;
-        let len = full.length();
-        let t0 = if edge.leaf && len > 0.0 {
-            (trace / len).min(t1)
-        } else {
-            t0
-        };
-
-        let (start, end) = (edge.a + full * t0, edge.a + full * t1);
-        if !edge.leaf && start.distance(end) <= eps {
-            continue;
+        let closing = sin_half - edge.n.dot(bisector);
+        if closing > EPS_REL {
+            distance = distance.min((edge.n.dot(p) - edge.c) / closing);
         }
-        out.push((to_arr(start), to_arr(end)));
     }
-    out
+
+    Slide {
+        dir: bisector,
+        distance: distance.max(0.0),
+    }
 }
 
-/// The convex ring's medial axis as one straight edge per pair of ring edges
-/// that share a stretch of it — for a convex polygon the medial axis is the
-/// angular-bisector tree, so no split events and no skeleton machinery are
-/// needed. Pair `(i, j)` contributes the piece of their bisector line cut
-/// down by `clearance_l >= clearance_i` for every other edge `l`, plus
-/// `clearance_i >= 0`, which is what stops an adjacent pair's leaf branch at
-/// their shared ring vertex. A pair sharing no stretch drops out as an empty
-/// interval.
-fn medial_edges(pts: &[DVec2], edges: &[EdgeLine], eps: f64) -> Vec<MedialEdge> {
-    let k = edges.len();
-    let centre = pts.iter().fold(DVec2::ZERO, |acc, &p| acc + p) / k as f64;
-    let mut out = Vec::new();
-
-    for i in 0..k {
-        for j in (i + 1)..k {
-            let (ni, ci) = (edges[i].n, edges[i].c);
-            // Bisector line { m . p = ci - cj }; parallel same-facing edges
-            // (collinear ring points) have no such line.
-            let m = ni - edges[j].n;
-            let m_len_sq = m.length_squared();
-            if m_len_sq <= EPS_REL * EPS_REL {
+/// Pulls back every point that landed inside the chord through its two
+/// neighbours, until none does; returns the passes that changed something.
+/// A point past that chord has turned its own corner inside out — the notch
+/// this repairs — so it slides back along its own bisector to sit exactly on
+/// the chord, the nearest position on its own line that its neighbours agree
+/// with.
+/// The loop settles: a pull only ever moves a point back outward, it only
+/// touches the chords its two neighbours read, and the ring's own points
+/// satisfy every chord (the ring is convex), so the slides descend
+/// monotonically to the deepest configuration every chord agrees on.
+fn repair_chords(pts: &[DVec2], slides: &mut [Slide], eps: f64) -> usize {
+    let k = pts.len();
+    for pass in 0..k {
+        let mut pulled = false;
+        for i in 0..k {
+            let (prev, next) = ((i + k - 1) % k, (i + 1) % k);
+            let (a, c) = (
+                slides[prev].landing(pts[prev]),
+                slides[next].landing(pts[next]),
+            );
+            let chord = c - a;
+            let length = chord.length();
+            if length <= 0.0 {
                 continue;
             }
-            // Anchored at the line's point nearest the ring centre, which
-            // keeps a near-parallel pair's arithmetic conditioned.
-            let p0 = centre + m * ((ci - edges[j].c - m.dot(centre)) / m_len_sq);
-            let dir = DVec2::new(-m.y, m.x) / m_len_sq.sqrt();
-
-            // Each constraint as `slope * s >= rhs` along p0 + s * dir.
-            let mut cons: Vec<(f64, f64)> = Vec::with_capacity(k);
-            cons.push((ni.dot(dir), ci - ni.dot(p0)));
-            for (l, edge) in edges.iter().enumerate() {
-                if l == i || l == j {
-                    continue;
-                }
-                let d = edge.n - ni;
-                cons.push((d.dot(dir), (edge.c - ci) - d.dot(p0)));
-            }
-
-            let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
-            let mut feasible = true;
-            for (slope, rhs) in cons {
-                if slope > EPS_REL {
-                    lo = lo.max(rhs / slope);
-                } else if slope < -EPS_REL {
-                    hi = hi.min(rhs / slope);
-                } else if rhs > eps {
-                    feasible = false;
-                    break;
-                }
-            }
-            if !feasible || !lo.is_finite() || !hi.is_finite() {
+            // Inward normal of the chord at this winding, so a positive
+            // reading is a point sunk past its own neighbours.
+            let inward = DVec2::new(-chord.y, chord.x) / length;
+            let sunk = inward.dot(slides[i].landing(pts[i]) - a);
+            let rate = inward.dot(slides[i].dir);
+            if sunk <= eps || rate <= EPS_REL {
                 continue;
             }
-            if lo > hi {
-                // Within tolerance the stretch is a single point (three or
-                // more edges concurrent there); beyond it there is none.
-                if lo - hi > eps {
-                    continue;
-                }
-                let mid = 0.5 * (lo + hi);
-                lo = mid;
-                hi = mid;
-            }
-
-            let (mut a, mut b) = (p0 + dir * lo, p0 + dir * hi);
-            let (mut ca, mut cb) = (ni.dot(a) - ci, ni.dot(b) - ci);
-            let leaf = j == i + 1 || (i == 0 && j == k - 1);
-            if leaf && ca > cb {
-                std::mem::swap(&mut a, &mut b);
-                std::mem::swap(&mut ca, &mut cb);
-            }
-            out.push(MedialEdge {
-                a,
-                b,
-                clearance_a: ca,
-                clearance_b: cb,
-                leaf,
-            });
+            slides[i].distance = (slides[i].distance - sunk / rate).max(0.0);
+            pulled = true;
+        }
+        if !pulled {
+            return pass;
         }
     }
-    out
+    debug_assert!(false, "chord repair ran past its {k}-pass cap");
+    k
 }
 
-/// The path for a ring with no interior to offset into: its own skeleton —
-/// a zero-length segment at a single point, else the segment between its two
-/// furthest-apart points.
-fn skeleton_path(pts: &[DVec2]) -> TracePath {
-    let spines = match pts.len() {
-        0 => Vec::new(),
-        1 => vec![(to_arr(pts[0]), to_arr(pts[0]))],
-        _ => {
-            let (a, b) = furthest_pair(pts);
-            vec![(to_arr(a), to_arr(b))]
-        }
-    };
-    TracePath {
-        region: Vec::new(),
-        spines,
-    }
-}
-
-/// The two points of `pts` furthest apart. `pts` must be non-empty.
-fn furthest_pair(pts: &[DVec2]) -> (DVec2, DVec2) {
-    let mut best = (pts[0], pts[0]);
-    let mut best_dist = 0.0;
-    for (i, &p) in pts.iter().enumerate() {
-        for &q in &pts[i + 1..] {
-            let dist = p.distance(q);
-            if dist > best_dist {
-                best_dist = dist;
-                best = (p, q);
-            }
-        }
-    }
-    best
+/// Distance from `p` to the nearest ring edge — the radius of the circle that
+/// fits there. Clamps at 0: a point on the ring, or a hair outside it through
+/// rounding, fits nothing.
+fn fitted_size(edges: &[EdgeLine], p: DVec2) -> f64 {
+    edges
+        .iter()
+        .map(|e| e.n.dot(p) - e.c)
+        .fold(f64::INFINITY, f64::min)
+        .max(0.0)
 }
 
 /// `pts` with consecutive duplicates dropped and wound counter-clockwise —
@@ -337,8 +253,7 @@ mod tests {
     /// A convex kite with an apex angle of `apex_deg` at the origin:
     /// `arm_len`-long edges out to the wing vertices, `base_bulge` further
     /// out to the opposite vertex on the +y axis of symmetry. Always convex
-    /// for `apex_deg` in `(0, 180)` and positive lengths; the sharp end is
-    /// where a leaf branch runs longest relative to the shape.
+    /// for `apex_deg` in `(0, 180)` and positive lengths.
     fn kite_ring(apex_deg: f64, arm_len: f64, base_bulge: f64) -> Vec<[f64; 2]> {
         let half = (apex_deg / 2.0).to_radians();
         let wing_y = arm_len * half.cos();
@@ -351,6 +266,16 @@ mod tests {
         ]
     }
 
+    /// A regular `k`-gon of circumradius `radius`, centred on the origin.
+    fn regular_ring(k: usize, radius: f64) -> Vec<[f64; 2]> {
+        (0..k)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * (i as f64 / k as f64);
+                [radius * angle.cos(), radius * angle.sin()]
+            })
+            .collect()
+    }
+
     fn square_ring(half_side: f64) -> Vec<[f64; 2]> {
         vec![
             [-half_side, -half_side],
@@ -360,41 +285,22 @@ mod tests {
         ]
     }
 
+    fn rectangle_ring(width: f64, height: f64) -> Vec<[f64; 2]> {
+        vec![[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]]
+    }
+
     fn pt(p: [f64; 2]) -> DVec2 {
         DVec2::new(p[0], p[1])
     }
 
-    /// Distance from `p` to segment `a`-`b`, written out here rather than
-    /// borrowed from the module under test.
-    fn point_segment_distance(p: DVec2, a: DVec2, b: DVec2) -> f64 {
-        let ab = b - a;
-        let len_sq = ab.dot(ab);
-        if len_sq <= 0.0 {
-            return p.distance(a);
-        }
-        let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
-        p.distance(a + ab * t)
-    }
-
-    /// Distance from `p` to the nearest path element: any spine segment or
-    /// any region-polygon edge.
-    fn distance_to_path(p: DVec2, path: &TracePath) -> f64 {
-        let mut best = f64::INFINITY;
-        for &(a, b) in &path.spines {
-            best = best.min(point_segment_distance(p, pt(a), pt(b)));
-        }
-        let n = path.region.len();
-        for i in 0..n {
-            let a = pt(path.region[i]);
-            let b = pt(path.region[(i + 1) % n]);
-            best = best.min(point_segment_distance(p, a, b));
-        }
-        best
+    /// The path point nearest `p`, if any lands within `tol`.
+    fn point_at(path: &TracePath, p: DVec2, tol: f64) -> Option<PathPoint> {
+        path.iter().copied().find(|q| pt(q.pos).distance(p) <= tol)
     }
 
     /// `ring`'s edges as `(start, end, unit inward normal)`, wound
-    /// counter-clockwise — the test's own geometry, so the round-trip
-    /// properties never lean on the module's normals.
+    /// counter-clockwise — the test's own geometry, so nothing here leans on
+    /// the module's normals.
     fn ccw_edges(ring: &[[f64; 2]]) -> Vec<(DVec2, DVec2, DVec2)> {
         let mut pts: Vec<DVec2> = ring.iter().copied().map(pt).collect();
         let n = pts.len();
@@ -416,227 +322,187 @@ mod tests {
             .collect()
     }
 
-    /// Local half-thickness of the ring on edge `i` at `p`: how far the
-    /// inward normal ray from `p` keeps edge `i` as its nearest before
-    /// another edge undercuts it — the radius of the inscribed circle
-    /// touching edge `i` there. Affine in `p` per rival edge, so it is
-    /// concave along the edge.
-    fn half_thickness(edges: &[(DVec2, DVec2, DVec2)], i: usize, p: DVec2) -> f64 {
-        let n = edges[i].2;
-        edges
-            .iter()
-            .enumerate()
-            .filter(|&(l, _)| l != i)
-            .filter_map(|(_, &(a, _, rival))| {
-                let closing = 1.0 - rival.dot(n);
-                (closing > 1e-12).then(|| rival.dot(p - a) / closing)
+    /// How far `p` sits outside convex `ring`; 0 or less inside it. The
+    /// test's own geometry, so nothing here leans on the module's normals.
+    fn outside_ring(p: DVec2, ring: &[[f64; 2]]) -> f64 {
+        let mut pts: Vec<DVec2> = ring.iter().copied().map(pt).collect();
+        let n = pts.len();
+        let area: f64 = (0..n)
+            .map(|i| {
+                let (a, b) = (pts[i], pts[(i + 1) % n]);
+                a.x * b.y - b.x * a.y
             })
-            .fold(f64::INFINITY, f64::min)
-    }
-
-    /// Whether `poly` contains a vertex within `tol` of `p`.
-    fn has_vertex(poly: &[[f64; 2]], p: DVec2, tol: f64) -> bool {
-        poly.iter().any(|&q| pt(q).distance(p) <= tol)
-    }
-
-    /// The spine whose start or end lands within `tol` of `p`, if any.
-    fn spine_touching(path: &TracePath, p: DVec2, tol: f64) -> Option<(DVec2, DVec2)> {
-        path.spines.iter().find_map(|&(a, b)| {
-            if pt(a).distance(p) <= tol {
-                Some((pt(a), pt(b)))
-            } else if pt(b).distance(p) <= tol {
-                Some((pt(b), pt(a)))
-            } else {
-                None
-            }
-        })
-    }
-
-    #[test]
-    fn zero_trace_keeps_the_ring_as_the_region_with_no_spines() {
-        let ring = square_ring(5.0);
-        let path = trace_path(&ring, 0.0);
-
-        assert!(path.spines.is_empty(), "trace 0 collapses nothing");
-        assert_eq!(path.region.len(), 4);
-        for &v in &ring {
-            assert!(has_vertex(&path.region, pt(v), 1e-12), "missing {v:?}");
+            .sum();
+        if area < 0.0 {
+            pts.reverse();
         }
+        (0..n)
+            .map(|i| {
+                let (a, b) = (pts[i], pts[(i + 1) % n]);
+                let dir = (b - a).normalize();
+                DVec2::new(dir.y, -dir.x).dot(p - a)
+            })
+            .fold(f64::NEG_INFINITY, f64::max)
     }
 
-    #[test]
-    fn square_inside_the_pen_insets_the_region_and_spurs_each_corner() {
-        // 10x10 square, inradius 5, pen 2: the region is the 6x6 inset
-        // square and each corner keeps one diagonal spine.
-        let ring = square_ring(5.0);
-        let trace = 2.0;
-        let path = trace_path(&ring, trace);
-
-        assert_eq!(path.region.len(), 4);
-        for &[sx, sy] in &[[1.0, 1.0], [1.0, -1.0], [-1.0, 1.0], [-1.0, -1.0]] {
-            assert!(
-                has_vertex(&path.region, DVec2::new(3.0 * sx, 3.0 * sy), 1e-9),
-                "inset corner {sx},{sy} missing"
-            );
-        }
-
-        assert_eq!(path.spines.len(), 4, "one spine per corner");
-        for &v in &ring {
-            // Independent geometry: the corner's inward diagonal points at
-            // the centre (the origin), the region corner sits at 3/5 of the
-            // way out, and the pen reaches exactly `trace` along it.
-            let corner = pt(v);
-            let inward = (-corner).normalize();
-            let outer = corner + inward * trace;
-            let (start, end) = spine_touching(&path, outer, 1e-9)
-                .unwrap_or_else(|| panic!("no spine starting {trace} from {v:?}"));
-            assert!((start.distance(corner) - trace).abs() < 1e-9);
-            assert!(
-                end.distance(corner * 0.6) < 1e-9,
-                "inner end must be the region corner, got {end:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn square_thinner_than_the_pen_drops_the_region_and_keeps_the_crown() {
-        // Pen 6 past the inradius 5 but inside the 5*sqrt(2) half-diagonal:
-        // no region survives, every leaf still starts `trace` from its
-        // corner and runs to the centre.
-        let ring = square_ring(5.0);
-        let trace = 6.0;
-        let path = trace_path(&ring, trace);
-
-        assert!(
-            path.region.is_empty(),
-            "trace past the inradius has no region"
-        );
-        assert_eq!(path.spines.len(), 4);
-        for &v in &ring {
-            let corner = pt(v);
-            let outer = corner + (-corner).normalize() * trace;
-            let (start, end) = spine_touching(&path, outer, 1e-9)
-                .unwrap_or_else(|| panic!("no spine starting {trace} from {v:?}"));
-            assert!((start.distance(corner) - trace).abs() < 1e-9);
-            assert!(end.length() < 1e-9, "inner end must be the centre: {end:?}");
-        }
-    }
-
-    #[test]
-    fn square_pen_past_the_half_diagonal_floors_the_spines_at_the_junction() {
-        // Pen 20 exceeds the 5*sqrt(2) corner-to-centre branch length: every
-        // leaf floors on the junction instead of clipping past it, so the
-        // path degrades to a blob at the centre rather than to nothing.
-        let path = trace_path(&square_ring(5.0), 20.0);
-
-        assert!(path.region.is_empty());
-        assert!(!path.spines.is_empty(), "the medial core must survive");
-        for &(a, b) in &path.spines {
-            assert!(
-                pt(a).length() < 1e-9 && pt(b).length() < 1e-9,
-                "{a:?} {b:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn sharp_kite_apex_spine_starts_exactly_trace_along_the_axis() {
-        const APEX_DEG: f64 = 20.0;
-        const ARM: f64 = 10.0;
-        const BULGE: f64 = 2.0;
-        let ring = kite_ring(APEX_DEG, ARM, BULGE);
-        let trace = 1.0;
-
-        // Independent geometry on the axis of symmetry (x = 0): the arm
-        // edges lie at `half` to it, so clearance there grows at sin(half);
-        // the base edges' clearance falls off from the base vertex at
-        // wing_x / base-edge length. The apex branch runs until they meet.
-        let half = (APEX_DEG / 2.0).to_radians();
-        let wing = DVec2::new(ARM * half.sin(), ARM * half.cos());
-        let base_y = wing.y + BULGE;
-        let base_rate = wing.x / DVec2::new(-wing.x, BULGE).length();
-        let junction_y = base_rate * base_y / (half.sin() + base_rate);
-        let inradius = junction_y * half.sin();
-        assert!(trace < inradius, "the pen must fit: inradius {inradius}");
-
-        let path = trace_path(&ring, trace);
-        assert!(
-            !path.region.is_empty(),
-            "the pen fits, so a region survives"
-        );
-
-        let apex = DVec2::ZERO;
-        let pull_point = apex + DVec2::Y * trace;
-        let (start, end) = spine_touching(&path, pull_point, 1e-9)
-            .expect("the apex must keep a spine clipped `trace` along the axis");
-        assert!((start.distance(apex) - trace).abs() < 1e-9);
-        assert!(
-            start.x.abs() < 1e-9 && end.x.abs() < 1e-9,
-            "spine off the axis"
-        );
-        // Its far end is where clearance first reaches `trace`.
-        assert!((end.y - trace / half.sin()).abs() < 1e-9, "far end {end:?}");
-    }
-
-    #[test]
-    fn thin_kite_wider_than_the_pen_keeps_the_axis_spine_clipped_at_both_ends() {
-        const APEX_DEG: f64 = 20.0;
-        const ARM: f64 = 10.0;
-        const BULGE: f64 = 2.0;
-        let ring = kite_ring(APEX_DEG, ARM, BULGE);
-        let trace = 2.0;
-
-        let half = (APEX_DEG / 2.0).to_radians();
-        let wing = DVec2::new(ARM * half.sin(), ARM * half.cos());
-        let base_y = wing.y + BULGE;
-        let base_rate = wing.x / DVec2::new(-wing.x, BULGE).length();
-        let junction_y = base_rate * base_y / (half.sin() + base_rate);
-        let inradius = junction_y * half.sin();
-        assert!(
-            trace > inradius,
-            "the pen must not fit: inradius {inradius}"
-        );
-
-        let path = trace_path(&ring, trace);
-        assert!(path.region.is_empty());
-        assert!(!path.spines.is_empty());
-
-        // Both axis leaves survive, each starting `trace` from its own
-        // vertex and running to the shared junction.
-        let junction = DVec2::new(0.0, junction_y);
-        for vertex in [DVec2::ZERO, DVec2::new(0.0, base_y)] {
-            let toward = (junction - vertex).normalize();
-            let (start, end) = spine_touching(&path, vertex + toward * trace, 1e-9)
-                .unwrap_or_else(|| panic!("no axis spine off {vertex:?}"));
-            assert!((start.distance(vertex) - trace).abs() < 1e-9);
-            assert!(start.x.abs() < 1e-9 && end.x.abs() < 1e-9);
-            assert!(end.distance(junction) < 1e-9, "far end {end:?}");
-        }
-    }
-
-    #[test]
-    fn every_ring_vertex_lands_within_the_pen_of_the_path() {
-        let rings: Vec<Vec<[f64; 2]>> = vec![
-            vec![[3.0, -1.0]],
-            vec![[0.0, 0.0], [7.0, 2.0]],
+    /// The module's sweep shapes: convex, K >= 3, spanning a triangle, a
+    /// square, a long rectangle and kites from blunt to needle-sharp.
+    fn sweep_rings() -> Vec<Vec<[f64; 2]>> {
+        vec![
             vec![[0.0, 0.0], [6.0, 0.0], [2.0, 4.0]],
             square_ring(5.0),
-            vec![[0.0, 0.0], [30.0, 0.0], [30.0, 4.0], [0.0, 4.0]],
+            rectangle_ring(30.0, 4.0),
             kite_ring(20.0, 10.0, 2.0),
             kite_ring(120.0, 6.0, 9.0),
             kite_ring(8.0, 40.0, 1.0),
+            regular_ring(6, 10.0),
+            regular_ring(24, 5.0),
             // Reversed winding of the same kite: the path must not care.
             kite_ring(20.0, 10.0, 2.0).into_iter().rev().collect(),
-        ];
+        ]
+    }
 
-        for ring in &rings {
+    #[test]
+    fn zero_trace_leaves_the_ring_where_it_is_fitting_nothing() {
+        let ring = square_ring(5.0);
+        let path = trace_path(&ring, 0.0);
+
+        assert_eq!(path.len(), 4);
+        for &v in &ring {
+            let point = point_at(&path, pt(v), 1e-12).expect("ring point moved");
+            assert_eq!(point.fitted, 0.0, "a point on the wall fits nothing");
+        }
+    }
+
+    #[test]
+    fn a_square_travels_the_full_trace_along_each_bisector() {
+        // 10x10 square, trace 2: the middle sits 5*sqrt(2) ~ 7.07 along every
+        // corner's bisector, so each point takes the full 2 and lands at
+        // (5 - 2*sin(45deg), ...) = 5 - sqrt(2) on both axes, fitting
+        // 2 * sin(45deg) = sqrt(2) — its own two walls' distance there.
+        let trace = 2.0;
+        let path = trace_path(&square_ring(5.0), trace);
+        let want_pos = 5.0 - std::f64::consts::SQRT_2;
+        let want_fit = trace * (std::f64::consts::PI / 4.0).sin();
+
+        assert_eq!(path.len(), 4);
+        for point in &path {
+            let [x, y] = point.pos;
+            assert!(
+                (x.abs() - want_pos).abs() < 1e-12 && (y.abs() - want_pos).abs() < 1e-12,
+                "moved point {:?}, want +/-{want_pos} on both axes",
+                point.pos
+            );
+            assert!(
+                (point.fitted - want_fit).abs() < 1e-12,
+                "fitted {}, want {want_fit}",
+                point.fitted
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_rectangles_points_stop_on_the_middle() {
+        // 30x4 rectangle, trace 3: each corner's bisector meets the long
+        // edges' own ridge after 2*sqrt(2) ~ 2.83, short of the trace, so
+        // every point stops there — at (2, 2) from its corner, fitting the
+        // rectangle's half-height 2. Both ends collapse to one point each,
+        // flattening the polygon onto the ridge.
+        let path = trace_path(&rectangle_ring(30.0, 4.0), 3.0);
+
+        assert_eq!(path.len(), 4);
+        for point in &path {
+            assert!(
+                (point.fitted - 2.0).abs() < 1e-12,
+                "fitted {}, want the half-height 2",
+                point.fitted
+            );
+            assert!(
+                (point.pos[1] - 2.0).abs() < 1e-12,
+                "off the ridge: {point:?}"
+            );
+        }
+        for x in [2.0, 28.0] {
+            assert_eq!(
+                path.iter().filter(|p| (p.pos[0] - x).abs() < 1e-12).count(),
+                2,
+                "both points of the {x} end land together"
+            );
+        }
+    }
+
+    #[test]
+    fn a_regular_hexagon_stays_a_hexagon_inside_itself() {
+        // Circumradius 10, trace 2: every bisector runs at the centre, well
+        // short of the middle, so the moved polygon is the concentric
+        // hexagon of circumradius 8, fitting 2 * sin(60deg) = sqrt(3).
+        let path = trace_path(&regular_ring(6, 10.0), 2.0);
+        let want_fit = 2.0 * (std::f64::consts::PI / 3.0).sin();
+
+        assert_eq!(path.len(), 6);
+        for point in &path {
+            assert!(
+                (pt(point.pos).length() - 8.0).abs() < 1e-12,
+                "moved point {:?} off the circumradius 8",
+                point.pos
+            );
+            assert!((point.fitted - want_fit).abs() < 1e-12, "{point:?}");
+        }
+    }
+
+    #[test]
+    fn a_thin_kite_squashes_onto_its_axis_in_order() {
+        // 20-degree kite, trace 4 past its ~1.63 inradius: the wings and the
+        // base run out of shape first and stop on the axis of symmetry, while
+        // the apex spends its whole trace running up the axis it already sits
+        // on. The polygon flattens to a spine, still in ring order — apex
+        // end, out, base end, back.
+        let trace = 4.0;
+        let ring = kite_ring(20.0, 10.0, 2.0);
+        let path = trace_path(&ring, trace);
+
+        assert_eq!(path.len(), 4);
+        for point in &path {
+            assert!(point.pos[0].abs() < 1e-9, "off the axis: {point:?}");
+            assert!(point.fitted > 0.0, "a squashed point still fits: {point:?}");
+        }
+        assert!(
+            (path[0].fitted - trace * (10f64).to_radians().sin()).abs() < 1e-12,
+            "the apex fits what a full trace up a 20-degree wedge affords"
+        );
+        let ys: Vec<f64> = path.iter().map(|p| p.pos[1]).collect();
+        assert!(ys[0] < ys[1] && ys[1] <= ys[2], "out of order: {ys:?}");
+        assert!(ys[2] >= ys[3] && ys[3] > ys[0], "out of order: {ys:?}");
+        // Ring order kept: the two wings, symmetric about the axis, are the
+        // pair that meet in the middle rather than crossing over each other.
+        assert!((ys[1] - ys[3]).abs() < 1e-9, "the wings must meet: {ys:?}");
+    }
+
+    #[test]
+    fn every_moved_point_fits_inside_the_ring_by_no_more_than_the_trace() {
+        // The separation guarantee's own ground: a point's fitted size is
+        // the circle that fits at it, so the ink around it (at or below that
+        // size) can never leave the ring. It never exceeds the trace either,
+        // since a point travels at most `trace` and never gains more distance
+        // from its own walls than it travels.
+        for ring in sweep_rings() {
             for &trace in &[0.0, 0.25, 1.0, 3.0, 7.5, 25.0] {
-                let path = trace_path(ring, trace);
-                for &v in ring {
-                    let dist = distance_to_path(pt(v), &path);
+                let path = trace_path(&ring, trace);
+                assert!(!path.is_empty(), "ring {ring:?} traced to nothing");
+                for point in &path {
+                    let p = pt(point.pos);
                     assert!(
-                        dist <= trace + 1e-9,
-                        "vertex {v:?} at {dist} from the path, pen {trace}, ring {ring:?}"
+                        outside_ring(p, &ring) <= 1e-9,
+                        "moved point {point:?} left ring {ring:?}"
+                    );
+                    assert!(
+                        point.fitted <= trace + 1e-9,
+                        "fitted {} past the trace {trace}, ring {ring:?}",
+                        point.fitted
+                    );
+                    assert!(
+                        outside_ring(p, &ring) + point.fitted <= 1e-9,
+                        "the fitted circle at {point:?} leaves ring {ring:?}"
                     );
                 }
             }
@@ -644,122 +510,197 @@ mod tests {
     }
 
     #[test]
-    fn point_and_segment_rings_are_their_own_path_whatever_the_pen() {
+    fn a_point_or_segment_ring_is_its_own_path() {
         let point = trace_path(&[[2.0, 3.0]], 4.0);
-        assert!(point.region.is_empty());
-        assert_eq!(point.spines, vec![([2.0, 3.0], [2.0, 3.0])]);
+        assert_eq!(
+            point,
+            vec![PathPoint {
+                pos: [2.0, 3.0],
+                fitted: 0.0,
+            }]
+        );
 
         let segment = trace_path(&[[0.0, 0.0], [8.0, 6.0]], 100.0);
-        assert!(segment.region.is_empty());
-        assert_eq!(segment.spines.len(), 1);
-        let (a, b) = segment.spines[0];
-        assert!((pt(a).distance(pt(b)) - 10.0).abs() < 1e-9);
+        assert_eq!(segment.len(), 2);
+        assert!(segment.iter().all(|p| p.fitted == 0.0), "no inside to fit");
+        assert!((pt(segment[0].pos).distance(pt(segment[1].pos)) - 10.0).abs() < 1e-9);
+    }
+
+    /// The demo's MIXED shape: a long 10-degree kite whose base bulges by
+    /// almost nothing, so its top corner is blunt and its two base edges are
+    /// short — the corner a generous pen sinks past its own neighbours.
+    fn mixed_ring() -> Vec<[f64; 2]> {
+        kite_ring(10.0, 150.0, 2.3)
+    }
+
+    /// The demo's LOBE shape: the convex hull of a body circle and a tip well
+    /// outside it.
+    fn lobe_ring(body: f64, reach: f64, body_points: usize) -> Vec<[f64; 2]> {
+        let spike = std::f64::consts::FRAC_PI_2;
+        let half_gap = (body / reach).acos();
+        let (t1, t2) = (spike - half_gap, spike + half_gap);
+        let span = (t1 + std::f64::consts::TAU) - t2;
+
+        let mut ring = vec![[body * t2.cos(), body * t2.sin()]];
+        for i in 1..body_points {
+            let angle = t2 + span * (i as f64) / (body_points as f64);
+            ring.push([body * angle.cos(), body * angle.sin()]);
+        }
+        ring.push([body * t1.cos(), body * t1.sin()]);
+        ring.push([reach * spike.cos(), reach * spike.sin()]);
+        ring
+    }
+
+    /// The demo's Fits row: MIXED, LOBE, HEXAGON, SLIVER.
+    fn fits_rings() -> Vec<Vec<[f64; 2]>> {
+        vec![
+            mixed_ring(),
+            lobe_ring(60.0, 250.0, 6),
+            regular_ring(6, 80.0),
+            kite_ring(8.0, 100.0, 15.0),
+        ]
+    }
+
+    /// How far the point `i` of `path` sits inside the chord through its two
+    /// neighbours — positive is sunk past them, the notch the repair loop
+    /// exists to undo. Scaled to a length, so the tolerance is one too.
+    fn sunk_past_neighbours(path: &TracePath, i: usize) -> f64 {
+        let n = path.len();
+        let (a, q, c) = (
+            pt(path[(i + n - 1) % n].pos),
+            pt(path[i].pos),
+            pt(path[(i + 1) % n].pos),
+        );
+        let chord = c - a;
+        let length = chord.length();
+        if length <= 0.0 {
+            return 0.0;
+        }
+        DVec2::new(-chord.y, chord.x).dot(q - a) / length
+    }
+
+    /// How far `q` lies to the left of the directed line `a`-`b`; negative to
+    /// its right.
+    fn left_of(a: DVec2, b: DVec2, q: DVec2) -> f64 {
+        (b - a).perp_dot(q - a)
+    }
+
+    /// Fixed-seed pseudo-random convex rings: a scatter of points from a
+    /// linear congruential generator, reduced to its convex hull (monotone
+    /// chain), written out here rather than borrowed from the module.
+    fn random_convex_ring(seed: u64, count: usize, span: f64) -> Vec<[f64; 2]> {
+        let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as f64 / (1u64 << 31) as f64) * span - 0.5 * span
+        };
+        let mut pts: Vec<DVec2> = (0..count).map(|_| DVec2::new(next(), next())).collect();
+        pts.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+
+        let mut hull: Vec<DVec2> = Vec::new();
+        for pass in 0..2 {
+            let start = hull.len();
+            let ordered: Vec<DVec2> = if pass == 0 {
+                pts.clone()
+            } else {
+                pts.iter().rev().copied().collect()
+            };
+            for p in ordered {
+                while hull.len() >= start + 2
+                    && left_of(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0
+                {
+                    hull.pop();
+                }
+                hull.push(p);
+            }
+            hull.pop();
+        }
+        hull.into_iter().map(to_arr).collect()
     }
 
     #[test]
-    fn tracing_the_path_back_outward_recreates_the_wall_where_the_shape_affords_it() {
-        // An edge sample sits exactly `trace` from the path once the shape
-        // affords the full depth all along the stretch that could reach it:
-        // any path point nearer than `trace` has its foot on this edge's
-        // line within `trace` of the sample, at a half-thickness below
-        // `trace`. Half-thickness is concave along an edge, so testing the
-        // stretch's two ends and the sample bounds the whole of it.
-        const TOL: f64 = 1e-9;
-        const FRACTIONS: [f64; 3] = [0.25, 0.5, 0.75];
-        let rings: Vec<Vec<[f64; 2]>> = vec![
-            vec![[0.0, 0.0], [6.0, 0.0], [2.0, 4.0]],
-            square_ring(5.0),
-            vec![[0.0, 0.0], [30.0, 0.0], [30.0, 4.0], [0.0, 4.0]],
-            kite_ring(20.0, 10.0, 2.0),
-            kite_ring(120.0, 6.0, 9.0),
-        ];
+    fn the_blunt_top_corner_lands_on_its_neighbours_chord() {
+        // MIXED at a 13 trace: the top corner is blunt and its two base edges
+        // short, so its own slide sinks it 2.12 past the line between its
+        // neighbours — the on-screen notch. The repair pulls it back up its
+        // bisector until it sits on that line, in one pass.
+        let ring = mixed_ring();
+        let (path, passes) = build_path(&ring, 13.0);
+        assert_eq!(path.len(), 4);
+        assert_eq!(passes, 1, "one pull settles this shape");
 
-        let mut checked = 0usize;
+        let sunk = sunk_past_neighbours(&path, 2);
+        assert!(
+            sunk.abs() < 1e-9,
+            "the top corner sits {sunk} off the chord"
+        );
+        let wings = (pt(path[1].pos), pt(path[3].pos));
+        assert!(
+            (pt(path[2].pos).y - wings.0.y).abs() < 1e-9,
+            "the chord here is level, so the corner lands level with it"
+        );
+        assert!((wings.0.y - wings.1.y).abs() < 1e-9, "the wings stay level");
+    }
+
+    #[test]
+    fn no_point_ever_sinks_past_its_neighbours() {
+        // The repair's own invariant, over the demo's own shapes and a spread
+        // of random convex rings: no point of a finished path sits inside the
+        // chord through its two neighbours, and the loop always settles well
+        // inside its pass cap.
+        const SPAN: f64 = 100.0;
+        let mut rings = fits_rings();
+        rings.extend([1u64, 7, 42, 1234, 99999].map(|seed| random_convex_ring(seed, 24, SPAN)));
+
         for ring in &rings {
-            let edges = ccw_edges(ring);
-            for &trace in &[0.5, 1.5, 3.0] {
-                let path = trace_path(ring, trace);
-                for (i, &(a, b, _)) in edges.iter().enumerate() {
-                    let along = (b - a).normalize();
-                    for &f in &FRACTIONS {
-                        let p = a + (b - a) * f;
-                        let affords = [-trace, 0.0, trace]
-                            .iter()
-                            .all(|&s| half_thickness(&edges, i, p + along * s) >= trace - TOL);
-                        if !affords {
-                            continue;
-                        }
-                        let dist = distance_to_path(p, &path);
-                        assert!(
-                            (dist - trace).abs() <= TOL,
-                            "edge {i} at {f} of ring {ring:?}, pen {trace}: {dist} from the path"
-                        );
-                        checked += 1;
-                    }
+            for &trace in &[0.0, 0.5, 3.0, 13.0, 40.0, 200.0] {
+                let (path, passes) = build_path(ring, trace);
+                let cap = path.len();
+                assert!(
+                    passes < cap,
+                    "ring {ring:?} trace {trace}: {passes} passes, cap {cap}"
+                );
+                let eps = 1e-9 * extent(&ring.iter().copied().map(pt).collect::<Vec<_>>());
+                for i in 0..path.len() {
+                    let sunk = sunk_past_neighbours(&path, i);
+                    assert!(
+                        sunk <= eps,
+                        "ring {ring:?} trace {trace}: point {i} sits {sunk} inside its chord"
+                    );
                 }
             }
         }
-        // 61 of the sweep's 171 samples afford the full depth; the rest sit
-        // in a collapsed or corner-clipped stretch.
-        assert!(checked >= 40, "only {checked} afforded samples reached");
     }
 
     #[test]
-    fn collapsed_stretches_land_inside_the_wall_at_the_local_half_thickness() {
-        const TOL: f64 = 1e-9;
-        const FRACTIONS: [f64; 3] = [0.25, 0.5, 0.75];
+    fn a_repaired_point_fits_the_circle_at_where_it_actually_landed() {
+        // The repair moves the point, so the circle it carries has to be
+        // measured after the move: recompute the wall distance here from the
+        // ring's own edges and the final position.
+        let ring = mixed_ring();
+        let path = trace_path(&ring, 13.0);
+        let edges = ccw_edges(&ring);
 
-        // 30x4 rectangle under pens past its half-height: no region survives,
-        // so a long-edge sample's nearest path element is the middle-line
-        // ridge, exactly its own half-height away — inside the wall, not on
-        // it. The short edges are left out: their samples sit inside the
-        // corners' clipped leaves, which is the other test's exclusion.
-        let rect = vec![[0.0, 0.0], [30.0, 0.0], [30.0, 4.0], [0.0, 4.0]];
-        let long_edges = [
-            (DVec2::new(0.0, 0.0), DVec2::new(30.0, 0.0)),
-            (DVec2::new(30.0, 4.0), DVec2::new(0.0, 4.0)),
-        ];
-        for &trace in &[3.0, 5.0] {
-            let path = trace_path(&rect, trace);
+        for point in &path {
+            let p = pt(point.pos);
+            let want = edges
+                .iter()
+                .map(|&(a, _, inward)| inward.dot(p - a))
+                .fold(f64::INFINITY, f64::min);
             assert!(
-                path.region.is_empty(),
-                "pen {trace} is past the half-height"
+                (point.fitted - want).abs() < 1e-9,
+                "{point:?} fits {} at where it landed",
+                want
             );
-            for &(a, b) in &long_edges {
-                for &f in &FRACTIONS {
-                    let p = a + (b - a) * f;
-                    let dist = distance_to_path(p, &path);
-                    assert!(
-                        (dist - 2.0).abs() <= TOL,
-                        "long edge at {f}, pen {trace}: {dist} from the path"
-                    );
-                    assert!(dist < trace - TOL, "the return trip must fall short");
-                }
-            }
-        }
-
-        // Thin kite under a pen past its ~1.63 inradius: every edge sample
-        // lands short of the pen too, so the stroked outline sits inside the
-        // data ring's wall all the way round.
-        let kite = kite_ring(20.0, 10.0, 2.0);
-        let trace = 2.0;
-        let path = trace_path(&kite, trace);
-        assert!(path.region.is_empty());
-        for &(a, b, _) in &ccw_edges(&kite) {
-            for &f in &FRACTIONS {
-                let p = a + (b - a) * f;
-                let dist = distance_to_path(p, &path);
-                assert!(
-                    dist < trace - TOL,
-                    "kite sample {p:?} at {dist}, pen {trace}"
-                );
-            }
         }
     }
 
     #[test]
     fn near_degenerate_rings_return_a_finite_path() {
         let rings: Vec<Vec<[f64; 2]>> = vec![
+            Vec::new(),
             // Collinear to within f64 noise: no interior at all.
             vec![[0.0, 0.0], [10.0, 1e-15], [20.0, 0.0]],
             // Duplicated points around a real triangle.
@@ -773,22 +714,20 @@ mod tests {
             ],
             // A sliver still thick enough to keep an interior.
             vec![[0.0, 0.0], [10.0, 0.0], [10.0, 1e-4], [0.0, 1e-4]],
+            // A spike doubling back on itself: no bisector to travel along.
+            vec![[0.0, 0.0], [10.0, 0.0], [0.0, 0.0], [-10.0, 0.0]],
         ];
 
         for ring in &rings {
             for &trace in &[0.0, 1e-6, 0.5, 4.0] {
-                let path = trace_path(ring, trace);
-                for &[x, y] in &path.region {
-                    assert!(x.is_finite() && y.is_finite(), "region {ring:?}");
-                }
-                for &(a, b) in &path.spines {
+                for point in trace_path(ring, trace) {
                     assert!(
-                        a.iter().chain(b.iter()).all(|v| v.is_finite()),
-                        "spine {ring:?}"
+                        point.pos[0].is_finite()
+                            && point.pos[1].is_finite()
+                            && point.fitted.is_finite()
+                            && point.fitted >= 0.0,
+                        "ring {ring:?} trace {trace}: {point:?}"
                     );
-                }
-                for &v in ring {
-                    assert!(distance_to_path(pt(v), &path) <= trace + 1e-6, "{ring:?}");
                 }
             }
         }

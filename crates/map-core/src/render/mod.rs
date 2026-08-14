@@ -36,6 +36,8 @@
 mod gpu_tile;
 mod hull_debug;
 mod hull_field;
+mod hull_fill;
+mod hull_outline;
 mod hull_path;
 mod hull_ramp;
 mod mesh;
@@ -71,6 +73,7 @@ use strength_field::PatinaMesh;
 use tile_cache::TileCache;
 
 pub use hull_field::{Hull, HullCapture, HullCaptureSummary, TraceSide};
+pub use hull_outline::StrokeFit;
 pub use hull_ramp::HullStyleEntry;
 pub use strength_field::PatinaCell;
 pub use tile_cache::Activity;
@@ -335,9 +338,20 @@ pub struct Engine {
     /// Current hull set's SDF-path GPU resources, `None` when empty
     /// (`set_hulls`).
     hull_set: Option<hull_field::HullSet>,
+    hull_fill_bgl: wgpu::BindGroupLayout,
+    hull_fill_pipeline: RenderPipeline,
+    /// Current hull set's piece-fill GPU resources, `None` when empty
+    /// (`set_hulls`). Placed against the same `hull_anchor` as `hull_set`.
+    hull_fill_set: Option<hull_fill::HullFillSet>,
+    /// Which fill draws the hulls: the new per-pixel piece fill, or the old
+    /// SDF pass (the default). Dev flag (`set_hull_new_fill`), never exposed
+    /// through FFI.
+    hull_new_fill: bool,
     /// Last `set_hulls` call's capture diagnostics, index-aligned with the
     /// hull list it was given. Empty for an empty set.
     hull_captures: Vec<HullCapture>,
+    /// Last `set_hulls` call's hull list, kept for `hulls()`.
+    hulls: Vec<Hull>,
 
     hull_debug_pipeline: RenderPipeline,
     /// Current hull set's dev debug-outline geometry (vertex buffer, vertex
@@ -347,6 +361,15 @@ pub struct Engine {
     /// Hull debug-outline overlay toggle, off by default — dev diagnostic
     /// (`set_hull_debug_outlines`), never exposed through FFI.
     hull_debug_enabled: bool,
+    /// Fit the pen follows along the moved polygon — the new fill's and the
+    /// debug outline's alike (`set_hull_fit`). Dev dial, never exposed
+    /// through FFI.
+    hull_fit: StrokeFit,
+    /// Draw multiplier on every hull's pen, 1.0 by default: the excess over
+    /// the pen rides flat on top of whatever the fit left (`set_hull_draw`).
+    /// Scene-wide, since `Hull` carries the pen and the trace but has no
+    /// third radius to hold this. Dev dial, never exposed through FFI.
+    hull_draw: f64,
     /// Hull style table, `Hull::style` indexes into this — the CPU-side
     /// source of truth `write_hull_ramp_texture` bakes
     /// (`hull_ramp::bake_ramp`) and uploads to `hull_styles_texture`, which
@@ -426,6 +449,8 @@ struct Pipelines {
     strength_pipeline: RenderPipeline,
     hull_bgl: wgpu::BindGroupLayout,
     hull_pipeline: RenderPipeline,
+    hull_fill_bgl: wgpu::BindGroupLayout,
+    hull_fill_pipeline: RenderPipeline,
     hull_debug_pipeline: RenderPipeline,
 
     checkerboard_pipeline: RenderPipeline,
@@ -506,6 +531,8 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
     let strength_pipeline = strength_field::build_pipeline(device);
     let hull_bgl = hull_field::bind_group_layout(device);
     let hull_pipeline = hull_field::build_pipeline(device, &hull_bgl);
+    let hull_fill_bgl = hull_fill::bind_group_layout(device);
+    let hull_fill_pipeline = hull_fill::build_pipeline(device, &hull_fill_bgl);
     let hull_debug_pipeline = hull_debug::build_pipeline(device, color_format);
 
     let checkerboard_shader = device.create_shader_module(ShaderModuleDescriptor {
@@ -926,6 +953,8 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
         strength_pipeline,
         hull_bgl,
         hull_pipeline,
+        hull_fill_bgl,
+        hull_fill_pipeline,
         hull_debug_pipeline,
 
         checkerboard_pipeline,
@@ -1112,10 +1141,17 @@ impl Engine {
             hull_bgl: pipelines.hull_bgl,
             hull_pipeline: pipelines.hull_pipeline,
             hull_set: None,
+            hull_fill_bgl: pipelines.hull_fill_bgl,
+            hull_fill_pipeline: pipelines.hull_fill_pipeline,
+            hull_fill_set: None,
+            hull_new_fill: false,
             hull_captures: Vec::new(),
+            hulls: Vec::new(),
             hull_debug_pipeline: pipelines.hull_debug_pipeline,
             hull_debug_lines: None,
             hull_debug_enabled: false,
+            hull_fit: Self::DEFAULT_HULL_FIT,
+            hull_draw: 1.0,
             hull_styles: hull_field::DEFAULT_HULL_STYLES.to_vec(),
             hull_styles_texture: pipelines.hull_styles_texture,
             hull_styles_bind_group: pipelines.hull_styles_bind_group,
@@ -1297,7 +1333,23 @@ impl Engine {
         self.hull_set = set;
         self.hull_anchor = anchor;
         self.hull_captures = captures;
-        self.hull_debug_lines = hull_debug::build_lines(&self.device, hulls);
+        self.hulls = hulls.to_vec();
+        self.hull_fill_set = hull_fill::build_fill_set(
+            &self.device,
+            hulls,
+            self.hull_fit,
+            self.hull_draw,
+            anchor,
+            &self.hull_fill_bgl,
+        );
+        self.hull_debug_lines =
+            hull_debug::build_lines(&self.device, hulls, self.hull_fit, self.hull_draw);
+    }
+
+    /// Last `set_hulls` call's hull list. Dev/diagnostic surface — no
+    /// product-API stability guarantee.
+    pub fn hulls(&self) -> &[Hull] {
+        &self.hulls
     }
 
     /// Sets the dev hull debug-outline overlay on/off (default off): four
@@ -1307,6 +1359,33 @@ impl Engine {
     /// computed boundary path. Dev diagnostic — never exposed through FFI.
     pub fn set_hull_debug_outlines(&mut self, enabled: bool) {
         self.hull_debug_enabled = enabled;
+    }
+
+    /// Fit the pen starts on: the design's own default for inside alignment,
+    /// not a placeholder — the pen shrinks to what fits where the shape
+    /// pinches.
+    const DEFAULT_HULL_FIT: StrokeFit = StrokeFit::Adjusting;
+
+    /// Sets the fit the pen follows along the moved polygon, for the new fill
+    /// and the debug outline alike. Takes effect on the next `set_hulls`,
+    /// which is where both are built. Dev dial — never exposed through FFI.
+    pub fn set_hull_fit(&mut self, fit: StrokeFit) {
+        self.hull_fit = fit;
+    }
+
+    /// Sets the draw multiplier on every hull's pen (1.0 draws the pen
+    /// itself). Takes effect on the next `set_hulls`. Dev dial — never
+    /// exposed through FFI.
+    pub fn set_hull_draw(&mut self, draw: f64) {
+        self.hull_draw = draw;
+    }
+
+    /// Switches the hull draw between the new per-pixel piece fill and the
+    /// old SDF fill (the default). The new fill draws each hull's own shape
+    /// from its stroke pieces; overlapping hulls simply overdraw, no fence.
+    /// Takes effect next frame. Dev flag — never exposed through FFI.
+    pub fn set_hull_new_fill(&mut self, enabled: bool) {
+        self.hull_new_fill = enabled;
     }
 
     /// Last `set_hulls` call's per-hull capture diagnostics, index-aligned
@@ -1608,9 +1687,20 @@ impl Engine {
 
             // Channel masks make cells/hulls draw order irrelevant between
             // the two (disjoint write masks) — cells-then-hulls anyway.
-            if let Some(set) = &self.hull_set {
-                pass.set_pipeline(&self.hull_pipeline);
-                pass.set_bind_group(0, Some(&set.bind_group), &[]);
+            // One fill or the other draws the hulls, never both: they write
+            // the same channels off the same anchor and quad.
+            let hull_draw = if self.hull_new_fill {
+                self.hull_fill_set
+                    .as_ref()
+                    .map(|set| (&self.hull_fill_pipeline, &set.bind_group, set.hull_count))
+            } else {
+                self.hull_set
+                    .as_ref()
+                    .map(|set| (&self.hull_pipeline, &set.bind_group, set.hull_count))
+            };
+            if let Some((pipeline, bind_group, hull_count)) = hull_draw {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, Some(bind_group), &[]);
                 let transform = hull_field::hull_transform(camera, self.hull_anchor);
                 pass.set_immediates(0, bytemuck::bytes_of(&transform));
                 pass.set_vertex_buffer(0, self.unit_quad_vertex_buffer.slice(..));
@@ -1618,7 +1708,7 @@ impl Engine {
                     self.unit_quad_index_buffer.slice(..),
                     wgpu::IndexFormat::Uint32,
                 );
-                pass.draw_indexed(0..UNIT_QUAD_INDICES.len() as u32, 0, 0..set.hull_count);
+                pass.draw_indexed(0..UNIT_QUAD_INDICES.len() as u32, 0, 0..hull_count);
             }
         }
         {
@@ -2226,6 +2316,10 @@ mod offscreen_tests {
             engine.hull_set.is_some(),
             "a real hull builds SDF resources"
         );
+        assert!(
+            engine.hull_fill_set.is_some(),
+            "and the new fill's, off the same call"
+        );
         assert_eq!(
             engine.hull_capture_summary(),
             HullCaptureSummary {
@@ -2239,6 +2333,7 @@ mod offscreen_tests {
             engine.hull_set.is_none(),
             "an empty set clears the SDF resources"
         );
+        assert!(engine.hull_fill_set.is_none(), "and the new fill's");
         assert!(engine.hull_captures().is_empty());
     }
 
@@ -2261,6 +2356,11 @@ mod offscreen_tests {
             draw_radius: 0.0,
             ensure_capture: false,
         }]);
+        assert_eq!(engine.render_offscreen(&camera), Some(0));
+
+        // Same frame off the new fill: the A/B flag swaps the pipeline, not
+        // the pass around it.
+        engine.set_hull_new_fill(true);
         assert_eq!(engine.render_offscreen(&camera), Some(0));
     }
 

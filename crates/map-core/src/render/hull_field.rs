@@ -103,7 +103,7 @@ const RINGS_QUANT: f32 = 32.0;
 
 /// Bakes `Hull::rings` into the wire-quantised 0..1 value the SDF path
 /// carries per hull.
-fn bake_rings_q(rings: f32) -> f32 {
+pub(super) fn bake_rings_q(rings: f32) -> f32 {
     (rings * RINGS_QUANT).round().clamp(0.0, 255.0) / 255.0
 }
 
