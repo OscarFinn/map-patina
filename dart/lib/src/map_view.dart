@@ -74,6 +74,21 @@ class MapPatina extends StatefulWidget {
   MapPatinaState createState() => MapPatinaState();
 }
 
+/// One [MapPatinaState.projections] publish: [positions] paired with the
+/// exact [source] list ([MapPatina.markerPoints]) they were computed from.
+/// The token travels with the positions it was computed alongside -- never
+/// substitute "the current [MapPatina.markerPoints]" for [source].
+final class MarkerProjection {
+  const MarkerProjection(this.positions, this.source);
+
+  /// Flat x/y pairs in logical px (NaN pair = behind camera).
+  final Float64List positions;
+
+  /// Identity token: the exact list [positions] was projected from.
+  /// Compare with `identical()`/`==` on the list reference, never by value.
+  final Float64List source;
+}
+
 /// Public so the host can reach [projections] via a `GlobalKey<MapPatinaState>`
 /// -- the widget itself takes no controller/callback param for this.
 class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
@@ -129,11 +144,20 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // have grown to the marker count (see _projectMarkers).
   Float64List? _slotA;
   Float64List? _slotB;
+  // Each slot's own token, published alongside it -- must travel with the
+  // SLOT, not with "now". On Android a tick publishes the slot written on
+  // the PREVIOUS tick, so its token is that tick's markerPoints, not the
+  // current one (see _projectMarkers).
+  Float64List? _slotASource;
+  Float64List? _slotBSource;
   bool _writeToA = true;
 
-  final ValueNotifier<Float64List?> _projections = ValueNotifier<Float64List?>(
-    null,
-  );
+  // Off-tick reprojection target (didUpdateWidget) -- its own buffer, never
+  // touching the tick cadence's _slotA/_slotB ping-pong.
+  Float64List? _offTickBuffer;
+
+  final ValueNotifier<MarkerProjection?> _projections =
+      ValueNotifier<MarkerProjection?>(null);
 
   final ValueNotifier<MapPose?> _pose = ValueNotifier<MapPose?>(null);
   final ValueNotifier<MapPose?> _settledPose = ValueNotifier<MapPose?>(null);
@@ -187,10 +211,11 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // app has never called setHullStyles: the default is correct.
   List<HullStyle>? _lastSetHullStyles;
 
-  /// Previous tick's projected marker points, flat x/y pairs in logical px
-  /// (NaN pair = behind camera). Null while there's no previous tick yet
-  /// (fresh engine) or [MapPatina.markerPoints] is off.
-  ValueListenable<Float64List?> get projections => _projections;
+  /// Previous tick's projected marker points, paired with the exact
+  /// [MapPatina.markerPoints] list they were computed from -- see
+  /// [MarkerProjection]. Null while there's no previous tick yet (fresh
+  /// engine) or [MapPatina.markerPoints] is off.
+  ValueListenable<MarkerProjection?> get projections => _projections;
 
   /// Current tick's camera pose -- live, no delay buffer (unlike
   /// [projections], which is pixel-locked to the compositor). Null while
@@ -283,6 +308,8 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     _projections.value = null;
     _slotA = null;
     _slotB = null;
+    _slotASource = null;
+    _slotBSource = null;
     _writeToA = true;
     _pose.value = null;
     _settledPose.value = null;
@@ -662,23 +689,86 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     }
 
     _markerBuffers.project(engine, points);
-    final source = _markerBuffers.output(); // reused native-backed view
+    final projected = _markerBuffers.output(); // reused native-backed view
 
     final writeToA = _writeToA;
     Float64List target;
     if (writeToA) {
-      target = (_slotA?.length == source.length)
+      target = (_slotA?.length == projected.length)
           ? _slotA!
-          : (_slotA = Float64List(source.length));
+          : (_slotA = Float64List(projected.length));
+      _slotASource = points;
     } else {
-      target = (_slotB?.length == source.length)
+      target = (_slotB?.length == projected.length)
           ? _slotB!
-          : (_slotB = Float64List(source.length));
+          : (_slotB = Float64List(projected.length));
+      _slotBSource = points;
     }
-    target.setAll(0, source); // copy out before the buffer's next overwrite
+    target.setAll(0, projected); // copy out before the buffer's next overwrite
 
-    _projections.value = Platform.isIOS ? target : (writeToA ? _slotB : _slotA);
+    if (Platform.isIOS) {
+      _projections.value = MarkerProjection(target, points);
+    } else {
+      // Publish the OTHER slot -- last tick's write -- paired with THAT
+      // slot's own token, never the list just projected above.
+      final publishPositions = writeToA ? _slotB : _slotA;
+      final publishSource = writeToA ? _slotBSource : _slotASource;
+      _projections.value = publishPositions == null
+          ? null
+          : MarkerProjection(publishPositions, publishSource!);
+    }
     _writeToA = !writeToA;
+  }
+
+  /// Reprojects [MapPatina.markerPoints] outside the tick cadence -- content
+  /// changing (recluster/cull) while idle, or any rebuild carrying a new
+  /// list. Own buffer, own publish: does not touch `_slotA`/`_slotB`/
+  /// `_writeToA`, which only make sense inside a tick's parity flip.
+  @override
+  void didUpdateWidget(MapPatina oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final points = widget.markerPoints;
+    if (identical(points, oldWidget.markerPoints)) return;
+    final engine = _enginePtr;
+    if (engine == null) return;
+
+    if (points == null || points.isEmpty) {
+      _publishAfterBuild(null);
+      return;
+    }
+
+    // Guarded to idle (_ticker == null): a live tick cadence means the
+    // compositor hasn't caught up to the last render yet (Android's
+    // structural one-frame delay), so publishing here would mispair with
+    // what's still on screen. Left alone, the next in-tick call picks the
+    // new list up on its own cadence -- a held frame, not a fix (see
+    // frame-sync-research.md's off-tick section) -- which is what the
+    // identity token is for: the overlay holds rather than mispaints.
+    if (_ticker != null) return;
+
+    // Off-tick: no render has happened since the last tick, so the pose
+    // hasn't moved -- projecting now is exact, the same guarantee as the
+    // in-tick call, and the just-computed positions are the correct
+    // publish immediately (no delay slot to pair with, nothing pending).
+    _markerBuffers.project(engine, points);
+    final projected = _markerBuffers.output();
+    final target = (_offTickBuffer?.length == projected.length)
+        ? _offTickBuffer!
+        : (_offTickBuffer = Float64List(projected.length));
+    target.setAll(0, projected);
+    _publishAfterBuild(MarkerProjection(target, points));
+  }
+
+  // didUpdateWidget runs during the build phase: publishing straight into
+  // _projections here would notify listeners synchronously, and a listener
+  // that calls setState in response can hit "setState() called during
+  // build" if its element already built this frame. Deferring to a
+  // post-frame callback publishes once build/layout/paint are done, when no
+  // such phase is in progress -- safe regardless of listener/tree order.
+  void _publishAfterBuild(MarkerProjection? value) {
+    SchedulerBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _projections.value = value;
+    });
   }
 
   // Hot path: raw pointer events cross straight to Rust via dart:ffi's
