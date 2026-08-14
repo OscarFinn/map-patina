@@ -14,14 +14,14 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-use map_core::camera::{Camera, Pose, Viewport};
+use map_core::camera::{Camera, Pose, Viewport, world_units_per_metre, world_y_to_lat};
 use map_core::inertia::Inertia;
 use map_core::patina::Theme;
-use map_core::render::Engine;
+use map_core::render::{Engine, Hull, StrokeFit, TraceSide};
 use map_core::tiles::{DiskTileSource, HttpTileSource};
 
-/// Base window title — `hull_demo::cycle`'s capture-summary suffix appends
-/// after this while a hull demo is on.
+/// Base window title — `hull_demo::cycle`'s mode suffix appends after this
+/// while a hull demo is on.
 const WINDOW_TITLE_BASE: &str = "Patina Map";
 
 /// Initial window size, logical px: portrait phone aspect ratio.
@@ -139,14 +139,121 @@ pub struct App {
     // `C` keybind cycle state: off -> gradient -> noise -> off (see
     // `patina_demo`).
     patina_mode: crate::patina_demo::Mode,
-    // `H` keybind cycle state: off -> regular -> sliver -> overlapping pair
-    // -> off (see `hull_demo`).
+    // `H` keybind cycle state: off -> regular -> gallery -> fits -> off
+    // (see `hull_demo`).
     hull_mode: crate::hull_demo::Mode,
     // `H`'s last title suffix, remembered so the `O` keybind can rebuild the
     // full title without erasing it (and vice versa).
     hull_suffix: String,
     // `O` keybind state: dev hull debug-outline overlay, off by default.
     hull_debug_outlines: bool,
+    // `N` keybind state: the new per-pixel piece fill, off by default (the
+    // old SDF fill draws until it is pressed).
+    hull_new_fill: bool,
+    // The current scene's hulls as `hull_demo` built them, before any dial
+    // override — what `hull_dials` are re-applied over.
+    scene_hulls: Vec<Hull>,
+    hull_dials: HullDials,
+}
+
+/// Where a hull's line runs against its data ring. The offset itself is
+/// derived from the pen, never dialled: `Inside` and `Outside` slide the line
+/// the pen's own radius in or out, `Centre` leaves it on the ring.
+#[derive(Clone, Copy, PartialEq)]
+enum Align {
+    Inside,
+    Centre,
+    Outside,
+}
+
+impl Align {
+    fn name(&self) -> &'static str {
+        match self {
+            Align::Inside => "inside",
+            Align::Centre => "centre",
+            Align::Outside => "outside",
+        }
+    }
+
+    /// The next alignment round the cycle, forwards or back.
+    fn cycled(self, forward: bool) -> Align {
+        match (self, forward) {
+            (Align::Inside, true) | (Align::Outside, false) => Align::Centre,
+            (Align::Centre, true) | (Align::Inside, false) => Align::Outside,
+            (Align::Outside, true) | (Align::Centre, false) => Align::Inside,
+        }
+    }
+}
+
+/// Harness-side overrides on the current scene's hull dials, so a setting can
+/// be found by eye without an edit-and-rebuild cycle, uniform across every
+/// hull in the scene. `pen_m` is the brush width and `align` which side of
+/// the ring it runs; `draw` multiplies the pen, its excess riding flat on top
+/// of the fit. `None` leaves that dial as `hull_demo` built it.
+#[derive(Clone, Copy)]
+struct HullDials {
+    pen_m: Option<f64>,
+    align: Option<Align>,
+    draw: Option<f64>,
+    adjusting: bool,
+}
+
+impl Default for HullDials {
+    fn default() -> Self {
+        Self {
+            pen_m: None,
+            align: None,
+            draw: None,
+            adjusting: true,
+        }
+    }
+}
+
+/// Pen step per key press and the width the first press seeds, ground metres.
+const PEN_STEP_M: f64 = 2.0;
+const PEN_SEED_M: f64 = 20.0;
+
+/// The alignment the first press of either cycle key seeds.
+const ALIGN_SEED: Align = Align::Inside;
+
+/// Draw step per key press and the multiplier the first press seeds.
+const DRAW_STEP: f64 = 0.05;
+const DRAW_SEED: f64 = 1.0;
+
+impl HullDials {
+    /// The stroke fit these dials ask for.
+    fn fit(&self) -> StrokeFit {
+        if self.adjusting {
+            StrokeFit::Adjusting
+        } else {
+            StrokeFit::Consistent
+        }
+    }
+
+    /// Window title tail: the three dials, then the fit. A dial the scene
+    /// still owns reads `scene` rather than a setting.
+    fn title_suffix(&self) -> String {
+        let pen = match self.pen_m {
+            Some(m) => format!("{m:.0}"),
+            None => "scene".to_string(),
+        };
+        let align = self.align.map_or("scene", |a| a.name());
+        let draw = match self.draw {
+            Some(d) => format!("x{d:.2}"),
+            None => "scene".to_string(),
+        };
+        let fit = if self.adjusting { "adj" } else { "con" };
+        format!(" — pen:{pen} align:{align} draw:{draw} fit:{fit}")
+    }
+}
+
+/// `dial` stepped by `step` and held at or above `min`, seeded at `seed` on
+/// the first press.
+fn stepped(dial: Option<f64>, step: f64, seed: f64, min: f64) -> Option<f64> {
+    Some(match dial {
+        Some(value) => (value + step).max(min),
+        None => seed,
+    })
 }
 
 /// Window title suffix for the `O` hull debug-outline toggle, appended
@@ -156,12 +263,81 @@ fn outline_title_suffix(enabled: bool) -> &'static str {
     if enabled { " — outlines" } else { "" }
 }
 
+/// Window title suffix for the `N` fill toggle: which fill is drawing, shown
+/// either way — the two are close enough by eye to be worth naming.
+fn fill_title_suffix(new_fill: bool) -> &'static str {
+    if new_fill {
+        " — fill:new"
+    } else {
+        " — fill:old"
+    }
+}
+
 impl App {
     /// Seconds elapsed since `clock_origin`, or 0 before it is set.
     fn now_secs(&self) -> f64 {
         self.clock_origin.map_or(0.0, |origin| {
             Instant::now().duration_since(origin).as_secs_f64()
         })
+    }
+
+    /// Rebuilds the window title from every keybind's on-screen state, so no
+    /// key's press erases another's.
+    fn set_title(&self) {
+        if let Some(window) = &self.window {
+            window.set_title(&format!(
+                "{WINDOW_TITLE_BASE}{}{}{}{}",
+                self.hull_suffix,
+                outline_title_suffix(self.hull_debug_outlines),
+                fill_title_suffix(self.hull_new_fill),
+                self.hull_dials.title_suffix(),
+            ));
+        }
+    }
+
+    /// Re-applies the current scene under the dial overrides: the fit and the
+    /// draw multiplier first, since `set_hulls` is where the new fill and the
+    /// debug lines are both built. Each hull carries the pen as its own
+    /// radius (half the dialled width) and the alignment as the offset it
+    /// derives, an outside alignment flipping the side rather than moving any
+    /// point.
+    fn apply_hull_dials(&mut self) {
+        let Some(camera) = &self.camera else { return };
+        let world_per_m = world_units_per_metre(world_y_to_lat(camera.pose().centre.y));
+        let dials = self.hull_dials;
+        let scaled: Vec<Hull> = self
+            .scene_hulls
+            .iter()
+            .map(|hull| {
+                let mut hull = hull.clone();
+                if let Some(pen_m) = dials.pen_m {
+                    hull.draw_radius = 0.5 * pen_m * world_per_m;
+                }
+                if let Some(align) = dials.align {
+                    // The offset is the pen's own radius, so at draw 1.0 the
+                    // ink's outer edge lands on the ring and the draw margin
+                    // moves it from there.
+                    hull.trace_radius = match align {
+                        Align::Centre => 0.0,
+                        _ => hull.draw_radius,
+                    };
+                    hull.trace_side = match align {
+                        Align::Outside => TraceSide::Outside,
+                        _ => TraceSide::Inside,
+                    };
+                }
+                hull
+            })
+            .collect();
+
+        let Some(engine) = &mut self.engine else {
+            return;
+        };
+        engine.set_hull_fit(dials.fit());
+        engine.set_hull_draw(dials.draw.unwrap_or(DRAW_SEED));
+        if !scaled.is_empty() {
+            engine.set_hulls(&scaled);
+        }
     }
 }
 
@@ -214,6 +390,8 @@ impl ApplicationHandler for App {
         self.inertia = Some(Inertia::new());
         self.clock_origin = Some(Instant::now());
         self.window = Some(window);
+        // Shows the hull dials' starting state, before any key is pressed.
+        self.set_title();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -332,6 +510,7 @@ impl ApplicationHandler for App {
                     && event.state == ElementState::Pressed
                     && let Some(engine) = &mut self.engine
                 {
+                    let mut dials_changed = false;
                     let needs_redraw = match event.physical_key {
                         PhysicalKey::Code(KeyCode::KeyB) => {
                             engine.toggle_checkerboard();
@@ -356,31 +535,96 @@ impl ApplicationHandler for App {
                                 self.hull_suffix =
                                     crate::hull_demo::cycle(&mut self.hull_mode, engine, camera);
                             }
-                            if let Some(window) = &self.window {
-                                window.set_title(&format!(
-                                    "{WINDOW_TITLE_BASE}{}{}",
-                                    self.hull_suffix,
-                                    outline_title_suffix(self.hull_debug_outlines)
-                                ));
-                            }
+                            // The scene as built, before the dials go back on.
+                            self.scene_hulls = engine.hulls().to_vec();
+                            dials_changed = true;
                             true
                         }
                         PhysicalKey::Code(KeyCode::KeyO) => {
                             self.hull_debug_outlines = !self.hull_debug_outlines;
                             engine.set_hull_debug_outlines(self.hull_debug_outlines);
-                            if let Some(window) = &self.window {
-                                window.set_title(&format!(
-                                    "{WINDOW_TITLE_BASE}{}{}",
-                                    self.hull_suffix,
-                                    outline_title_suffix(self.hull_debug_outlines)
-                                ));
-                            }
+                            true
+                        }
+                        PhysicalKey::Code(KeyCode::KeyN) => {
+                            self.hull_new_fill = !self.hull_new_fill;
+                            engine.set_hull_new_fill(self.hull_new_fill);
+                            true
+                        }
+                        PhysicalKey::Code(KeyCode::Comma) => {
+                            self.hull_dials.pen_m =
+                                stepped(self.hull_dials.pen_m, -PEN_STEP_M, PEN_SEED_M, 0.0);
+                            dials_changed = true;
+                            true
+                        }
+                        PhysicalKey::Code(KeyCode::Period) => {
+                            self.hull_dials.pen_m =
+                                stepped(self.hull_dials.pen_m, PEN_STEP_M, PEN_SEED_M, 0.0);
+                            dials_changed = true;
+                            true
+                        }
+                        PhysicalKey::Code(KeyCode::BracketLeft) => {
+                            self.hull_dials.align = Some(
+                                self.hull_dials
+                                    .align
+                                    .map_or(ALIGN_SEED, |a| a.cycled(false)),
+                            );
+                            dials_changed = true;
+                            true
+                        }
+                        PhysicalKey::Code(KeyCode::BracketRight) => {
+                            self.hull_dials.align =
+                                Some(self.hull_dials.align.map_or(ALIGN_SEED, |a| a.cycled(true)));
+                            dials_changed = true;
+                            true
+                        }
+                        PhysicalKey::Code(KeyCode::Semicolon) => {
+                            self.hull_dials.draw =
+                                stepped(self.hull_dials.draw, -DRAW_STEP, DRAW_SEED, 0.0);
+                            dials_changed = true;
+                            true
+                        }
+                        PhysicalKey::Code(KeyCode::Quote) => {
+                            self.hull_dials.draw =
+                                stepped(self.hull_dials.draw, DRAW_STEP, DRAW_SEED, 0.0);
+                            dials_changed = true;
+                            true
+                        }
+                        PhysicalKey::Code(KeyCode::KeyF) => {
+                            self.hull_dials.adjusting = !self.hull_dials.adjusting;
+                            dials_changed = true;
+                            true
+                        }
+                        // The mode presets, in the dials' own terms: no pen
+                        // is the bare ring, and inside alignment at the plain
+                        // draw puts the ink's outer edge on it, either fit.
+                        PhysicalKey::Code(KeyCode::Digit1) => {
+                            self.hull_dials.pen_m = Some(0.0);
+                            dials_changed = true;
+                            true
+                        }
+                        PhysicalKey::Code(KeyCode::Digit2 | KeyCode::Digit3) => {
+                            self.hull_dials.align = Some(Align::Inside);
+                            self.hull_dials.draw = Some(DRAW_SEED);
+                            self.hull_dials.adjusting =
+                                event.physical_key == PhysicalKey::Code(KeyCode::Digit3);
+                            dials_changed = true;
+                            true
+                        }
+                        PhysicalKey::Code(KeyCode::Digit0) => {
+                            self.hull_dials = HullDials::default();
+                            dials_changed = true;
                             true
                         }
                         _ => false,
                     };
-                    if needs_redraw && let Some(window) = &self.window {
-                        window.request_redraw();
+                    if dials_changed {
+                        self.apply_hull_dials();
+                    }
+                    if needs_redraw {
+                        self.set_title();
+                        if let Some(window) = &self.window {
+                            window.request_redraw();
+                        }
                     }
                 }
             }

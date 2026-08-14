@@ -1,18 +1,6 @@
-//! Harness-only synthetic hulls: a handful of fixed shapes around the camera
-//! centre, cycled by the `H` keybind (`app.rs`) via `Engine::set_hulls`
-//! directly — no FFI involved, this never crosses the boundary the app does.
-//! Also installs a demo style table (`Engine::set_hull_styles`) — every
-//! entry shows the same full edge->interior gradient, varying only
-//! curve/span; colour-by-style is an app policy, not this harness's.
-//!
-//! Capture debug overlay: no text-rendering stack in this harness, so a
-//! miss is flagged on-screen the way the existing style system already
-//! can — an uncaptured hull's style is swapped to [WARNING_INDEX] (see
-//! `apply_hulls_with_capture_overlay`) — plus a captured/total count in the
-//! window title (`cycle`'s return value, applied by `app.rs`). Full
-//! per-hull numbers (requested/effective trace, worst miss, relaxed count)
-//! go to `log::info!`, a supplement to the on-screen flag, not a
-//! replacement for it.
+//! Harness-only synthetic hulls: fixed shapes around the camera centre,
+//! cycled by the `H` keybind (`app.rs`) straight through `Engine::set_hulls`
+//! — no FFI involved. Installs a demo style table alongside them.
 
 use glam::DVec2;
 
@@ -25,18 +13,6 @@ const REGULAR_RADIUS_M: f64 = 300.0;
 const REGULAR_POINTS: usize = 10;
 /// Regular-hull mode's ring count.
 const REGULAR_RINGS: f32 = 2.5;
-
-/// Sliver mode's half-length/half-width, ground metres (~700 x 60m).
-const SLIVER_HALF_LENGTH_M: f64 = 350.0;
-const SLIVER_HALF_WIDTH_M: f64 = 30.0;
-/// Sliver mode's ring count — proves the strip-depth clamp at a low value.
-const SLIVER_RINGS: f32 = 1.0;
-
-/// Overlapping-pair mode's per-hull radius, ground metres (~400m across),
-/// and the offset between the two centres so they visibly overlap.
-const PAIR_RADIUS_M: f64 = 200.0;
-const PAIR_OFFSET_M: f64 = 150.0;
-const PAIR_RINGS: f32 = 2.0;
 
 /// Gallery mode's per-hull radius, ground metres — smaller than Regular's
 /// (`REGULAR_RADIUS_M`) so all `RAMP_ENTRIES` hulls fit on screen at once.
@@ -51,79 +27,37 @@ const GALLERY_COLUMNS: usize = 4;
 // strips never touch.
 const _: () = assert!(GALLERY_SPACING_M > 2.0 * GALLERY_RADIUS_M);
 
-/// Rounded mode's ring count — one plain value, since this mode compares
-/// shape/radius/alignment, not style.
-const ROUNDED_RINGS: f32 = 2.0;
-/// Rounded mode's circle radius, ground metres.
-const ROUNDED_CIRCLE_RADIUS_M: f64 = 120.0;
-/// Rounded mode's capsule half-length and radius, ground metres.
-const ROUNDED_CAPSULE_HALF_LENGTH_M: f64 = 150.0;
-const ROUNDED_CAPSULE_RADIUS_M: f64 = 80.0;
-/// Rounded mode's alignment-trio polygon half-size and rounding radius,
-/// ground metres — chunky relative to the polygon so inside/centre/outside
-/// are visibly different from one another.
-const ROUNDED_TRIO_POLY_RADIUS_M: f64 = 150.0;
-const ROUNDED_TRIO_RADIUS_M: f64 = 100.0;
-/// Rounded mode's row spacing (centre-to-centre), ground metres — clear of
-/// the widest pair of adjacent shapes (capsule half-width 230 + trio
-/// half-width 250) with margin.
-const ROUNDED_SPACING_M: f64 = 600.0;
-
-/// SharpLobe mode's kite apex angle, ground degrees — the brief's "~20°"
-/// sharp corner, shared by all four dial-combo entries.
-const SHARP_LOBE_APEX_DEG: f64 = 20.0;
-/// SharpLobe mode's kite arm length / base bulge, ground metres.
-const SHARP_LOBE_ARM_M: f64 = 120.0;
-const SHARP_LOBE_BULGE_M: f64 = 50.0;
-/// SharpLobe mode's trace radius, ground metres — shared by every dial
-/// combo; only draw radius and ensure_capture vary between them.
-const SHARP_LOBE_TRACE_M: f64 = 60.0;
-/// SharpLobe mode's two draw radii either side of the shared trace radius.
-const SHARP_LOBE_DRAW_BELOW_M: f64 = 40.0;
-const SHARP_LOBE_DRAW_ABOVE_M: f64 = 90.0;
-/// SharpLobe mode's ring count — one plain value, since this mode compares
-/// capture behaviour, not style.
-const SHARP_LOBE_RINGS: f32 = 2.0;
-/// SharpLobe mode's row spacing (centre-to-centre), ground metres.
-const SHARP_LOBE_SPACING_M: f64 = 500.0;
-/// Long-thin lobe variant's apex angle — sharper than SharpLobe's own kite,
-/// so `ensure_capture`'s pull-point "finger" reads as a pronounced spike
-/// rather than a subtle nudge.
-const LONG_LOBE_APEX_DEG: f64 = 8.0;
-const LONG_LOBE_ARM_M: f64 = 220.0;
-const LONG_LOBE_BULGE_M: f64 = 30.0;
-const LONG_LOBE_TRACE_M: f64 = 60.0;
-const LONG_LOBE_DRAW_M: f64 = 45.0;
-/// Long-thin lobe's row slot, `SHARP_LOBE_SPACING_M` units — half past the
-/// four-combo row's last slot, clear of it.
-const LONG_LOBE_SLOT: f64 = 2.5;
-
-/// TinyFloor mode's hull radius, ground metres — small enough that
-/// `STRIP_EXTENT_FRAC * extent` sits under `hull_field`'s stroke-depth
-/// floor, so the floor is what sets the strip depth here, not the extent
-/// term (see `hull_field::strip_depth_from`).
-const TINY_HULL_RADIUS_M: f64 = 4.0;
-/// TinyFloor mode's ring count.
-const TINY_HULL_RINGS: f32 = 2.0;
-
-/// Crowding mode's kite apex angle, ground degrees — sharper than
-/// `SHARP_LOBE_APEX_DEG` so the self-clamp bloat below is pronounced.
-const CROWDING_APEX_DEG: f64 = 16.0;
-/// Crowding mode's kite arm length / base bulge, ground metres — same scale
-/// as SharpLobe's kite.
-const CROWDING_ARM_M: f64 = 120.0;
-const CROWDING_BULGE_M: f64 = 50.0;
-/// Crowding mode's level pen (trace == draw), ground metres — bigger than
-/// the kite's own inradius (~14m at this apex/arm/bulge), forcing the
-/// inside-trace self-clamp: without a fence the drawn boundary would bulge
-/// past the ring by `CROWDING_PEN_M - inradius` on every side.
-const CROWDING_PEN_M: f64 = 45.0;
-/// Crowding mode's ring-to-ring gap, ground metres — well under twice the
-/// self-clamp bloat above (~62m), so the two hulls' drawn boundaries would
-/// cross without the fence clip.
-const CROWDING_GAP_M: f64 = 20.0;
-/// Crowding mode's ring count.
-const CROWDING_RINGS: f32 = 2.0;
+/// Fits mode's shared level pen (trace == draw), ground metres — every hull
+/// in the row is stroked at this one dial.
+const FITS_PEN_M: f64 = 10.0;
+/// Fits mode's row spacing (centre-to-centre), ground metres.
+const FITS_SPACING_M: f64 = 500.0;
+/// Fits mode's ring count — one plain value, since this mode compares corner
+/// behaviour, not style.
+const FITS_RINGS: f32 = 2.0;
+/// Mixed hull's spike apex angle, ground degrees — the sharp corner, where
+/// almost nothing fits.
+const FITS_MIXED_APEX_DEG: f64 = 10.0;
+const FITS_MIXED_ARM_M: f64 = 150.0;
+/// Mixed hull's base bulge, ground metres — small relative to the arm, which
+/// brings the base's own interior angle out near 160 degrees: the blunt
+/// corner on the same ring as the spike.
+const FITS_MIXED_BULGE_M: f64 = 2.3;
+/// Lobe hull's fat body radius, ground metres — comfortably over the pen.
+const FITS_LOBE_BODY_RADIUS_M: f64 = 60.0;
+/// Lobe hull's body point count, before the thin lobe replaces the gap.
+const FITS_LOBE_BODY_POINTS: usize = 6;
+/// Lobe hull's tip radius, ground metres — far enough past the body that the
+/// lobe's own half-width runs well under the pen for a good stretch of it.
+const FITS_LOBE_TIP_RADIUS_M: f64 = 250.0;
+/// Hexagon hull's circumradius, ground metres — equal to its own side
+/// length, comfortably over the pen.
+const FITS_HEXAGON_RADIUS_M: f64 = 80.0;
+/// Sliver hull's kite apex angle, ground degrees — sharp enough that the
+/// whole shape collapses under the scene pen.
+const FITS_SLIVER_APEX_DEG: f64 = 8.0;
+const FITS_SLIVER_ARM_M: f64 = 100.0;
+const FITS_SLIVER_BULGE_M: f64 = 15.0;
 
 /// Entries 0-7's shared edge colour, sRGB `#RRGGBB` — every hull shows the
 /// same edge->interior gradient; colour-by-style is an app concern, not
@@ -137,12 +71,12 @@ const RAMP_ENTRIES: usize = 8;
 /// Entries 0-7's shared interior alpha — visible but translucent, so the
 /// wash reads as a fade rather than a flat fill.
 const INTERIOR_ALPHA: u8 = 0;
-/// Entry index that gets the pow curve instead of linear — one synthetic
-/// style shows a non-linear gradient falloff on screen (Regular mode, and
-/// OverlappingPair's first hull, both use `RAMP_ENTRIES`-indexed style 2).
+/// Entry index that gets the pow curve instead of linear, so one style shows
+/// a non-linear gradient falloff on screen — Regular's own ring count lands
+/// on it.
 const POW_CURVE_ENTRY: usize = 2;
-/// Entry index that gets a shortened gradient span instead of the full
-/// strip — Sliver mode uses style 1, so it shows a visibly faster fade.
+/// Entry index that gets a shortened gradient span instead of the full strip
+/// — Gallery's second hull shows the faster fade beside its neighbours.
 const SPAN_ENTRY: usize = 1;
 /// `SPAN_ENTRY`'s span byte: `102/255` ≈ 0.4 of the strip.
 const SPAN_ENTRY_SPAN: u8 = 102;
@@ -150,21 +84,10 @@ const SPAN_ENTRY_SPAN: u8 = 102;
 /// the default shortest arc, so its mid-ramp colour visibly arrives via the
 /// opposite side of the hue wheel from the other (shortest-arc) entries.
 const HUE_DIRECTION_ENTRY: usize = 3;
-/// Ghost hull's edge RGB, `#RRGGBB` — mid-grey.
+/// Ghost entry's edge RGB, `#RRGGBB` — mid-grey.
 const GHOST_EDGE_RGB: &str = "#808080";
-/// Ghost hull's edge alpha — reduced master opacity.
+/// Ghost entry's edge alpha — reduced master opacity.
 const GHOST_EDGE_ALPHA: u8 = 140;
-/// Ghost hull's style-table index — one past the ramp's last entry.
-const GHOST_INDEX: u8 = RAMP_ENTRIES as u8;
-/// Uncaptured-hull warning style's edge RGB — a red distinctly off the
-/// gradient/ghost palette, so a capture miss reads at a glance (see
-/// `apply_hulls_with_capture_overlay`).
-const WARNING_EDGE_RGB: &str = "#ff3b30";
-/// Warning style's interior alpha — solid-ish, so a miss reads as a filled
-/// flag rather than just a rim.
-const WARNING_INTERIOR_ALPHA: u8 = 200;
-/// Warning style's index — one past the ghost entry.
-const WARNING_INDEX: u8 = GHOST_INDEX + 1;
 
 /// Maps a hull's fractional ring count to its demo style-table index: one
 /// entry per whole ring, clamped to the table's range — selects a
@@ -194,17 +117,12 @@ fn parse_hex_rgb(hex: &str) -> [u8; 3] {
 
 /// Builds the demo style table: entries 0-7 all show one full
 /// `GRADIENT_EDGE_HEX` -> `GRADIENT_INTERIOR_HEX` gradient (edge opaque,
-/// interior at `INTERIOR_ALPHA`) — colour-by-style is an app concern, not
-/// this harness's, so every entry shares it; entries differ only by
-/// curve/span: curve 0 (linear) except `POW_CURVE_ENTRY` (curve 1, pow
-/// ease-out — Regular's style 2 vs Sliver's style 1 becomes a
-/// linear-vs-pow comparison on screen), full gradient span except
-/// `SPAN_ENTRY` (shortened, so Sliver's style 1 also shows the span
-/// cutoff), shortest-arc hue direction except `HUE_DIRECTION_ENTRY`
-/// (clockwise); entry 8 the ghost grey, unchanged opacity-only fade to
-/// alpha 0; entry 9 (`WARNING_INDEX`) the capture-miss red, solid-ish
-/// interior. Installed once per `Off` -> non-`Off` transition (`cycle`), so
-/// the committed default table isn't the only thing ever on screen.
+/// interior at `INTERIOR_ALPHA`), differing only by curve/span — linear
+/// except `POW_CURVE_ENTRY`, full span except `SPAN_ENTRY`, shortest-arc hue
+/// except `HUE_DIRECTION_ENTRY`, so Gallery lays the variants out side by
+/// side. Entry 8 is the ghost grey, an opacity-only fade to alpha 0.
+/// Installed once per `Off` -> non-`Off` transition (`cycle`), so the
+/// committed default table isn't the only thing ever on screen.
 fn demo_styles() -> Vec<HullStyleEntry> {
     let edge_rgb = parse_hex_rgb(GRADIENT_EDGE_HEX);
     let interior_rgb = parse_hex_rgb(GRADIENT_INTERIOR_HEX);
@@ -239,48 +157,26 @@ fn demo_styles() -> Vec<HullStyleEntry> {
         [ghost_rgb[0], ghost_rgb[1], ghost_rgb[2], 0],
         0,
     ));
-    let warning_rgb = parse_hex_rgb(WARNING_EDGE_RGB);
-    styles.push(HullStyleEntry::new(
-        [warning_rgb[0], warning_rgb[1], warning_rgb[2], 255],
-        [
-            warning_rgb[0],
-            warning_rgb[1],
-            warning_rgb[2],
-            WARNING_INTERIOR_ALPHA,
-        ],
-        0,
-    ));
     styles
 }
 
-/// `H` keybind cycle state: off -> regular -> sliver -> overlapping pair ->
-/// gallery -> rounded -> sharp lobe -> tiny floor -> crowding -> off.
+/// `H` keybind cycle state: off -> regular -> gallery -> fits -> off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Mode {
     #[default]
     Off,
     Regular,
-    Sliver,
-    OverlappingPair,
     Gallery,
-    Rounded,
-    SharpLobe,
-    TinyFloor,
-    Crowding,
+    Fits,
 }
 
 impl Mode {
     fn next(self) -> Self {
         match self {
             Mode::Off => Mode::Regular,
-            Mode::Regular => Mode::Sliver,
-            Mode::Sliver => Mode::OverlappingPair,
-            Mode::OverlappingPair => Mode::Gallery,
-            Mode::Gallery => Mode::Rounded,
-            Mode::Rounded => Mode::SharpLobe,
-            Mode::SharpLobe => Mode::TinyFloor,
-            Mode::TinyFloor => Mode::Crowding,
-            Mode::Crowding => Mode::Off,
+            Mode::Regular => Mode::Gallery,
+            Mode::Gallery => Mode::Fits,
+            Mode::Fits => Mode::Off,
         }
     }
 }
@@ -289,7 +185,7 @@ impl Mode {
 /// to `engine` — off clears, every other mode rebuilds fresh, centred on
 /// `camera`'s current pose (so a press after panning recentres it). Logs the
 /// new mode. Returns the window-title suffix `app.rs` appends after
-/// `Patina Map` — see `apply_hulls_with_capture_overlay`.
+/// `Patina Map`: the mode on screen, empty for `Off`.
 pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) -> String {
     let previous = *mode;
     *mode = mode.next();
@@ -317,107 +213,15 @@ pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) -> String {
             draw_radius: 0.0,
             ensure_capture: false,
         }],
-        Mode::Sliver => vec![Hull {
-            ring: sliver_ring(centre, world_per_m),
-            rings: SLIVER_RINGS,
-            style: style_for_rings(SLIVER_RINGS),
-            trace_radius: 0.0,
-            trace_side: TraceSide::Inside,
-            draw_radius: 0.0,
-            ensure_capture: false,
-        }],
-        Mode::OverlappingPair => vec![
-            Hull {
-                ring: regular_ring(
-                    centre,
-                    world_per_m,
-                    DVec2::new(-PAIR_OFFSET_M, 0.0),
-                    PAIR_RADIUS_M,
-                    REGULAR_POINTS,
-                ),
-                rings: PAIR_RINGS,
-                style: style_for_rings(PAIR_RINGS),
-                trace_radius: 0.0,
-                trace_side: TraceSide::Inside,
-                draw_radius: 0.0,
-                ensure_capture: false,
-            },
-            Hull {
-                ring: regular_ring(
-                    centre,
-                    world_per_m,
-                    DVec2::new(PAIR_OFFSET_M, 0.0),
-                    PAIR_RADIUS_M,
-                    REGULAR_POINTS,
-                ),
-                rings: PAIR_RINGS,
-                style: GHOST_INDEX,
-                trace_radius: 0.0,
-                trace_side: TraceSide::Inside,
-                draw_radius: 0.0,
-                ensure_capture: false,
-            },
-        ],
         Mode::Gallery => gallery_hulls(centre, world_per_m),
-        Mode::Rounded => rounded_hulls(centre, world_per_m),
-        Mode::SharpLobe => sharp_lobe_hulls(centre, world_per_m),
-        Mode::TinyFloor => tiny_floor_hulls(centre, world_per_m),
-        Mode::Crowding => crowding_hulls(centre, world_per_m),
+        Mode::Fits => fits_hulls(centre, world_per_m),
     };
-    apply_hulls_with_capture_overlay(engine, hulls, *mode, world_per_m)
-}
 
-/// Applies `hulls` to `engine`, reads back the resulting per-hull capture
-/// diagnostics, and — if any hull missed — re-applies once more with its
-/// style swapped to [WARNING_INDEX]: an on-screen flag via the existing
-/// style system rather than a bespoke text-rendering stack (see this
-/// module's doc). Logs each hull's full capture digest (`log::info!`) as a
-/// supplement to that on-screen flag. Returns the window-title suffix
-/// (empty for `Mode::Off`) `app.rs` appends after `Patina Map`.
-fn apply_hulls_with_capture_overlay(
-    engine: &mut Engine,
-    hulls: Vec<Hull>,
-    mode: Mode,
-    world_per_m: f64,
-) -> String {
     engine.set_hulls(&hulls);
-    if mode == Mode::Off {
-        return String::new();
+    match *mode {
+        Mode::Off => String::new(),
+        _ => format!(" — H:{mode:?}"),
     }
-
-    let captures = engine.hull_captures().to_vec();
-    let summary = engine.hull_capture_summary();
-
-    for (i, capture) in captures.iter().enumerate() {
-        log::info!(
-            "hull_demo: hull {i} captured={} trace(req/eff)={:.1}/{:.1}m miss={:.2}m \
-             relaxed={}",
-            capture.captured,
-            hulls[i].trace_radius / world_per_m,
-            capture.effective_trace / world_per_m,
-            capture.worst_miss / world_per_m,
-            capture.relaxed_count,
-        );
-    }
-
-    if captures.iter().any(|c| !c.captured) {
-        let flagged: Vec<Hull> = hulls
-            .into_iter()
-            .zip(&captures)
-            .map(|(mut hull, capture)| {
-                if !capture.captured {
-                    hull.style = WARNING_INDEX;
-                }
-                hull
-            })
-            .collect();
-        engine.set_hulls(&flagged);
-    }
-
-    format!(
-        " — H:{mode:?} {}/{} hulls captured",
-        summary.captured, summary.total
-    )
 }
 
 /// One rounded-ish convex ring: `points` around a circle of `radius_m`,
@@ -475,134 +279,10 @@ fn gallery_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
         .collect()
 }
 
-/// A single-point ring (K = 1, circle) `offset_m` (east/north, ground
-/// metres) from `centre` — the hull's own `radius` supplies the shape.
-fn point_ring(centre: DVec2, world_per_m: f64, offset_m: DVec2) -> Vec<[f64; 2]> {
-    vec![[
-        centre.x + offset_m.x * world_per_m,
-        centre.y - offset_m.y * world_per_m,
-    ]]
-}
-
-/// A two-point ring (K = 2, capsule skeleton): a `half_length_m`-long
-/// east-west segment centred `offset_m` from `centre`.
-fn capsule_ring(
-    centre: DVec2,
-    world_per_m: f64,
-    offset_m: DVec2,
-    half_length_m: f64,
-) -> Vec<[f64; 2]> {
-    [-half_length_m, half_length_m]
-        .into_iter()
-        .map(|dx_m| {
-            [
-                centre.x + (offset_m.x + dx_m) * world_per_m,
-                centre.y - offset_m.y * world_per_m,
-            ]
-        })
-        .collect()
-}
-
-/// Rounded mode's five hulls, laid out in a row centred on `centre`: a
-/// circle (K = 1), a capsule (K = 2), then the SAME polygon at three
-/// trace/draw dial settings — the old inside/centre/outside look —
-/// directly comparable side by side.
-fn rounded_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
-    let row_x = |slot: f64| DVec2::new(slot * ROUNDED_SPACING_M, 0.0);
-    let trio_radius_m = ROUNDED_TRIO_RADIUS_M * world_per_m;
-
-    vec![
-        Hull {
-            ring: point_ring(centre, world_per_m, row_x(-2.0)),
-            rings: ROUNDED_RINGS,
-            style: style_for_rings(ROUNDED_RINGS),
-            trace_radius: 0.0, // ignored for K = 1
-            trace_side: TraceSide::Inside,
-            draw_radius: ROUNDED_CIRCLE_RADIUS_M * world_per_m,
-            ensure_capture: false,
-        },
-        Hull {
-            ring: capsule_ring(
-                centre,
-                world_per_m,
-                row_x(-1.0),
-                ROUNDED_CAPSULE_HALF_LENGTH_M,
-            ),
-            rings: ROUNDED_RINGS,
-            style: style_for_rings(ROUNDED_RINGS),
-            trace_radius: 0.0, // ignored for K = 2
-            trace_side: TraceSide::Inside,
-            draw_radius: ROUNDED_CAPSULE_RADIUS_M * world_per_m,
-            ensure_capture: false,
-        },
-        Hull {
-            ring: regular_ring(
-                centre,
-                world_per_m,
-                row_x(0.0),
-                ROUNDED_TRIO_POLY_RADIUS_M,
-                REGULAR_POINTS,
-            ),
-            rings: ROUNDED_RINGS,
-            style: style_for_rings(ROUNDED_RINGS),
-            trace_radius: trio_radius_m, // old inside
-            trace_side: TraceSide::Inside,
-            draw_radius: trio_radius_m,
-            ensure_capture: false,
-        },
-        Hull {
-            ring: regular_ring(
-                centre,
-                world_per_m,
-                row_x(1.0),
-                ROUNDED_TRIO_POLY_RADIUS_M,
-                REGULAR_POINTS,
-            ),
-            rings: ROUNDED_RINGS,
-            style: style_for_rings(ROUNDED_RINGS),
-            trace_radius: trio_radius_m * 0.5, // old centre
-            trace_side: TraceSide::Inside,
-            draw_radius: trio_radius_m,
-            ensure_capture: false,
-        },
-        Hull {
-            ring: regular_ring(
-                centre,
-                world_per_m,
-                row_x(2.0),
-                ROUNDED_TRIO_POLY_RADIUS_M,
-                REGULAR_POINTS,
-            ),
-            rings: ROUNDED_RINGS,
-            style: style_for_rings(ROUNDED_RINGS),
-            trace_radius: 0.0, // old outside
-            trace_side: TraceSide::Inside,
-            draw_radius: trio_radius_m,
-            ensure_capture: false,
-        },
-    ]
-}
-
-/// A long thin rectangle centred on `centre` — proves the strip-depth
-/// inradius clamp (`hull_field::strip_depth_from`).
-fn sliver_ring(centre: DVec2, world_per_m: f64) -> Vec<[f64; 2]> {
-    let corners_m = [
-        (-SLIVER_HALF_LENGTH_M, -SLIVER_HALF_WIDTH_M),
-        (SLIVER_HALF_LENGTH_M, -SLIVER_HALF_WIDTH_M),
-        (SLIVER_HALF_LENGTH_M, SLIVER_HALF_WIDTH_M),
-        (-SLIVER_HALF_LENGTH_M, SLIVER_HALF_WIDTH_M),
-    ];
-    corners_m
-        .into_iter()
-        .map(|(vx_m, vy_m)| [centre.x + vx_m * world_per_m, centre.y - vy_m * world_per_m])
-        .collect()
-}
-
 /// A convex kite ring (4 vertices): an `apex_deg`-angle sharp corner at
 /// `offset_m`, `arm_len_m`-long edges out to the wing vertices,
-/// `base_bulge_m` further to the opposite vertex — ground-metre mirror of
-/// map-core's own `kite_ring` test helper (`hull_field.rs`), apex pointing
-/// south (screen up) from `offset_m`.
+/// `base_bulge_m` further to the opposite vertex. Apex points south (screen
+/// up) from `offset_m`.
 fn kite_ring(
     centre: DVec2,
     world_per_m: f64,
@@ -631,127 +311,81 @@ fn kite_ring(
         .collect()
 }
 
-/// SharpLobe mode's five hulls in a row: the `SHARP_LOBE_APEX_DEG` kite at
-/// every ensure_capture x draw-above/below-trace combination, then the
-/// long-thin variant (ensure_capture on) so the pull-point "finger" look is
-/// judgable on its own, clear of the four-combo comparison.
-fn sharp_lobe_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
-    let row_x = |slot: f64| DVec2::new(slot * SHARP_LOBE_SPACING_M, 0.0);
-    let trace_radius = SHARP_LOBE_TRACE_M * world_per_m;
+/// A convex ring around a `FITS_LOBE_BODY_RADIUS_M` body, with the gap
+/// facing local north replaced by its own two tangent points and a tip at
+/// `FITS_LOBE_TIP_RADIUS_M` — the convex hull of a circle and an external
+/// point, built directly rather than approximated by pulling a vertex out
+/// (which stops being convex once the tip is far enough past the body).
+fn fits_lobe_ring(centre: DVec2, world_per_m: f64, offset_m: DVec2) -> Vec<[f64; 2]> {
+    let (body_r, tip_r) = (FITS_LOBE_BODY_RADIUS_M, FITS_LOBE_TIP_RADIUS_M);
+    let spike_dir = std::f64::consts::FRAC_PI_2; // local north
+    let half_gap = (body_r / tip_r).acos(); // tangent half-angle from spike_dir
+    let (t1, t2) = (spike_dir - half_gap, spike_dir + half_gap);
+    let span = (t1 + std::f64::consts::TAU) - t2;
 
-    let combo = |slot: f64, draw_m: f64, ensure_capture: bool| Hull {
-        ring: kite_ring(
-            centre,
-            world_per_m,
-            row_x(slot),
-            SHARP_LOBE_APEX_DEG,
-            SHARP_LOBE_ARM_M,
-            SHARP_LOBE_BULGE_M,
-        ),
-        rings: SHARP_LOBE_RINGS,
-        style: style_for_rings(SHARP_LOBE_RINGS),
-        trace_radius,
+    let mut local_m: Vec<(f64, f64)> = vec![(body_r * t2.cos(), body_r * t2.sin())];
+    for i in 1..FITS_LOBE_BODY_POINTS {
+        let angle = t2 + span * (i as f64) / (FITS_LOBE_BODY_POINTS as f64);
+        local_m.push((body_r * angle.cos(), body_r * angle.sin()));
+    }
+    local_m.push((body_r * t1.cos(), body_r * t1.sin()));
+    local_m.push((tip_r * spike_dir.cos(), tip_r * spike_dir.sin()));
+
+    local_m
+        .into_iter()
+        .map(|(dx_m, dy_m)| {
+            [
+                centre.x + (offset_m.x + dx_m) * world_per_m,
+                centre.y - (offset_m.y + dy_m) * world_per_m,
+            ]
+        })
+        .collect()
+}
+
+/// Fits mode's four hulls in a row, all at the shared level pen
+/// (`FITS_PEN_M`): MIXED (a spike and a blunt corner on one ring), LOBE (a
+/// fat body with one thin protruding lobe), HEXAGON (nothing pinches
+/// anywhere), SLIVER (a long thin kite, squashed flat at this pen).
+fn fits_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
+    let row_x = |slot: f64| DVec2::new(slot * FITS_SPACING_M, 0.0);
+    let pen = FITS_PEN_M * world_per_m;
+
+    let level = |ring: Vec<[f64; 2]>| Hull {
+        ring,
+        rings: FITS_RINGS,
+        style: style_for_rings(FITS_RINGS),
+        trace_radius: pen,
         trace_side: TraceSide::Inside,
-        draw_radius: draw_m * world_per_m,
-        ensure_capture,
+        draw_radius: pen,
+        ensure_capture: false,
     };
 
     vec![
-        combo(-2.0, SHARP_LOBE_DRAW_BELOW_M, false),
-        combo(-1.0, SHARP_LOBE_DRAW_ABOVE_M, false),
-        combo(0.0, SHARP_LOBE_DRAW_BELOW_M, true),
-        combo(1.0, SHARP_LOBE_DRAW_ABOVE_M, true),
-        Hull {
-            ring: kite_ring(
-                centre,
-                world_per_m,
-                row_x(LONG_LOBE_SLOT),
-                LONG_LOBE_APEX_DEG,
-                LONG_LOBE_ARM_M,
-                LONG_LOBE_BULGE_M,
-            ),
-            rings: SHARP_LOBE_RINGS,
-            style: style_for_rings(SHARP_LOBE_RINGS),
-            trace_radius: LONG_LOBE_TRACE_M * world_per_m,
-            trace_side: TraceSide::Inside,
-            draw_radius: LONG_LOBE_DRAW_M * world_per_m,
-            ensure_capture: true,
-        },
-    ]
-}
-
-/// TinyFloor mode's one hull: `TINY_HULL_RADIUS_M` is small enough that
-/// `STRIP_EXTENT_FRAC * extent` sits under `hull_field`'s stroke-depth
-/// floor, so the floor — not the extent term — sets the strip depth here.
-/// No trace/draw radius: this mode is about the floor, not rounding.
-fn tiny_floor_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
-    vec![Hull {
-        ring: regular_ring(
+        level(kite_ring(
             centre,
             world_per_m,
-            DVec2::ZERO,
-            TINY_HULL_RADIUS_M,
-            REGULAR_POINTS,
-        ),
-        rings: TINY_HULL_RINGS,
-        style: style_for_rings(TINY_HULL_RINGS),
-        trace_radius: 0.0,
-        trace_side: TraceSide::Inside,
-        draw_radius: 0.0,
-        ensure_capture: false,
-    }]
-}
-
-/// Vertically mirrors a `kite_ring` about its own apex (`ring[0]`, always
-/// the shape's local origin) — flips which way the body bulges without
-/// moving the apex, so two kites can be placed apex-to-apex (see
-/// `crowding_hulls`).
-fn mirror_kite_ring_ns(ring: &[[f64; 2]]) -> Vec<[f64; 2]> {
-    let apex_y = ring[0][1];
-    ring.iter().map(|&[x, y]| [x, 2.0 * apex_y - y]).collect()
-}
-
-/// Crowding mode's two hulls: identical `CROWDING_APEX_DEG` kites,
-/// `CROWDING_GAP_M` apart along the north-south axis with their apexes
-/// facing each other (one mirrored via `mirror_kite_ring_ns`, one plain) —
-/// each apex is provably the nearest point between the two rings, since
-/// every other vertex sits strictly further from the gap on its own side.
-/// Both use the level-pen policy (`trace_radius == draw_radius`,
-/// `TraceSide::Inside`, `ensure_capture` on): without the fence clip the
-/// self-clamp bloat (see `CROWDING_PEN_M`) would push the two boundaries
-/// across the gap; with it they show two clean parallel lines and both
-/// hulls still come out captured.
-fn crowding_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
-    let half_gap = CROWDING_GAP_M / 2.0;
-    let pen = CROWDING_PEN_M * world_per_m;
-    let ring_a = mirror_kite_ring_ns(&kite_ring(
-        centre,
-        world_per_m,
-        DVec2::new(0.0, -half_gap),
-        CROWDING_APEX_DEG,
-        CROWDING_ARM_M,
-        CROWDING_BULGE_M,
-    ));
-    let ring_b = kite_ring(
-        centre,
-        world_per_m,
-        DVec2::new(0.0, half_gap),
-        CROWDING_APEX_DEG,
-        CROWDING_ARM_M,
-        CROWDING_BULGE_M,
-    );
-    [ring_a, ring_b]
-        .into_iter()
-        .map(|ring| Hull {
-            ring,
-            rings: CROWDING_RINGS,
-            style: style_for_rings(CROWDING_RINGS),
-            trace_radius: pen,
-            trace_side: TraceSide::Inside,
-            draw_radius: pen,
-            ensure_capture: true,
-        })
-        .collect()
+            row_x(-1.5),
+            FITS_MIXED_APEX_DEG,
+            FITS_MIXED_ARM_M,
+            FITS_MIXED_BULGE_M,
+        )),
+        level(fits_lobe_ring(centre, world_per_m, row_x(-0.5))),
+        level(regular_ring(
+            centre,
+            world_per_m,
+            row_x(0.5),
+            FITS_HEXAGON_RADIUS_M,
+            6,
+        )),
+        level(kite_ring(
+            centre,
+            world_per_m,
+            row_x(1.5),
+            FITS_SLIVER_APEX_DEG,
+            FITS_SLIVER_ARM_M,
+            FITS_SLIVER_BULGE_M,
+        )),
+    ]
 }
 
 #[cfg(test)]
@@ -771,17 +405,36 @@ mod tests {
         )
     }
 
+    /// `ring`'s own interior angle at vertex `i`, degrees — the test's own
+    /// geometry, independent of any hull-path machinery.
+    fn interior_angle_at(ring: &[[f64; 2]], i: usize) -> f64 {
+        let n = ring.len();
+        let pt = |p: [f64; 2]| DVec2::new(p[0], p[1]);
+        let v = pt(ring[i]);
+        let prev = (pt(ring[(i + n - 1) % n]) - v).normalize();
+        let next = (pt(ring[(i + 1) % n]) - v).normalize();
+        prev.dot(next).clamp(-1.0, 1.0).acos().to_degrees()
+    }
+
+    /// Whether `ring` turns the same way at every vertex — convex whatever
+    /// its winding.
+    fn is_convex(ring: &[[f64; 2]]) -> bool {
+        let n = ring.len();
+        let pt = |p: [f64; 2]| DVec2::new(p[0], p[1]);
+        let cross = |i: usize| {
+            let (a, b, c) = (pt(ring[i]), pt(ring[(i + 1) % n]), pt(ring[(i + 2) % n]));
+            (b - a).perp_dot(c - b)
+        };
+        let signs: Vec<f64> = (0..n).map(cross).collect();
+        signs.iter().all(|&s| s >= 0.0) || signs.iter().all(|&s| s <= 0.0)
+    }
+
     #[test]
-    fn mode_cycles_off_regular_sliver_pair_gallery_rounded_sharp_lobe_tiny_floor_crowding_off() {
+    fn mode_cycles_off_regular_gallery_fits_off() {
         assert_eq!(Mode::Off.next(), Mode::Regular);
-        assert_eq!(Mode::Regular.next(), Mode::Sliver);
-        assert_eq!(Mode::Sliver.next(), Mode::OverlappingPair);
-        assert_eq!(Mode::OverlappingPair.next(), Mode::Gallery);
-        assert_eq!(Mode::Gallery.next(), Mode::Rounded);
-        assert_eq!(Mode::Rounded.next(), Mode::SharpLobe);
-        assert_eq!(Mode::SharpLobe.next(), Mode::TinyFloor);
-        assert_eq!(Mode::TinyFloor.next(), Mode::Crowding);
-        assert_eq!(Mode::Crowding.next(), Mode::Off);
+        assert_eq!(Mode::Regular.next(), Mode::Gallery);
+        assert_eq!(Mode::Gallery.next(), Mode::Fits);
+        assert_eq!(Mode::Fits.next(), Mode::Off);
     }
 
     #[test]
@@ -805,15 +458,6 @@ mod tests {
     }
 
     #[test]
-    fn sliver_ring_has_four_points() {
-        let camera = test_camera();
-        let centre = camera.pose().centre;
-        let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
-        let ring = sliver_ring(centre, world_per_m);
-        assert_eq!(ring.len(), 4);
-    }
-
-    #[test]
     fn gallery_hulls_selects_every_style_entry_in_ascending_order() {
         let camera = test_camera();
         let centre = camera.pose().centre;
@@ -824,27 +468,6 @@ mod tests {
         for (i, hull) in hulls.iter().enumerate() {
             assert_eq!(hull.style, i as u8);
         }
-    }
-
-    #[test]
-    fn rounded_hulls_are_a_circle_a_capsule_and_the_trace_draw_trio() {
-        let camera = test_camera();
-        let centre = camera.pose().centre;
-        let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
-        let hulls = rounded_hulls(centre, world_per_m);
-
-        assert_eq!(hulls.len(), 5);
-        assert_eq!(hulls[0].ring.len(), 1, "circle: K = 1");
-        assert_eq!(hulls[1].ring.len(), 2, "capsule: K = 2");
-        let trio_radius_m = ROUNDED_TRIO_RADIUS_M * world_per_m;
-        for hull in &hulls[2..] {
-            assert_eq!(hull.ring.len(), REGULAR_POINTS, "trio: same polygon");
-            assert_eq!(hull.draw_radius, trio_radius_m);
-            assert_eq!(hull.trace_side, TraceSide::Inside);
-        }
-        assert_eq!(hulls[2].trace_radius, trio_radius_m, "old inside");
-        assert_eq!(hulls[3].trace_radius, trio_radius_m * 0.5, "old centre");
-        assert_eq!(hulls[4].trace_radius, 0.0, "old outside");
     }
 
     #[test]
@@ -865,153 +488,96 @@ mod tests {
     }
 
     #[test]
-    fn sharp_lobe_hulls_has_five_kites_with_the_expected_dial_combos() {
+    fn fits_hulls_is_four_shapes_at_the_shared_level_pen() {
         let camera = test_camera();
         let centre = camera.pose().centre;
         let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
-        let hulls = sharp_lobe_hulls(centre, world_per_m);
+        let hulls = fits_hulls(centre, world_per_m);
 
-        assert_eq!(hulls.len(), 5);
+        assert_eq!(hulls.len(), 4);
+        let pen = FITS_PEN_M * world_per_m;
         for hull in &hulls {
-            assert_eq!(hull.ring.len(), 4, "every entry is a 4-point kite");
+            assert_eq!(hull.trace_radius, pen, "level pen");
+            assert_eq!(hull.draw_radius, pen, "level pen");
             assert_eq!(hull.trace_side, TraceSide::Inside);
         }
-
-        let trace_m = SHARP_LOBE_TRACE_M * world_per_m;
-        assert_eq!(hulls[0].trace_radius, trace_m);
-        assert!(!hulls[0].ensure_capture);
-        assert_eq!(hulls[0].draw_radius, SHARP_LOBE_DRAW_BELOW_M * world_per_m);
-        assert!(!hulls[1].ensure_capture);
-        assert_eq!(hulls[1].draw_radius, SHARP_LOBE_DRAW_ABOVE_M * world_per_m);
-        assert!(hulls[2].ensure_capture);
-        assert_eq!(hulls[2].draw_radius, SHARP_LOBE_DRAW_BELOW_M * world_per_m);
-        assert!(hulls[3].ensure_capture);
-        assert_eq!(hulls[3].draw_radius, SHARP_LOBE_DRAW_ABOVE_M * world_per_m);
-
-        // Long-thin lobe: its own sharper apex/trace/draw, ensure_capture on.
-        assert!(hulls[4].ensure_capture);
-        assert_eq!(hulls[4].trace_radius, LONG_LOBE_TRACE_M * world_per_m);
-        assert_eq!(hulls[4].draw_radius, LONG_LOBE_DRAW_M * world_per_m);
     }
 
     #[test]
-    fn tiny_floor_hulls_is_one_small_k_gte_3_polygon() {
+    fn fits_mixed_ring_is_convex_with_a_spike_and_a_blunt_corner() {
         let camera = test_camera();
         let centre = camera.pose().centre;
         let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
-        let hulls = tiny_floor_hulls(centre, world_per_m);
-
-        assert_eq!(hulls.len(), 1);
-        assert_eq!(
-            hulls[0].ring.len(),
-            REGULAR_POINTS,
-            "K >= 3: a rounded polygon, not a point/capsule skeleton"
+        let ring = kite_ring(
+            centre,
+            world_per_m,
+            DVec2::ZERO,
+            FITS_MIXED_APEX_DEG,
+            FITS_MIXED_ARM_M,
+            FITS_MIXED_BULGE_M,
         );
-        assert_eq!(hulls[0].draw_radius, 0.0);
-        assert_eq!(hulls[0].trace_radius, 0.0);
-    }
 
-    #[test]
-    fn capture_overlay_off_mode_clears_and_returns_an_empty_suffix() {
-        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
-        let suffix = apply_hulls_with_capture_overlay(&mut engine, Vec::new(), Mode::Off, 1.0);
-        assert_eq!(suffix, "");
-        assert!(engine.hull_captures().is_empty());
-    }
-
-    #[test]
-    fn capture_overlay_reports_the_missed_and_ensure_captured_kites_correctly() {
-        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
-        let camera = test_camera();
-        let centre = camera.pose().centre;
-        let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
-        let hulls = sharp_lobe_hulls(centre, world_per_m);
-
-        let suffix =
-            apply_hulls_with_capture_overlay(&mut engine, hulls, Mode::SharpLobe, world_per_m);
-
-        // The re-apply (uncaptured hulls get WARNING_INDEX) must leave the
-        // capture diagnostics themselves unchanged -- same geometry/dials.
-        let captures = engine.hull_captures();
-        assert_eq!(captures.len(), 5);
+        assert!(is_convex(&ring), "the mixed polygon must be convex");
+        let apex_angle = interior_angle_at(&ring, 0);
+        let base_angle = interior_angle_at(&ring, 2);
         assert!(
-            !captures[0].captured,
-            "ensure_capture off, draw < trace, sharp apex: must miss"
+            (apex_angle - FITS_MIXED_APEX_DEG).abs() < 1.0,
+            "apex angle {apex_angle}, want ~{FITS_MIXED_APEX_DEG}"
         );
         assert!(
-            captures[2].captured,
-            "ensure_capture on: must always capture"
+            (base_angle - 160.0).abs() < 1.0,
+            "base angle {base_angle}, want ~160"
         );
-        assert!(captures[4].captured, "long-thin lobe: ensure_capture on");
-
-        let summary = engine.hull_capture_summary();
-        assert!(summary.captured < summary.total, "at least one miss");
-        assert!(suffix.contains("SharpLobe"));
-        assert!(suffix.contains(&format!("{}/{}", summary.captured, summary.total)));
     }
 
     #[test]
-    fn capture_overlay_tiny_floor_hull_is_trivially_captured() {
-        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+    fn fits_lobe_ring_is_convex_with_a_half_width_well_under_the_pen() {
         let camera = test_camera();
         let centre = camera.pose().centre;
         let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
-        let hulls = tiny_floor_hulls(centre, world_per_m);
+        let ring = fits_lobe_ring(centre, world_per_m, DVec2::ZERO);
 
-        let suffix =
-            apply_hulls_with_capture_overlay(&mut engine, hulls, Mode::TinyFloor, world_per_m);
-
-        assert!(suffix.contains("1/1"));
-        assert!(engine.hull_captures()[0].captured);
-    }
-
-    /// Smallest distance between any vertex of `a` and any vertex of `b` —
-    /// equals the true ring-to-ring (edge-inclusive) distance for
-    /// `crowding_hulls`'s two rings specifically: every vertex of one ring
-    /// sits on its own side of the gap, so no edge ever interpolates closer
-    /// than its own ring's nearest vertex.
-    fn min_ring_pair_distance(a: &[[f64; 2]], b: &[[f64; 2]]) -> f64 {
-        a.iter()
-            .flat_map(|&pa| b.iter().map(move |&pb| (pa, pb)))
-            .map(|([ax, ay], [bx, by])| ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt())
-            .fold(f64::INFINITY, f64::min)
-    }
-
-    #[test]
-    fn crowding_hulls_is_two_facing_kites_captured_with_the_intended_ring_gap() {
-        let camera = test_camera();
-        let centre = camera.pose().centre;
-        let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
-        let hulls = crowding_hulls(centre, world_per_m);
-
-        assert_eq!(hulls.len(), 2);
-        for hull in &hulls {
-            assert!(hull.ring.len() >= 3, "K >= 3: kites, not skeleton shapes");
-            assert!(hull.ensure_capture);
-            assert_eq!(hull.trace_side, TraceSide::Inside);
-            assert_eq!(hull.trace_radius, hull.draw_radius, "level pen");
-        }
-
-        let gap = min_ring_pair_distance(&hulls[0].ring, &hulls[1].ring);
-        let expected = CROWDING_GAP_M * world_per_m;
+        assert!(is_convex(&ring), "the lobe ring must be convex");
+        let tip = ring.len() - 1;
+        let half = (interior_angle_at(&ring, tip) / 2.0).to_radians();
+        let half_width_at_pen_depth = FITS_PEN_M * half.sin();
         assert!(
-            (gap - expected).abs() < expected * 1e-9,
-            "ring-to-ring gap: got {gap}, expected {expected}"
+            half_width_at_pen_depth < 0.5 * FITS_PEN_M,
+            "half-width {half_width_at_pen_depth}m at one pen depth, want well under {FITS_PEN_M}m"
         );
     }
 
     #[test]
-    fn capture_overlay_crowding_hulls_are_both_captured() {
-        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+    fn fits_hexagon_ring_has_an_inradius_over_the_pen() {
         let camera = test_camera();
         let centre = camera.pose().centre;
         let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
-        let hulls = crowding_hulls(centre, world_per_m);
+        let ring = regular_ring(centre, world_per_m, DVec2::ZERO, FITS_HEXAGON_RADIUS_M, 6);
 
-        let suffix =
-            apply_hulls_with_capture_overlay(&mut engine, hulls, Mode::Crowding, world_per_m);
+        // A regular hexagon's inradius is its circumradius * cos(30deg).
+        let inradius_m = FITS_HEXAGON_RADIUS_M * (std::f64::consts::PI / 6.0).cos();
+        assert!(
+            inradius_m > FITS_PEN_M,
+            "inradius {inradius_m}m must clear the pen {FITS_PEN_M}m"
+        );
+        assert_eq!(ring.len(), 6);
+    }
 
-        assert!(suffix.contains("2/2"));
-        assert!(engine.hull_captures().iter().all(|c| c.captured));
+    #[test]
+    fn fits_sliver_ring_collapses_under_the_scene_pen() {
+        // Inradius from apex/arm/bulge alone, this test's own geometry.
+        let half = (FITS_SLIVER_APEX_DEG / 2.0).to_radians();
+        let wing = DVec2::new(
+            FITS_SLIVER_ARM_M * half.sin(),
+            FITS_SLIVER_ARM_M * half.cos(),
+        );
+        let base_y = wing.y + FITS_SLIVER_BULGE_M;
+        let base_rate = wing.x / DVec2::new(-wing.x, FITS_SLIVER_BULGE_M).length();
+        let junction_y = base_rate * base_y / (half.sin() + base_rate);
+        let inradius_m = junction_y * half.sin();
+        assert!(
+            inradius_m < FITS_PEN_M,
+            "inradius {inradius_m}m must sit under the pen {FITS_PEN_M}m"
+        );
     }
 }
