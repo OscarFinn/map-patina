@@ -3,8 +3,7 @@
 
 // Per-fragment hull inputs shared by the effect functions. `edge_col`/
 // `edge_a` and `grad_col`/`grad_a` are the ramp texture sampled at columns 0
-// and `d` respectively (`hull_ramp::bake_ramp`'s bake, sRGB texture already
-// decodes to linear).
+// and `d` (sRGB texture, so already linear after `textureLoad`).
 struct HullSample {
     d: f32, // Edge distance: 0 at hull edge -> 1 at strip depth.
     ring_count: f32, // Ring count at this fragment, whole + fractional.
@@ -22,9 +21,9 @@ fn interior_fade(d: f32) -> f32 {
     return mix(1.0, MASTER_INTERIOR_FADE, d);
 }
 
-// 1: edge->interior gradient, replacing the old glow. `grad_a` is already
-// the baked weight (edge alpha at d=0, interior alpha at d=1) — it must not
-// be multiplied by edge_a again, or the edge term would square.
+// 1: edge->interior gradient. `grad_a` is already the baked weight (edge
+// alpha at d=0, interior alpha at d=1) — must not be multiplied by edge_a
+// again, or the edge term would square.
 fn effect_gradient(color: vec3f, sample: HullSample) -> vec3f {
     let weight = sample.grad_a * interior_fade(sample.d);
     return mix(color, sample.grad_col, weight);
@@ -33,8 +32,8 @@ fn effect_gradient(color: vec3f, sample: HullSample) -> vec3f {
 const RING_PITCH: f32 = 0.25; // Ring spacing, edge-distance units.
 const RING_DUTY: f32 = 0.15; // Ring band width as a fraction of RING_PITCH.
 const RING_ALPHA: f32 = 0.18; // Ring layer's mix toward its colour.
-// Ring/border colour source: false mixes toward edge_col (the rim colour,
-// today's look), true toward grad_col (the ramp at the fragment's own d).
+// Ring/border colour source: false = edge_col (rim colour), true = grad_col
+// (ramp at this fragment's own d).
 const RING_BORDER_FROM_GRADIENT: bool = true;
 
 // Colour rings/border mix toward, per RING_BORDER_FROM_GRADIENT.

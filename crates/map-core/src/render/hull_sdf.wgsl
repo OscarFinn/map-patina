@@ -4,15 +4,11 @@
 // contract as strength.wgsl's.
 var<immediate> transform: mat4x4f;
 
-// Per-hull metadata: `offset`/`count` index this hull's ring within
-// `vertices`; `bbox_min`/`bbox_max` (anchor-relative, already inflated by
-// `radius`) place the instanced unit quad; `strip_depth`/`rings_q`/`style`/
-// `radius` bake the per-hull curve/wire/shape values this shader's fragment
-// reads. `fence_offset`/`fence_count` index the optional fence ring the same
-// way, right after this hull's core points; `fence_count == 0` means no
-// fence. Flat scalars throughout (no vec2/vec4 members) so its layout
-// matches `HullRecord`'s `#[repr(C)]` byte-for-byte with no host/device
-// padding mismatch to reason about.
+// Per-hull metadata. `offset`/`count` index this hull's ring in `vertices`;
+// `bbox_min`/`bbox_max` (anchor-relative) place the instanced quad;
+// `strip_depth`/`rings_q`/`style`/`radius` bake this hull's curve/shape
+// values; `fence_offset`/`fence_count` index an optional fence ring the
+// same way (0 = none). Flat scalars match `HullRecord`'s `#[repr(C)]` layout.
 struct HullRecord {
     offset: u32,
     count: u32,
@@ -68,16 +64,10 @@ struct PolyEval {
 }
 
 // Exact convex-polygon SDF for the ring at `vertices[offset..offset+count]`:
-// unsigned = min distance to each edge segment; inside = conjunction of
-// half-plane tests (the ring winds CCW — see hull_field.rs's
-// normalize_winding/edge_inward_normals — so the interior sits left of every
-// directed edge). Loop bound is the ring's own vertex count, no fixed
-// unroll cap. count == 1 (circle) needs its own branch: the loop's
-// degenerate a==b segment divides by zero; count == 2 (capsule) needs
-// none — a 2-point "polygon" never satisfies the half-plane conjunction off
-// its own segment, so every fragment falls through to the caller's
-// r-comparison, which is exactly a capsule's SDF. Shared by the draw
-// polygon and the optional fence polygon (`fs_main`).
+// unsigned = min distance to each edge; inside = conjunction of half-plane
+// tests (ring winds CCW, interior left of every directed edge). count == 1
+// is circle-cased (a==b would divide by zero); count == 2 falls through to
+// the caller's r-comparison, i.e. a capsule SDF. Shared by draw + fence.
 fn poly_eval(p: vec2f, offset: u32, count: u32) -> PolyEval {
     var edge_dist = 3.4e38;
     var inside = true;
@@ -101,8 +91,8 @@ fn poly_eval(p: vec2f, offset: u32, count: u32) -> PolyEval {
 fn fs_main(in: VsOut) -> @location(0) vec4f {
     let record = records[in.hull_index];
 
-    // Rounding radius (plan §2): interior depth = polygon depth + r,
-    // inflation ring = r - outside distance, else discard.
+    // Rounding radius: interior depth = polygon depth + r; outside the
+    // polygon, r - distance, else discard.
     let draw = poly_eval(in.world_pos, record.offset, record.count);
     let r = record.radius;
     var draw_depth: f32;
@@ -114,10 +104,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
         discard;
     }
 
-    // Fence clip: the data ring dilated by
-    // the hull's clearance budget, bounding the drawn shape so neighbours
-    // never overlap. fence_count > 0u implies >= 3 — fences only exist for
-    // real rings, see hull_field.rs's build_records.
+    // Fence clip: the data ring dilated by the hull's clearance budget,
+    // bounding the drawn shape so neighbours never overlap. fence_count > 0u
+    // implies >= 3 — fences only exist for real rings.
     var depth = draw_depth;
     if record.fence_count > 0u {
         let fence = poly_eval(in.world_pos, record.fence_offset, record.fence_count);

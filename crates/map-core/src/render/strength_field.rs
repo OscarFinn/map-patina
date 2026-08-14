@@ -16,16 +16,14 @@ use wgpu::{
 use crate::camera::Camera;
 
 /// Offscreen texture format the strength pass renders into and the tile
-/// shaders sample. Four channels: R = patina strength (this module's
-/// pipeline), G = hull edge-distance gradient, B = hull ring count
-/// (quantised), A = hull style index (`hull_field`'s pipeline, same target,
-/// disjoint write mask).
+/// shaders sample. Four channels: R = patina strength (this pipeline);
+/// G/B/A = hull edge-distance gradient, ring count, and style index
+/// (`hull_field`'s pipeline, same target, disjoint write mask).
 pub(super) const STRENGTH_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 
 /// One strength-field cell: a boundary ring (normalized-mercator world
-/// coords, convex, >= 3 points) plus a 0-255 strength. The app supplies
-/// these — H3 cell boundaries in production — but this type carries no
-/// knowledge of that; it's just a ring and a strength.
+/// coords, convex, >= 3 points) plus a 0-255 strength — H3 cell boundaries
+/// in production, but this type carries no such knowledge itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PatinaCell {
     pub ring: Vec<[f64; 2]>,
@@ -196,13 +194,11 @@ pub(super) fn create_strength_target(
     (view, bind_group)
 }
 
-/// Builds the strength pass's own render pipeline: transforms + writes
-/// strength into R only (write mask) — G/B/A are `hull_field`'s pipeline's
-/// channels, drawn separately into this same target. No depth/stencil (the
-/// pass carries no such attachment), replace blend (each cell's texel is
-/// this frame's only write). Immediate block is the same size as the tile
-/// pipelines' (one `mat4x4f` transform — see
-/// `super::TILE_TRANSFORM_IMMEDIATE_BYTES`).
+/// Builds the strength pass's render pipeline: writes strength into R only
+/// (write mask) — G/B/A belong to `hull_field`'s pipeline on the same
+/// target. No depth/stencil; replace blend, each cell's texel is this
+/// frame's only write. Immediate block matches the tile pipelines'
+/// (`super::TILE_TRANSFORM_IMMEDIATE_BYTES`).
 pub(super) fn build_pipeline(device: &Device) -> RenderPipeline {
     let shader = device.create_shader_module(ShaderModuleDescriptor {
         label: Some("Strength Field Shader"),

@@ -1,4 +1,4 @@
-// New-system hull fill — see hull_fill.rs's build_pipeline.
+// Hull fill pass — see hull_fill.rs's build_pipeline.
 
 // Per-set placement transform: camera matrix x anchor-translation, same
 // contract as hull_sdf.wgsl's.
@@ -16,10 +16,9 @@ struct FillPoint {
 }
 
 // One convex stroke piece of a hull's ink: the moved polygon's interior
-// (`PIECE_POLY` — `offset`/`count` index `points`, each point carrying its
-// own radius) or one stroked edge (the segment `a`-`b` with a radius per
-// end). Flat scalars throughout so its layout matches `FillPiece`'s
-// `#[repr(C)]` byte-for-byte.
+// (`PIECE_POLY` — `offset`/`count` index `points`, each with its own
+// radius) or one stroked edge (segment `a`-`b`, radius per end). Flat
+// scalars match `FillPiece`'s `#[repr(C)]` layout.
 struct FillPiece {
     kind: u32,
     offset: u32,
@@ -33,10 +32,9 @@ struct FillPiece {
 }
 
 // Per-hull metadata: `piece_offset`/`piece_count` index this hull's run of
-// `pieces`; `bbox_min`/`bbox_max` (anchor-relative, already covering every
-// piece's stroke) place the instanced unit quad; `strip_depth`/`rings_q`/
-// `style` bake the per-hull curve/wire values the fragment reads. Flat
-// scalars, same reason as above.
+// `pieces`; `bbox_min`/`bbox_max` (anchor-relative, covers every piece's
+// stroke) place the instanced quad; `strip_depth`/`rings_q`/`style` bake
+// the per-hull curve/wire values. Flat scalars match `FillRecord`'s layout.
 struct FillRecord {
     piece_offset: u32,
     piece_count: u32,
@@ -88,10 +86,9 @@ fn segment_distance(p: vec2f, a: vec2f, b: vec2f) -> f32 {
 }
 
 // How deep `p` sits inside the moved polygon at `points[offset..offset+count]`
-// — the distance to the nearest edge plus the stroke radius interpolated to
-// that edge's own nearest point. Negative outside the run, where the per-edge
-// capsules own the ink. Even-odd crossings decide inside, so the run may be
-// non-convex: the moved points squash flat where the shape pinches.
+// — nearest-edge distance plus the stroke radius interpolated to that edge's
+// nearest point; negative outside the run (per-edge capsules own the ink
+// there). Even-odd crossings decide inside, so the run may be non-convex.
 fn poly_depth(p: vec2f, offset: u32, count: u32) -> f32 {
     var best = 3.4e38;
     var radius = 0.0;
@@ -126,12 +123,9 @@ fn poly_depth(p: vec2f, offset: u32, count: u32) -> f32 {
 }
 
 // How deep `p` sits inside the uneven capsule `a`-`b` with end radii
-// `ra`/`rb` — the convex hull of the two end discs. Past either tangent
-// contact point the nearest boundary is that end's own circle; between them
-// it is the tangent line on `p`'s side, which leans in towards the narrower
-// end. A segment shorter than the radii differ by has one disc swallowing
-// the other, which covers the degenerate `a == b` piece (a disc) too. Ported
-// from hull_outline.rs's `uneven_capsule_distance`, sign flipped.
+// `ra`/`rb`. Past either tangent point, nearest boundary is that end's own
+// circle; between them it's the tangent line on `p`'s side. A segment
+// shorter than |ra - rb| degenerates to one disc (covers `a == b` too).
 fn capsule_depth(p: vec2f, a: vec2f, b: vec2f, ra: f32, rb: f32) -> f32 {
     let d = b - a;
     let len = length(d);

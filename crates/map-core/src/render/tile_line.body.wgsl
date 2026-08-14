@@ -1,13 +1,11 @@
 // Per-tile placement transform, same contract as tile_fill.wgsl's.
 var<immediate> transform: mat4x4f;
 
-// Half-width per `style::Paint` row (line rows 0-10 + the debug row; fill-row
-// slots stay zero, never indexed), in tile-local (normalized mercator) units,
-// re-evaluated and re-uploaded once per frame from `style::width_px` at the
-// camera's current zoom — see `render::mod`'s doc.
-// Only `.x` of each slot is used; array-of-vec4 (not array<f32>) sidesteps
-// WGSL's 16-byte-stride rule for scalar arrays in uniform buffers.
-// 21: must match `Paint::COUNT`.
+// Half-width per `style::Paint` row (line rows 0-10 + debug row; fill-row
+// slots stay zero), in tile-local (normalized mercator) units. Re-uploaded
+// once per frame from `style::width_px` at the camera's current zoom. Only
+// `.x` of each slot is used — array-of-vec4 (not array<f32>) sidesteps
+// WGSL's uniform-buffer stride rule. 21 must match `Paint::COUNT`.
 @group(0) @binding(0)
 var<uniform> half_widths: array<vec4f, 21>;
 
@@ -17,17 +15,15 @@ var<uniform> half_widths: array<vec4f, 21>;
 var lut: texture_2d<f32>;
 
 // Patina strength field, written by the strength pass earlier this frame.
-// R = patina strength (unread here); G = hull edge distance, B = hull ring
-// count, A = hull style-table index (`hull_field`'s pipeline). `textureLoad`
-// needs no sampler.
+// R = patina strength; G = hull edge distance; B = hull ring count; A =
+// hull style-table index. `textureLoad` needs no sampler.
 @group(2) @binding(0)
 var strength_tex: texture_2d<f32>;
 
 // Hull style ramp: `Hull::style` indexed row (y), edge-distance step (x,
-// t = x/255). RGB the ramp colour (Srgb format, so `textureLoad` returns it
-// already linear), A the ramp alpha. Baked CPU-side (`hull_ramp::bake_ramp`):
-// OKLCH-interpolated colour, curve-shaped t, alpha lerped plain. An unset
-// style row bakes all-zero -> alpha 0, invisible by construction.
+// t = x/255). RGB is the ramp colour (Srgb texture, so `textureLoad` already
+// returns linear); A is ramp alpha. Baked CPU-side (`hull_ramp::bake_ramp`,
+// OKLCH-interpolated, curve-shaped t); an unset style row bakes all-zero.
 @group(3) @binding(0)
 var hull_styles: texture_2d<f32>;
 

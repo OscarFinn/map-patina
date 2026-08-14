@@ -1,8 +1,6 @@
-//! Tile cache bookkeeping: which tiles are loaded, which are missing and should
-//! be requested this frame, which are already in flight, and which have gone
-//! stale enough to evict. Generic over the stored value so this is testable
-//! with no GPU device — `Engine` is the only caller that ever instantiates it
-//! with a real GPU-buffer payload.
+//! Tile cache bookkeeping: which tiles are loaded, missing and requestable
+//! this frame, in flight, or stale enough to evict. Generic over the stored
+//! value — testable with no GPU device; `Engine` is the only real caller.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -39,16 +37,11 @@ struct Entry<V> {
     last_resident: u64,
 }
 
-/// Keyed by `TileId`. One frame is one `begin_frame` call: it advances the tick
-/// and refreshes every cached, currently-resident entry's recency, giving
-/// `evict_above_cap` its least-recently-resident ordering.
-///
-/// `absent` is the tombstone set: tiles whose load attempt failed permanently.
-/// `missing` skips them for good — no expiry, the tile set is static within a
-/// session. `retry` is the transient counterpart: tiles due another attempt only
-/// after their backoff's not-before instant passes. Neither set is ever pruned:
-/// only tiles that entered a resident set are ever attempted, so each stays a
-/// few thousand ids at most.
+/// Keyed by `TileId`. One frame is one `begin_frame` call, advancing the tick
+/// and refreshing resident entries' recency for `evict_above_cap`'s ordering.
+/// `absent`/`retry` track permanently- and transiently-failed tiles
+/// respectively; neither is ever pruned, but only ever-resident tiles are
+/// attempted, so each stays a few thousand ids at most.
 pub(crate) struct TileCache<V> {
     entries: HashMap<TileId, Entry<V>>,
     absent: HashSet<TileId>,
@@ -124,11 +117,10 @@ impl<V> TileCache<V> {
         self.entries.get(&id).map(|e| &e.value)
     }
 
-    /// Starts a new frame: bumps the recency clock and refreshes every cached
-    /// `resident` tile — and each one's cached ancestors up to z0 — as freshly
-    /// used, so `evict_above_cap` sheds unrelated tiles before a fallback
-    /// ancestor. At most 15 parent hops per tile. Call once per frame, before
-    /// `missing`/`insert`/`evict_above_cap`.
+    /// Starts a new frame: refreshes every cached `resident` tile — and its
+    /// cached ancestors up to z0, at most 15 hops — as freshly used, so
+    /// `evict_above_cap` sheds unrelated tiles before a fallback ancestor.
+    /// Call once per frame, before `missing`/`insert`/`evict_above_cap`.
     pub fn begin_frame(&mut self, resident: &[TileId]) {
         self.tick += 1;
         for id in resident {

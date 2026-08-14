@@ -19,16 +19,13 @@ pub(super) struct PathPoint {
 /// inward, in ring order, wound counter-clockwise.
 pub(super) type TracePath = Vec<PathPoint>;
 
-/// Trace path of convex `ring` (any winding, K >= 1) at radius `trace`: each
-/// ring point slid along its inward bisector by `trace`, stopping early where
-/// it reaches the middle of the shape or where its edge would fold.
-/// `trace` clamps at 0. A ring with no interior to slide into (K < 3, or
-/// K >= 3 with vanishing area) is its own path, every point fitting 0 —
-/// the engine's existing K < 3 rule: a point or a segment has no inside.
-/// Two passes: every point's slide is chosen on its own, then any point that
-/// dived past its neighbours is pulled back onto their chord. `fitted` is
-/// read off the final position, so the circle a point carries is the one that
-/// fits where it actually ended up.
+/// Trace path of convex `ring` (K >= 1, any winding) at radius `trace`
+/// (clamped at 0): each point slides along its inward bisector, stopping
+/// early at the shape's middle or where its edge would fold. K < 3, or
+/// vanishing area, has no interior — the path is the ring itself, fitting 0
+/// everywhere. Two passes: slides are chosen independently, then any point
+/// that dived past its neighbours is pulled onto their chord; `fitted` is
+/// read off the final position.
 pub(super) fn trace_path(ring: &[[f64; 2]], trace: f64) -> TracePath {
     build_path(ring, trace).0
 }
@@ -106,15 +103,13 @@ fn edge_lines(pts: &[DVec2]) -> Vec<EdgeLine> {
         .collect()
 }
 
-/// Ring point `i`'s own slide: along the bisector of its two edges, by
-/// `trace` or to the middle, whichever comes first.
-/// The middle is where a wall other than its own two becomes as near: its own
-/// walls fall behind at `sin_half` per unit travelled and edge `l` at
-/// `n_l . bisector`, so the two meet after `gap_l / (sin_half - n_l .
-/// bisector)`, and only ever ahead of the point where that closing rate is
-/// positive.
-/// A zero-width spike (its two edges facing exactly opposite) has no bisector
-/// to travel: the point stays put.
+/// Ring point `i`'s own slide: along its two edges' bisector, by `trace` or
+/// to the middle, whichever is nearer. The middle is where another wall
+/// becomes as near as its own two: own walls recede at `sin_half` per unit
+/// travelled, wall `l` at `n_l . bisector`, so they meet after
+/// `gap_l / (sin_half - n_l . bisector)` — only ahead of the point where
+/// that closing rate is positive. A zero-width spike (edges facing exactly
+/// opposite) has no bisector: the point stays put.
 fn desired_slide(pts: &[DVec2], edges: &[EdgeLine], i: usize, trace: f64) -> Slide {
     let k = pts.len();
     let prev = (i + k - 1) % k;
@@ -141,14 +136,12 @@ fn desired_slide(pts: &[DVec2], edges: &[EdgeLine], i: usize, trace: f64) -> Sli
 
 /// Pulls back every point that landed inside the chord through its two
 /// neighbours, until none does; returns the passes that changed something.
-/// A point past that chord has turned its own corner inside out — the notch
-/// this repairs — so it slides back along its own bisector to sit exactly on
-/// the chord, the nearest position on its own line that its neighbours agree
-/// with.
-/// The loop settles: a pull only ever moves a point back outward, it only
-/// touches the chords its two neighbours read, and the ring's own points
-/// satisfy every chord (the ring is convex), so the slides descend
-/// monotonically to the deepest configuration every chord agrees on.
+/// A point past its chord has turned its own corner inside out — the notch
+/// this repairs — so it slides back along its bisector onto the chord. The
+/// loop settles: each pull only moves a point outward and only touches
+/// chords its neighbours read, and the ring's own convex points satisfy
+/// every chord, so slides descend monotonically to a configuration every
+/// chord agrees on.
 fn repair_chords(pts: &[DVec2], slides: &mut [Slide], eps: f64) -> usize {
     let k = pts.len();
     for pass in 0..k {
@@ -452,11 +445,10 @@ mod tests {
 
     #[test]
     fn a_thin_kite_squashes_onto_its_axis_in_order() {
-        // 20-degree kite, trace 4 past its ~1.63 inradius: the wings and the
-        // base run out of shape first and stop on the axis of symmetry, while
-        // the apex spends its whole trace running up the axis it already sits
-        // on. The polygon flattens to a spine, still in ring order — apex
-        // end, out, base end, back.
+        // 20-degree kite, trace 4 past its ~1.63 inradius: the wings and base
+        // run out of shape first and stop on the axis of symmetry, while the
+        // apex spends its whole trace running up the axis it already sits on.
+        // The polygon flattens to a spine, still in ring order.
         let trace = 4.0;
         let ring = kite_ring(20.0, 10.0, 2.0);
         let path = trace_path(&ring, trace);
@@ -480,11 +472,10 @@ mod tests {
 
     #[test]
     fn every_moved_point_fits_inside_the_ring_by_no_more_than_the_trace() {
-        // The separation guarantee's own ground: a point's fitted size is
-        // the circle that fits at it, so the ink around it (at or below that
-        // size) can never leave the ring. It never exceeds the trace either,
-        // since a point travels at most `trace` and never gains more distance
-        // from its own walls than it travels.
+        // The separation guarantee's own ground: a point's fitted size is the
+        // circle that fits at it, so ink at or below that size never leaves
+        // the ring. Fitted never exceeds `trace` either, since a point never
+        // gains more distance from its own walls than it travels.
         for ring in sweep_rings() {
             for &trace in &[0.0, 0.25, 1.0, 3.0, 7.5, 25.0] {
                 let path = trace_path(&ring, trace);

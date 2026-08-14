@@ -6,11 +6,10 @@ use crate::oklab::{self, Oklch};
 
 /// One style entry crossing the FFI boundary: edge quad (colour+alpha at
 /// d=0), interior quad (colour+alpha at d=1), params quad (byte 0 = curve
-/// ID, byte 1 = gradient span — 0 = unset = full strip, 1-255 = `value/255`
-/// of the strip — byte 2 = hue travel direction (0 = shortest arc, 1 =
-/// anticlockwise, 2 = clockwise, 3 = longest arc; unknown = shortest) —
-/// byte 3 reserved zero). 12 bytes total — FFI contract source of truth:
-/// `map_ffi::hulls::map_set_hull_styles`'s doc comment.
+/// ID, byte 1 = gradient span, byte 2 = hue direction, byte 3 reserved
+/// zero — encodings on `HullCurve`/`HullHueDirection`). 12 bytes total;
+/// FFI contract source of truth: `map_ffi::hulls::map_set_hull_styles`'s
+/// doc comment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HullStyleEntry {
     pub edge: [u8; 4],
@@ -134,10 +133,9 @@ pub const RAMP_STYLE_CAP: usize = 256;
 const ACHROMATIC_CHROMA_EPS: f32 = 1e-4;
 
 /// Bakes `entries` into a `RAMP_STYLE_CAP`(style) x `RAMP_STEPS`(t) RGBA byte
-/// buffer, row-major (row = style index, column = t step). Rows beyond
-/// `entries.len()` are all-zero — an unset style reads alpha 0, invisible by
-/// construction. Entries past `RAMP_STYLE_CAP` are dropped (the FFI/engine
-/// cap already enforces this; defensive here).
+/// buffer, row-major. Rows beyond `entries.len()` are all-zero (alpha 0,
+/// invisible). Entries past `RAMP_STYLE_CAP` are dropped defensively — the
+/// FFI/engine cap already enforces this.
 pub fn bake_ramp(entries: &[HullStyleEntry]) -> Vec<u8> {
     let mut ramp = vec![0u8; RAMP_STYLE_CAP * RAMP_STEPS * 4];
     for (row, entry) in entries.iter().take(RAMP_STYLE_CAP).enumerate() {
@@ -189,12 +187,11 @@ fn bake_row(row: &mut [u8], entry: &HullStyleEntry) {
     warn_if_clamped(entry, interior, "interior");
 }
 
-/// The hue each endpoint contributes to the lerp, and whether there is no
-/// arc to travel at all: an achromatic endpoint (C at or below
-/// [`ACHROMATIC_CHROMA_EPS`]) has no meaningful hue of its own, so it adopts
-/// the other endpoint's instead of lerping toward whatever noise `atan2`
-/// produced near zero chroma — direction never applies here, since both
-/// ends are the same hue by construction.
+/// The hue each endpoint contributes to the lerp, and whether there's no
+/// arc to travel: an achromatic endpoint (C <= [`ACHROMATIC_CHROMA_EPS`])
+/// has no meaningful hue, so it adopts the other endpoint's rather than
+/// lerping toward `atan2` noise near zero chroma. Direction never applies
+/// then — both ends are the same hue by construction.
 fn resolve_hues(edge: Oklch, interior: Oklch) -> (f32, f32, bool) {
     let edge_achromatic = edge.c <= ACHROMATIC_CHROMA_EPS;
     let interior_achromatic = interior.c <= ACHROMATIC_CHROMA_EPS;
@@ -210,10 +207,9 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 }
 
 /// Remaps linear strip progress `t` (0-1) by the params byte-1 span: 0 =
-/// unset = identity (gradient spans the full strip); 1-255 stretches `t` so
-/// the curve completes over `span/255` of the strip, holding at 1.0 (the
-/// interior) past it. Applied before the curve so the curve always shapes a
-/// 0-1 ramp regardless of span.
+/// unset = identity (full strip); 1-255 stretches `t` so the curve
+/// completes over `span/255` of the strip, holding at 1.0 past it. Applied
+/// before the curve so the curve always shapes a plain 0-1 ramp.
 fn apply_span(t: f32, span_byte: u8) -> f32 {
     if span_byte == 0 {
         t
