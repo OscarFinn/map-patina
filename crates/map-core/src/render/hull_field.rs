@@ -50,6 +50,37 @@ pub enum TraceSide {
     Outside,
 }
 
+/// Where a hull's line runs against its data ring. The offset is always the
+/// pen's own radius — there is no separate trace length on this dial:
+/// `Inside` puts the ink's outer edge on the ring (the default look),
+/// `Centre` straddles it, `Outside` puts the ink's inner edge on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HullAlign {
+    #[default]
+    Inside,
+    Centre,
+    Outside,
+}
+
+impl Hull {
+    /// Sets `draw_radius`/`trace_radius`/`trace_side` from a pen WIDTH
+    /// (world units) and where its line runs against the ring: the pen's
+    /// radius is half the width, and `align` turns that radius into a trace
+    /// offset rather than a length of its own. The one derivation both the
+    /// desktop harness and the FFI drive their dials through.
+    pub fn set_pen_align(&mut self, pen_width: f64, align: HullAlign) {
+        self.draw_radius = 0.5 * pen_width;
+        self.trace_radius = match align {
+            HullAlign::Centre => 0.0,
+            HullAlign::Inside | HullAlign::Outside => self.draw_radius,
+        };
+        self.trace_side = match align {
+            HullAlign::Outside => TraceSide::Outside,
+            HullAlign::Inside | HullAlign::Centre => TraceSide::Inside,
+        };
+    }
+}
+
 /// Per-hull capture outcome, a build-time diagnostic — world units,
 /// index-aligned with the hull list `build_records` was given. The FFI
 /// layer converts to metres for its own dev-only getter.
@@ -1146,6 +1177,37 @@ mod tests {
             fit: StrokeFit::Adjusting,
             draw: 1.0,
             ensure_capture: false,
+        }
+    }
+
+    #[test]
+    fn set_pen_align_produces_the_documented_field_triples() {
+        // Pen 0 included: the degenerate case where inside/centre/outside
+        // all collapse to the same zero radii, side still tracks align.
+        for &pen_width in &[0.0, 20.0] {
+            let draw_radius = 0.5 * pen_width;
+            let mut hull = plain_hull(axis_square(0.0), 0.0);
+
+            hull.set_pen_align(pen_width, HullAlign::Inside);
+            assert_eq!(
+                (hull.draw_radius, hull.trace_radius, hull.trace_side),
+                (draw_radius, draw_radius, TraceSide::Inside),
+                "inside, pen {pen_width}"
+            );
+
+            hull.set_pen_align(pen_width, HullAlign::Centre);
+            assert_eq!(
+                (hull.draw_radius, hull.trace_radius, hull.trace_side),
+                (draw_radius, 0.0, TraceSide::Inside),
+                "centre, pen {pen_width}"
+            );
+
+            hull.set_pen_align(pen_width, HullAlign::Outside);
+            assert_eq!(
+                (hull.draw_radius, hull.trace_radius, hull.trace_side),
+                (draw_radius, draw_radius, TraceSide::Outside),
+                "outside, pen {pen_width}"
+            );
         }
     }
 

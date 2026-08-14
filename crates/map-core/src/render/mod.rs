@@ -66,7 +66,7 @@ use gpu_tile::GpuTile;
 use strength_field::PatinaMesh;
 use tile_cache::TileCache;
 
-pub use hull_field::{Hull, HullCapture, HullCaptureSummary, TraceSide};
+pub use hull_field::{Hull, HullAlign, HullCapture, HullCaptureSummary, TraceSide};
 pub use hull_outline::StrokeFit;
 pub use hull_ramp::HullStyleEntry;
 pub use strength_field::PatinaCell;

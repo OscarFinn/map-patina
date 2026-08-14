@@ -17,7 +17,7 @@ use winit::window::{Window, WindowId};
 use map_core::camera::{Camera, Pose, Viewport, world_units_per_metre, world_y_to_lat};
 use map_core::inertia::Inertia;
 use map_core::patina::Theme;
-use map_core::render::{Engine, Hull, StrokeFit, TraceSide};
+use map_core::render::{Engine, Hull, HullAlign, StrokeFit};
 use map_core::tiles::{DiskTileSource, HttpTileSource};
 
 /// Base window title — `hull_demo::cycle`'s mode suffix appends after this
@@ -153,32 +153,22 @@ pub struct App {
     hull_dials: HullDials,
 }
 
-/// Where a hull's line runs against its data ring. The offset itself is
-/// derived from the pen, never dialled: `Inside` and `Outside` slide the line
-/// the pen's own radius in or out, `Centre` leaves it on the ring.
-#[derive(Clone, Copy, PartialEq)]
-enum Align {
-    Inside,
-    Centre,
-    Outside,
+/// `HullAlign`'s window-title name — the harness's own display concern, the
+/// core type carries no strings.
+fn align_name(align: HullAlign) -> &'static str {
+    match align {
+        HullAlign::Inside => "inside",
+        HullAlign::Centre => "centre",
+        HullAlign::Outside => "outside",
+    }
 }
 
-impl Align {
-    fn name(&self) -> &'static str {
-        match self {
-            Align::Inside => "inside",
-            Align::Centre => "centre",
-            Align::Outside => "outside",
-        }
-    }
-
-    /// The next alignment round the cycle, forwards or back.
-    fn cycled(self, forward: bool) -> Align {
-        match (self, forward) {
-            (Align::Inside, true) | (Align::Outside, false) => Align::Centre,
-            (Align::Centre, true) | (Align::Inside, false) => Align::Outside,
-            (Align::Outside, true) | (Align::Centre, false) => Align::Inside,
-        }
+/// The next alignment round the `[`/`]` cycle, forwards or back.
+fn align_cycled(align: HullAlign, forward: bool) -> HullAlign {
+    match (align, forward) {
+        (HullAlign::Inside, true) | (HullAlign::Outside, false) => HullAlign::Centre,
+        (HullAlign::Centre, true) | (HullAlign::Inside, false) => HullAlign::Outside,
+        (HullAlign::Outside, true) | (HullAlign::Centre, false) => HullAlign::Inside,
     }
 }
 
@@ -190,7 +180,7 @@ impl Align {
 #[derive(Clone, Copy)]
 struct HullDials {
     pen_m: Option<f64>,
-    align: Option<Align>,
+    align: Option<HullAlign>,
     draw: Option<f64>,
     adjusting: bool,
 }
@@ -211,7 +201,7 @@ const PEN_STEP_M: f64 = 2.0;
 const PEN_SEED_M: f64 = 20.0;
 
 /// The alignment the first press of either cycle key seeds.
-const ALIGN_SEED: Align = Align::Inside;
+const ALIGN_SEED: HullAlign = HullAlign::Inside;
 
 /// Draw step per key press and the multiplier the first press seeds.
 const DRAW_STEP: f64 = 0.05;
@@ -234,7 +224,7 @@ impl HullDials {
             Some(m) => format!("{m:.0}"),
             None => "scene".to_string(),
         };
-        let align = self.align.map_or("scene", |a| a.name());
+        let align = self.align.map_or("scene", align_name);
         let draw = match self.draw {
             Some(d) => format!("x{d:.2}"),
             None => "scene".to_string(),
@@ -309,17 +299,11 @@ impl App {
                     hull.draw_radius = 0.5 * pen_m * world_per_m;
                 }
                 if let Some(align) = dials.align {
-                    // The offset is the pen's own radius, so at draw 1.0 the
-                    // ink's outer edge lands on the ring and the draw margin
-                    // moves it from there.
-                    hull.trace_radius = match align {
-                        Align::Centre => 0.0,
-                        _ => hull.draw_radius,
-                    };
-                    hull.trace_side = match align {
-                        Align::Outside => TraceSide::Outside,
-                        _ => TraceSide::Inside,
-                    };
+                    // Re-derives from the pen's CURRENT radius (`* 2.0`
+                    // round-trips exactly) — a pen press with no align press
+                    // yet must leave trace_radius/trace_side untouched, so
+                    // this only runs when align itself was pressed.
+                    hull.set_pen_align(2.0 * hull.draw_radius, align);
                 }
                 hull.fit = dials.fit();
                 if let Some(draw) = dials.draw {
@@ -563,14 +547,17 @@ impl ApplicationHandler for App {
                             self.hull_dials.align = Some(
                                 self.hull_dials
                                     .align
-                                    .map_or(ALIGN_SEED, |a| a.cycled(false)),
+                                    .map_or(ALIGN_SEED, |a| align_cycled(a, false)),
                             );
                             dials_changed = true;
                             true
                         }
                         PhysicalKey::Code(KeyCode::BracketRight) => {
-                            self.hull_dials.align =
-                                Some(self.hull_dials.align.map_or(ALIGN_SEED, |a| a.cycled(true)));
+                            self.hull_dials.align = Some(
+                                self.hull_dials
+                                    .align
+                                    .map_or(ALIGN_SEED, |a| align_cycled(a, true)),
+                            );
                             dials_changed = true;
                             true
                         }
@@ -600,7 +587,7 @@ impl ApplicationHandler for App {
                             true
                         }
                         PhysicalKey::Code(KeyCode::Digit2 | KeyCode::Digit3) => {
-                            self.hull_dials.align = Some(Align::Inside);
+                            self.hull_dials.align = Some(HullAlign::Inside);
                             self.hull_dials.draw = Some(DRAW_SEED);
                             self.hull_dials.adjusting =
                                 event.physical_key == PhysicalKey::Code(KeyCode::Digit3);
