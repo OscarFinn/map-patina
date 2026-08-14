@@ -1,6 +1,5 @@
-//! New-system hull fill: each hull's trace path resolved to flat GPU stroke
-//! pieces, plus the pass that fills them per pixel as the deepest piece —
-//! no outline walk anywhere on this path.
+//! Hull fill: each hull's trace path resolved to flat GPU stroke pieces,
+//! plus the pass that fills them per pixel as the deepest piece.
 
 use bytemuck::Zeroable;
 use glam::DVec2;
@@ -10,8 +9,8 @@ use wgpu::{
     RenderPipeline, RenderPipelineDescriptor, ShaderModuleDescriptor, ShaderSource, VertexState,
 };
 
-use super::hull_field::{Hull, TraceSide, bake_rings_q};
-use super::hull_outline::{Core, Pen, StrokeFit, stroke_cores};
+use super::hull_field::{Hull, bake_rings_q};
+use super::hull_outline::{Core, stroke_cores, trace_and_pen};
 use super::hull_path::trace_path;
 use super::strength_field::STRENGTH_FORMAT;
 
@@ -30,13 +29,10 @@ struct FillPoint {
     r: f32,
 }
 
-/// One convex stroke piece of a hull's ink, as the shader reads it: the moved
-/// polygon's interior (`PIECE_POLY` — `offset`/`count` index the shared point
-/// buffer, each point carrying its own radius) or one stroked edge
-/// (`PIECE_CAPSULE` — the segment `a`-`b` with a radius per end; equal radii
-/// are a plain capsule, `a == b` a disc). Flat scalars only (no `[f32; 2]`/
-/// vec members) so this matches `hull_fill.wgsl`'s `FillPiece` byte-for-byte
-/// with no host/device padding to reason about.
+/// One convex stroke piece of a hull's ink: `PIECE_POLY` indexes `offset`/
+/// `count` points in the shared buffer (each with its own radius);
+/// `PIECE_CAPSULE` strokes segment `a`-`b` with a radius per end (`a == b`
+/// is a disc). Flat scalars, matching `hull_fill.wgsl`'s `FillPiece` layout.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct FillPiece {
@@ -52,11 +48,9 @@ struct FillPiece {
 }
 
 /// Per-hull fill record: `piece_offset`/`piece_count` index this hull's run
-/// within the flat piece buffer; `bbox_min`/`bbox_max` (anchor-relative,
-/// already covering every piece's stroke) place the instanced unit quad;
-/// `strip_depth`/`rings_q`/`style` bake the per-hull curve/wire values
-/// `hull_fill.wgsl`'s fragment reads. Flat scalars, same reason as
-/// `FillPiece`.
+/// in the piece buffer; `bbox_min`/`bbox_max` (anchor-relative) place the
+/// instanced quad; `strip_depth`/`rings_q`/`style` bake the curve/wire
+/// values the fragment reads. Flat scalars, same reason as `FillPiece`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct FillRecord {
@@ -87,24 +81,9 @@ pub(super) struct HullFillSet {
     pub hull_count: u32,
 }
 
-/// The trace radius a hull's path is built at and the brush that strokes it,
-/// off the raw dials and the scene's `draw` multiplier. `Hull::draw_radius`
-/// is the pen's own radius; the trace is not clamped to the ring's inradius,
-/// so this draws the new system's own shape.
-/// An outside trace moves no points: the data ring itself is the path, and
-/// the trace becomes outward dilation on top of the pen.
-fn trace_and_pen(hull: &Hull, draw: f64) -> (f64, Pen) {
-    let (half, trace) = (hull.draw_radius.max(0.0), hull.trace_radius.max(0.0));
-    match hull.trace_side {
-        TraceSide::Inside => (trace, Pen::new(half, draw, 0.0)),
-        TraceSide::Outside => (0.0, Pen::new(half, draw, trace)),
-    }
-}
-
 /// CPU mirror of `hull_fill.wgsl`'s `poly_depth`: how deep `p` sits inside a
-/// moved polygon's interior — the distance to the nearest edge plus the
-/// stroke radius interpolated to that edge's own nearest point. Negative
-/// outside the run, where the per-edge capsules own the ink.
+/// moved polygon's interior — nearest-edge distance plus the stroke radius
+/// interpolated to that edge's nearest point; negative outside the run.
 /// Even-odd crossings decide inside, so the run may be non-convex.
 fn poly_depth(p: DVec2, run: &[FillPoint]) -> f64 {
     let n = run.len();
@@ -143,20 +122,12 @@ fn grow(min: &mut DVec2, max: &mut DVec2, p: DVec2, r: f64) {
     *max = max.max(p + DVec2::splat(r));
 }
 
-/// Pure CPU-side fill build: per-hull trace path, fit-resolved stroke pieces
-/// (`hull_outline::stroke_cores` — one source of truth for the fit rules with
-/// the outline walk), and the flat point/piece/record arrays `build_fill_set`
-/// uploads verbatim. `anchor` is the hull pass's own anchor, so both fills
-/// place identically. Split out from GPU-resource creation so this step
-/// unit-tests without a device.
-/// Strip depth — what the fragment's gradient saturates against — is the
-/// deepest ink the pieces are known to reach: the widest radius any stroked
-/// edge carries, or the interior's own depth at the moved polygon's vertex
-/// centroid, whichever is greater.
+/// Pure CPU-side fill build: per-hull trace path, fit-resolved stroke pieces (`hull_outline::stroke_cores`, shared
+/// with the outline walk), and the flat point/piece/record arrays `build_fill_set` uploads verbatim.
+/// `anchor` matches the hull pass's own so both fills place identically.
+/// Strip depth is the deepest ink the pieces reach — what the fragment's gradient saturates against.
 fn build_records(
     hulls: &[Hull],
-    fit: StrokeFit,
-    draw: f64,
     anchor: DVec2,
 ) -> (Vec<FillPoint>, Vec<FillPiece>, Vec<FillRecord>) {
     let mut points: Vec<FillPoint> = Vec::new();
@@ -169,7 +140,7 @@ fn build_records(
     };
 
     for hull in hulls {
-        let (trace, pen) = trace_and_pen(hull, draw);
+        let (trace, pen) = trace_and_pen(hull);
         let path = trace_path(&hull.ring, trace);
 
         let piece_offset = pieces.len() as u32;
@@ -177,7 +148,7 @@ fn build_records(
         let mut max = DVec2::splat(f64::NEG_INFINITY);
         let mut strip_depth = 0.0f64;
 
-        for core in stroke_cores(&path, pen, fit) {
+        for core in stroke_cores(&path, pen, hull.fit) {
             match core {
                 Core::Poly { pts, radii } => {
                     let offset = points.len() as u32;
@@ -246,11 +217,10 @@ fn build_records(
     (points, pieces, records)
 }
 
-/// Bind group layout for the fill pass's three storage buffers: the flat
-/// point list and the piece list (fragment-only — only the per-piece depth
-/// loop reads them) and the per-hull record list (vertex needs it for bbox
-/// placement, fragment for the rest). All read-only: this pass never writes
-/// them.
+/// Bind group layout for the fill pass's three storage buffers: point list
+/// and piece list (fragment-only, for the per-piece depth loop) and the
+/// per-hull record list (vertex needs it for bbox placement, fragment for
+/// the rest). All read-only.
 pub(super) fn bind_group_layout(device: &Device) -> wgpu::BindGroupLayout {
     let read_only_storage = wgpu::BindingType::Buffer {
         ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -279,15 +249,13 @@ pub(super) fn bind_group_layout(device: &Device) -> wgpu::BindGroupLayout {
 pub(super) fn build_fill_set(
     device: &Device,
     hulls: &[Hull],
-    fit: StrokeFit,
-    draw: f64,
     anchor: DVec2,
     bind_group_layout: &wgpu::BindGroupLayout,
 ) -> Option<HullFillSet> {
     if hulls.is_empty() {
         return None;
     }
-    let (mut points, mut pieces, records) = build_records(hulls, fit, draw, anchor);
+    let (mut points, mut pieces, records) = build_records(hulls, anchor);
     // A set of nothing but capsules has no polygon points, and a set of empty
     // rings no pieces — neither can be a zero-sized buffer, so pad with one
     // element the records never index.
@@ -460,6 +428,8 @@ fn hull_depth(p: DVec2, record: &FillRecord, pieces: &[FillPiece], points: &[Fil
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::hull_field::TraceSide;
+    use crate::render::hull_outline::StrokeFit;
 
     fn square_ring(half_side: f64) -> Vec<[f64; 2]> {
         vec![
@@ -555,7 +525,17 @@ mod tests {
     const FITS_HALF: f64 = 10.0;
     const FITS_DRAW: f64 = 1.0;
 
-    /// A hull at trace `trace` (inside) with a pen of radius `half`.
+    /// `hull` with the dials the harness writes per hull.
+    fn dialled(hull: &Hull, fit: StrokeFit, draw: f64) -> Hull {
+        Hull {
+            fit,
+            draw,
+            ..hull.clone()
+        }
+    }
+
+    /// A hull at trace `trace` (inside) with a pen of radius `half`, at the
+    /// adjusting fit and the plain draw.
     fn hull_with(ring: Vec<[f64; 2]>, trace: f64, half: f64) -> Hull {
         Hull {
             ring,
@@ -564,6 +544,8 @@ mod tests {
             trace_radius: trace,
             trace_side: TraceSide::Inside,
             draw_radius: half,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         }
     }
@@ -601,8 +583,7 @@ mod tests {
     const STEPS: usize = 96;
     fn ink_survey(hull: &Hull, fit: StrokeFit, draw: f64) -> (usize, usize, f64) {
         let ring = &hull.ring;
-        let (points, pieces, records) =
-            build_records(std::slice::from_ref(hull), fit, draw, DVec2::ZERO);
+        let (points, pieces, records) = build_records(&[dialled(hull, fit, draw)], DVec2::ZERO);
         let record = records[0];
         let (min, max) = (
             DVec2::new(record.bbox_min_x as f64, record.bbox_min_y as f64),
@@ -705,7 +686,7 @@ mod tests {
             for &(trace, half) in &[(0.0, 2.0), (1.0, 1.0), (3.0, 0.5), (7.5, 6.0)] {
                 let hull = hull_with(ring.clone(), trace, half);
                 let (points, pieces, records) =
-                    build_records(&[hull], StrokeFit::Consistent, 1.0, DVec2::ZERO);
+                    build_records(&[dialled(&hull, StrokeFit::Consistent, 1.0)], DVec2::ZERO);
                 let what = format!("ring {ring:?} trace {trace} pen {half}");
                 assert!(records[0].piece_count > 0, "{what}: no pieces");
                 for point in &points {
@@ -727,7 +708,7 @@ mod tests {
             for &(trace, half) in &[(1.0, 1.0), (2.0, 3.0), (3.0, 1.0), (7.5, 7.5)] {
                 let fit = StrokeFit::Adjusting;
                 let hull = hull_with(ring.clone(), trace, half);
-                let (points, pieces, _) = build_records(&[hull], fit, 1.0, DVec2::ZERO);
+                let (points, pieces, _) = build_records(&[dialled(&hull, fit, 1.0)], DVec2::ZERO);
                 let path = trace_path(&ring, trace);
                 let what = format!("ring {ring:?} trace {trace} pen {half}");
 
@@ -768,7 +749,7 @@ mod tests {
         let path = trace_path(&ring, FITS_TRACE);
         let hull = hull_with(ring, FITS_TRACE, FITS_HALF);
         let fit = StrokeFit::Adjusting;
-        let (points, _, _) = build_records(&[hull], fit, DRAW, DVec2::ZERO);
+        let (points, _, _) = build_records(&[dialled(&hull, fit, DRAW)], DVec2::ZERO);
 
         let margin = (DRAW - 1.0) * FITS_HALF;
         let (mut fat, mut thin) = (0usize, 0usize);
@@ -793,12 +774,9 @@ mod tests {
         // ink around them — the depth is the ring's own inward distance,
         // saturating at the centre.
         let ring = square_ring(5.0);
-        let (points, pieces, records) = build_records(
-            &[hull_with(ring, 0.0, 0.0)],
-            StrokeFit::Consistent,
-            1.0,
-            DVec2::ZERO,
-        );
+        let bare = hull_with(ring, 0.0, 0.0);
+        let (points, pieces, records) =
+            build_records(&[dialled(&bare, StrokeFit::Consistent, 1.0)], DVec2::ZERO);
         assert_eq!(pieces.len(), 1, "a pen with no width strokes no capsules");
         assert_eq!(pieces[0].kind, PIECE_POLY);
         assert_eq!(pieces[0].count, 4);
@@ -822,7 +800,7 @@ mod tests {
             for fit in [StrokeFit::Consistent, StrokeFit::Adjusting] {
                 let hull = hull_with(ring.clone(), 0.0, half);
                 let (points, pieces, records) =
-                    build_records(std::slice::from_ref(&hull), fit, draw, DVec2::ZERO);
+                    build_records(&[dialled(&hull, fit, draw)], DVec2::ZERO);
                 let record = records[0];
                 let what = format!("draw {draw} fit {fit:?}");
 
@@ -847,11 +825,10 @@ mod tests {
 
     #[test]
     fn the_three_alignments_place_the_ink_against_the_ring() {
-        // The harness derives the line's offset from the pen — inward,
-        // nothing, or outward by the pen's own radius — so at draw 1.0 the
-        // ink lands against the ring three ways: inside puts its outer edge
-        // on the wall, centre straddles it half a width either side, and
-        // outside starts at the wall and reaches a full width past it.
+        // The harness derives the line's offset from the pen — inward, nothing, or
+        // outward by its radius — so at draw 1.0 the ink lands against the ring
+        // three ways: inside puts its outer edge on the wall, centre straddles it
+        // half a width either side, outside reaches a full width past it.
         let ring = regular_ring(6, 80.0);
         let half = 10.0;
         let fit = StrokeFit::Adjusting;
@@ -865,8 +842,7 @@ mod tests {
         ];
 
         for (align, hull, reach) in cases {
-            let (points, pieces, records) =
-                build_records(std::slice::from_ref(&hull), fit, 1.0, DVec2::ZERO);
+            let (points, pieces, records) = build_records(&[dialled(&hull, fit, 1.0)], DVec2::ZERO);
             let record = records[0];
             for k in 0..6 {
                 let angle = std::f64::consts::TAU * (k as f64 + 0.5) / 6.0;
@@ -890,7 +866,7 @@ mod tests {
         // fit.
         for fit in [StrokeFit::Consistent, StrokeFit::Adjusting] {
             let hull = hull_with(vec![[2.0, 3.0]], 4.0, 1.5);
-            let (points, pieces, records) = build_records(&[hull], fit, 1.0, DVec2::ZERO);
+            let (points, pieces, records) = build_records(&[dialled(&hull, fit, 1.0)], DVec2::ZERO);
             assert_eq!(pieces.len(), 1);
             assert_eq!(pieces[0].kind, PIECE_CAPSULE);
             assert_eq!(records[0].strip_depth, 1.5);
@@ -911,8 +887,7 @@ mod tests {
         for fit in [StrokeFit::Consistent, StrokeFit::Adjusting] {
             let mut hull = hull_with(ring.clone(), outward, half);
             hull.trace_side = TraceSide::Outside;
-            let (points, pieces, records) =
-                build_records(std::slice::from_ref(&hull), fit, 1.0, DVec2::ZERO);
+            let (points, pieces, records) = build_records(&[dialled(&hull, fit, 1.0)], DVec2::ZERO);
             let record = records[0];
             let reach = half + outward;
             let at = |out: f64| hull_depth(DVec2::new(5.0 + out, 0.0), &record, &pieces, &points);
@@ -931,7 +906,8 @@ mod tests {
                 for &draw in &[1.0, 1.4] {
                     let hull = hull_with(ring.clone(), trace, half);
                     let fit = StrokeFit::Adjusting;
-                    let (points, pieces, records) = build_records(&[hull], fit, draw, DVec2::ZERO);
+                    let (points, pieces, records) =
+                        build_records(&[dialled(&hull, fit, draw)], DVec2::ZERO);
                     let r = records[0];
                     let (min, max) = (
                         DVec2::new(r.bbox_min_x as f64, r.bbox_min_y as f64),
@@ -961,16 +937,16 @@ mod tests {
 
     #[test]
     fn the_ink_always_reaches_the_strip_depth_it_is_measured_against() {
-        // `d` has to saturate somewhere, so the strip depth may never
-        // overshoot the ink. Each term it takes a max over is realised at a
-        // point of its own piece — the interior run's centroid, a capsule's
-        // end centres — so probing those bounds the whole shape without a
-        // grid.
+        // `d` has to saturate somewhere, so strip depth may never overshoot the
+        // ink. Each max term is realised at a point of its own piece — the
+        // interior run's centroid, a capsule's end centres — so probing those
+        // bounds the whole shape without a grid.
         for ring in sweep_rings() {
             for &(trace, half) in &[(0.0, 1.0), (1.5, 1.5), (4.0, 2.0)] {
                 for fit in [StrokeFit::Consistent, StrokeFit::Adjusting] {
                     let hull = hull_with(ring.clone(), trace, half);
-                    let (points, pieces, records) = build_records(&[hull], fit, 1.0, DVec2::ZERO);
+                    let (points, pieces, records) =
+                        build_records(&[dialled(&hull, fit, 1.0)], DVec2::ZERO);
                     let record = records[0];
                     let strip = record.strip_depth as f64;
                     assert!(strip > 0.0, "ring {ring:?}: no strip depth");
@@ -1004,11 +980,14 @@ mod tests {
 
     #[test]
     fn a_second_hulls_pieces_and_points_follow_the_first() {
-        let hulls = vec![
+        let hulls: Vec<Hull> = [
             hull_with(square_ring(5.0), 2.0, 2.0),
             hull_with(kite_ring(20.0, 10.0, 2.0), 2.0, 2.0),
-        ];
-        let (_, pieces, records) = build_records(&hulls, StrokeFit::Consistent, 1.0, DVec2::ZERO);
+        ]
+        .iter()
+        .map(|h| dialled(h, StrokeFit::Consistent, 1.0))
+        .collect();
+        let (_, pieces, records) = build_records(&hulls, DVec2::ZERO);
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].piece_offset, 0);
         assert_eq!(
@@ -1019,6 +998,68 @@ mod tests {
             (records[1].piece_offset + records[1].piece_count) as usize,
             pieces.len()
         );
+    }
+
+    /// The radii one hull's stroked edges carry, in piece order.
+    fn edge_radii(record: &FillRecord, pieces: &[FillPiece]) -> Vec<f32> {
+        let start = record.piece_offset as usize;
+        pieces[start..start + record.piece_count as usize]
+            .iter()
+            .filter(|p| p.kind == PIECE_CAPSULE)
+            .flat_map(|p| [p.ra, p.rb])
+            .collect()
+    }
+
+    #[test]
+    fn each_hull_in_a_set_strokes_at_its_own_fit() {
+        // One set, two fits: the consistent hull keeps the pen's own radius
+        // all the way round, the adjusting one shrinks to what fits at each
+        // of its corners — trace * sin(60deg) on this hexagon.
+        let half = 10.0;
+        let base = hull_with(regular_ring(6, 80.0), half, half);
+        let hulls = vec![
+            dialled(&base, StrokeFit::Consistent, 1.0),
+            dialled(&base, StrokeFit::Adjusting, 1.0),
+        ];
+        let (_, pieces, records) = build_records(&hulls, DVec2::ZERO);
+
+        let fitted = (half * (std::f64::consts::PI / 3.0).sin()) as f32;
+        assert!(fitted < half as f32, "the fits must be distinguishable");
+        for radius in edge_radii(&records[0], &pieces) {
+            assert!((radius - half as f32).abs() < 1e-4, "consistent: {radius}");
+        }
+        for radius in edge_radii(&records[1], &pieces) {
+            assert!((radius - fitted).abs() < 1e-4, "adjusting: {radius}");
+        }
+    }
+
+    #[test]
+    fn each_hull_in_a_set_strokes_at_its_own_draw() {
+        // Same fit, two draws: the second hull's ink carries the flat margin
+        // the first has none of.
+        let half = 10.0;
+        let draw = 1.5;
+        let base = hull_with(regular_ring(6, 80.0), half, half);
+        let hulls = vec![
+            dialled(&base, StrokeFit::Adjusting, 1.0),
+            dialled(&base, StrokeFit::Adjusting, draw),
+        ];
+        let (_, pieces, records) = build_records(&hulls, DVec2::ZERO);
+
+        let fitted = half * (std::f64::consts::PI / 3.0).sin();
+        let margin = (draw - 1.0) * half;
+        for radius in edge_radii(&records[0], &pieces) {
+            assert!(
+                (radius as f64 - fitted).abs() < 1e-4,
+                "plain draw: {radius}"
+            );
+        }
+        for radius in edge_radii(&records[1], &pieces) {
+            assert!(
+                (radius as f64 - (fitted + margin)).abs() < 1e-4,
+                "margin draw: {radius}"
+            );
+        }
     }
 
     #[test]
@@ -1052,7 +1093,7 @@ mod tests {
         let fit = StrokeFit::Adjusting;
         let hull = hull_with(ring.clone(), FITS_TRACE, FITS_HALF);
         let (points, pieces, records) =
-            build_records(std::slice::from_ref(&hull), fit, FITS_DRAW, DVec2::ZERO);
+            build_records(&[dialled(&hull, fit, FITS_DRAW)], DVec2::ZERO);
         let record = records[0];
 
         // The ink stops short of the ring's own point, by the trace it slid
@@ -1100,7 +1141,7 @@ mod tests {
         let fit = StrokeFit::Adjusting;
         let hull = hull_with(ring.clone(), FITS_TRACE, FITS_HALF);
         let (points, pieces, records) =
-            build_records(std::slice::from_ref(&hull), fit, FITS_DRAW, DVec2::ZERO);
+            build_records(&[dialled(&hull, fit, FITS_DRAW)], DVec2::ZERO);
         let record = records[0];
         assert_eq!(
             pieces.iter().filter(|p| p.kind == PIECE_CAPSULE).count(),
@@ -1132,7 +1173,7 @@ mod tests {
         let fit = StrokeFit::Adjusting;
         let hull = hull_with(ring.clone(), FITS_TRACE, FITS_HALF);
         let (points, pieces, records) =
-            build_records(std::slice::from_ref(&hull), fit, FITS_DRAW, DVec2::ZERO);
+            build_records(&[dialled(&hull, fit, FITS_DRAW)], DVec2::ZERO);
         assert!(records[0].piece_count > 0, "the sliver built no pieces");
         assert!(records[0].strip_depth > 0.0, "the sliver has no depth");
 
@@ -1161,7 +1202,7 @@ mod tests {
         let ring = regular_ring(6, 80.0);
         let hull = hull_with(ring.clone(), FITS_TRACE, FITS_HALF);
         let (points, pieces, records) =
-            build_records(&[hull], StrokeFit::Consistent, 1.0, DVec2::ZERO);
+            build_records(&[dialled(&hull, StrokeFit::Consistent, 1.0)], DVec2::ZERO);
         let record = records[0];
         let overrun = FITS_TRACE * (1.0 - (std::f64::consts::PI / 3.0).sin());
 
@@ -1182,12 +1223,10 @@ mod tests {
 
     #[test]
     fn inside_fit_ink_never_leaves_the_data_ring() {
-        // The design's separation story, pinned at its precondition: inside
-        // alignment (the line offset by the pen's own radius) at the
-        // adjusting fit, drawn at or under 1, on a ring with an inside. The
-        // pen is then never wider than the circle that fits where it
-        // strokes, and a circle that fits inside a convex ring cannot poke
-        // out of it — so disjoint rings can never grow crossing hulls.
+        // Inside alignment (offset by the pen's radius) at the adjusting fit, drawn
+        // at or under 1, on a ring with an inside: the pen is never wider than the
+        // circle that fits where it strokes, and a fitting circle inside a convex
+        // ring cannot poke out of it — so disjoint rings can never grow crossing hulls.
         let mut rings: Vec<Vec<[f64; 2]>> = fits_rings().into_iter().map(|(_, r)| r).collect();
         rings.extend(sweep_rings());
         rings.push(sliver_ring(12, 12.0, 200.0));
@@ -1217,6 +1256,8 @@ mod tests {
 #[cfg(test)]
 mod offscreen_tests {
     use super::*;
+    use crate::render::hull_field::TraceSide;
+    use crate::render::hull_outline::StrokeFit;
 
     async fn test_device() -> (Device, wgpu::Queue) {
         let instance = wgpu::Instance::default();
@@ -1276,12 +1317,12 @@ mod offscreen_tests {
     /// Renders `hulls` through the fill pipeline into a fresh `SIZE` x `SIZE`
     /// target (cleared to transparent black) and reads it back: `(rgba bytes,
     /// bytes_per_row)`.
-    async fn render_fill_offscreen(hulls: &[Hull], fit: StrokeFit) -> (Vec<u8>, u32) {
+    async fn render_fill_offscreen(hulls: &[Hull]) -> (Vec<u8>, u32) {
         let (device, queue) = test_device().await;
 
         let bgl = bind_group_layout(&device);
         let pipeline = build_pipeline(&device, &bgl);
-        let set = build_fill_set(&device, hulls, fit, 1.0, DVec2::ZERO, &bgl)
+        let set = build_fill_set(&device, hulls, DVec2::ZERO, &bgl)
             .expect("a real hull set builds GPU resources");
 
         let quad_vertices: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
@@ -1385,10 +1426,9 @@ mod offscreen_tests {
     }
 
     /// The sampled scene: a squat hexagon whose pen fits and a thin kite that
-    /// squashes flat, so the sweep covers a polygon interior with tapering
-    /// edges and a fully collapsed shape. Style 1 and one ring make every
-    /// covered texel non-zero in B/A, which is what coverage is read from —
-    /// `d` alone quantises to 0 just inside the boundary.
+    /// squashes flat, covering a polygon interior with tapering edges and a
+    /// fully collapsed shape. Style 1 and one ring keep every covered texel
+    /// non-zero in B/A — the channel coverage reads (`d` alone quantises to 0 near the boundary).
     fn scene() -> Vec<Hull> {
         let hull = |ring: Vec<[f64; 2]>, trace_radius, draw_radius| Hull {
             ring,
@@ -1397,6 +1437,8 @@ mod offscreen_tests {
             trace_radius,
             trace_side: TraceSide::Inside,
             draw_radius,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         };
         let hexagon: Vec<[f64; 2]> = (0..6)
@@ -1412,9 +1454,8 @@ mod offscreen_tests {
     #[test]
     fn fill_coverage_matches_the_pieces_at_every_sampled_point() {
         let hulls = scene();
-        let fit = StrokeFit::Adjusting;
-        let (points, pieces, records) = build_records(&hulls, fit, 1.0, DVec2::ZERO);
-        let (data, bytes_per_row) = pollster::block_on(render_fill_offscreen(&hulls, fit));
+        let (points, pieces, records) = build_records(&hulls, DVec2::ZERO);
+        let (data, bytes_per_row) = pollster::block_on(render_fill_offscreen(&hulls));
 
         // Boundary band: a pixel's own world size either side of 0 depth,
         // where the sample point and the rasterised texel centre can honestly
@@ -1452,12 +1493,11 @@ mod offscreen_tests {
 
     #[test]
     fn the_gradient_matches_the_pieces_depth_where_it_is_read() {
-        // Coverage aside, the value written is the same `d` the old fill's
-        // ramp reads: depth over the hull's own strip depth, clamped.
+        // Coverage aside, the value written is what the ramp reads: depth over
+        // the hull's own strip depth, clamped.
         let hulls = scene();
-        let fit = StrokeFit::Adjusting;
-        let (points, pieces, records) = build_records(&hulls, fit, 1.0, DVec2::ZERO);
-        let (data, bytes_per_row) = pollster::block_on(render_fill_offscreen(&hulls, fit));
+        let (points, pieces, records) = build_records(&hulls, DVec2::ZERO);
+        let (data, bytes_per_row) = pollster::block_on(render_fill_offscreen(&hulls));
 
         // 8-bit quantisation (+/- 1 step) plus f32 rounding slack.
         const TOLERANCE: f64 = 2.5 / 255.0;
@@ -1491,8 +1531,6 @@ mod offscreen_tests {
     fn an_empty_hull_set_builds_no_fill_resources() {
         let (device, _queue) = pollster::block_on(test_device());
         let bgl = bind_group_layout(&device);
-        assert!(
-            build_fill_set(&device, &[], StrokeFit::Consistent, 1.0, DVec2::ZERO, &bgl).is_none()
-        );
+        assert!(build_fill_set(&device, &[], DVec2::ZERO, &bgl).is_none());
     }
 }

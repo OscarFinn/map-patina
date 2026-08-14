@@ -1,37 +1,31 @@
 //! Tile + checkerboard + LOD-band-overlay render pipelines: wgpu device/surface
 //! setup and per-frame draw.
 //!
-//! Content is anchor-relative: every mesh's vertices are mesh-local (the
-//! checkerboard's own offsets from its fixed anchor, a tile's offsets from its
-//! own north-west corner — see `tiles::mesh`), and each frame `Engine::render`
-//! combines the camera's f64 world->clip matrix with an f64 translation to the
-//! relevant anchor before casting the result to f32 for upload — no mesh ever
-//! carries raw world coordinates.
+//! Content is anchor-relative: every mesh's vertices are mesh-local (a
+//! tile's own NW corner, the checkerboard's fixed anchor — see
+//! `tiles::mesh`). Each frame, `Engine::render` combines the camera's f64
+//! world->clip matrix with an f64 translation to that anchor, casting to f32
+//! only at the end — no mesh ever carries raw world coordinates.
 //!
-//! Per-tile transform mechanism: wgpu 30 "immediates" (the push-constant
-//! replacement — see `Features::IMMEDIATES`), set fresh via
-//! `RenderPass::set_immediates` before each tile's draw call, rather than a
-//! bind-group-backed uniform buffer. A single shared uniform buffer rewritten
-//! once per tile via `queue.write_buffer` doesn't work here: those writes are
-//! queue-timeline operations ordered against `submit()` calls, not against the
-//! draw calls recorded into one command buffer, so every write before a single
-//! `submit()` would land before *any* of that buffer's draws execute — the
-//! buffer would just hold the last-written tile's matrix for every draw.
-//! Immediates are recorded directly into the command buffer instead, so they
-//! interleave correctly with per-tile draws in one render pass. The
-//! alternative (one uniform buffer + bind group per cached tile) would also
-//! work but means bookkeeping a bind group per GPU-resident tile (up to
-//! `GPU_TILE_CACHE_CAP`) for no benefit over one small immediate block.
+//! Per-tile transform: wgpu immediates (`Features::IMMEDIATES`, the
+//! push-constant replacement) via `RenderPass::set_immediates` before each
+//! tile's draw — not a uniform buffer. A buffer rewritten per tile with
+//! `queue.write_buffer` can't work: those writes land on the queue timeline
+//! before `submit()`, not interleaved with the draw calls in one command
+//! buffer, so every tile would draw with the last-written matrix. Immediates
+//! are recorded straight into the command buffer, so they interleave
+//! correctly. (A bind group per cached tile would also work, but costs
+//! bookkeeping up to `GPU_TILE_CACHE_CAP` bind groups for no benefit.)
 //!
-//! Fills-then-lines is applied across the whole drawn set, not per tile:
-//! every drawn tile's fill mesh is drawn before any tile's line mesh, so a
-//! neighbour's ground fill never paints over this tile's roads at the shared
-//! edge. Painter's order throughout, no depth buffer.
+//! Fills-then-lines applies across the whole drawn set, not per tile: every
+//! fill draws before any line, so a neighbour's fill never overpaints this
+//! tile's roads at the shared edge. Painter's order throughout, no depth
+//! buffer.
 //!
-//! Drawn = resident-and-cached tiles, widened with the nearest cached
-//! ancestor of any resident tile that isn't cached yet (`widen_drawn_set`):
-//! a still-loading tile's region then falls back to its deepest cached
-//! ancestor's content via the ownership machinery below, instead of a hole.
+//! Drawn = resident-and-cached tiles, widened with each not-yet-cached
+//! resident tile's nearest cached ancestor (`widen_drawn_set`) — a
+//! still-loading tile's region falls back to that ancestor's content
+//! instead of a hole.
 
 mod gpu_tile;
 mod hull_debug;
@@ -127,10 +121,10 @@ const HULL_STYLES_WIDTH: u32 = 256;
 /// (`hull_ramp::bake_ramp`'s row count).
 const HULL_STYLES_HEIGHT: u32 = 256;
 
-/// Tile-ownership stencil attachment's format: 8-bit stencil, no depth. Every
-/// pipeline drawn in the tile pass carries a `depth_stencil` state against
-/// this same format — wgpu requires attachment-compatible pipelines within one
-/// render pass (same depth/stencil format, color formats, sample count).
+/// Tile-ownership stencil attachment format: 8-bit stencil, no depth. Every
+/// pipeline drawn in the tile pass shares this format in its `depth_stencil`
+/// state — wgpu requires attachment-compatible pipelines within one render
+/// pass (matching depth/stencil format, color formats, sample count).
 const STENCIL_FORMAT: TextureFormat = TextureFormat::Stencil8;
 
 /// Depth/stencil state for pipelines that never consult tile ownership
@@ -280,25 +274,23 @@ const BAND_LOG_INTERVAL: Duration = Duration::from_secs(1);
 /// the camera centre's latitude for the LOD readout.
 const EQUATOR_CIRCUMFERENCE_M: f64 = 40_075_016.686;
 
-/// Where a frame's pixels land. `Surface` is the existing on-screen path
-/// (desktop window, Android `ANativeWindow`) — presented via `wgpu::Surface`.
-/// `Offscreen` is the iOS external-texture route: no `Surface`, frames land
-/// in a caller-supplied round-robin pool of externally-owned textures
-/// (Swift's IOSurface-backed `CVPixelBuffer`s, imported by `map-ffi`'s
-/// `ios.rs`) that `render_offscreen` cycles through.
+/// Where a frame's pixels land. `Surface` is the on-screen path (desktop
+/// window, Android `ANativeWindow`) via `wgpu::Surface`. `Offscreen` is
+/// iOS's external-texture route: frames land in a caller-supplied
+/// round-robin pool of externally-owned textures (Swift's
+/// IOSurface-backed `CVPixelBuffer`s, imported by `map-ffi`'s `ios.rs`).
 enum Target {
     Surface {
         surface: Surface<'static>,
         config: SurfaceConfiguration,
     },
     Offscreen {
-        // Texture kept alongside its view purely so the wgpu resource isn't
-        // dropped from under the view (wgpu refcounts internally, but no
-        // reason to rely on that over just holding both).
+        // Kept alongside its view purely so the wgpu resource isn't dropped
+        // from under the view (wgpu refcounts, but no reason to rely on that).
         targets: Vec<(wgpu::Texture, TextureView)>,
         // Last index rendered into; wraps round-robin over `targets.len()`
-        // on each `render_offscreen` call. Meaningless until
-        // `set_offscreen_targets` is called.
+        // each `render_offscreen` call. Meaningless until
+        // `set_offscreen_targets` runs.
         current: usize,
     },
 }
@@ -314,8 +306,8 @@ pub struct Engine {
     stencil_view: TextureView,
 
     /// Patina strength field: RGBA8 screen-sized target the strength pass
-    /// writes and the tile fill/line shaders sample. Layout is built once
-    /// (`build_pipelines`); the view + bind group are recreated together
+    /// writes and the tile fill/line shaders sample. Built once in
+    /// `build_pipelines`; the view + bind group are recreated together
     /// wherever `stencil_view` is (init, resize, offscreen init) — see
     /// `strength_field::create_strength_target`.
     strength_bgl: wgpu::BindGroupLayout,
@@ -325,13 +317,13 @@ pub struct Engine {
     /// Current cell set's GPU mesh, `None` when empty (`set_patina_cells`).
     patina_mesh: Option<PatinaMesh>,
     /// Shared f64 anchor `patina_mesh`'s vertices are relative to — the
-    /// centroid of the last-set cell set's ring points. Meaningless while
-    /// `patina_mesh` is `None`.
+    /// last-set cell set's ring centroid. Meaningless while `patina_mesh` is
+    /// `None`.
     patina_anchor: DVec2,
 
     /// Shared f64 anchor the current hull set's SDF resources are relative
-    /// to — the centroid of the last-set hull set's ring points.
-    /// Meaningless while `hull_set` is `None`.
+    /// to — the last-set hull set's ring centroid. Meaningless while
+    /// `hull_set` is `None`.
     hull_anchor: DVec2,
     hull_bgl: wgpu::BindGroupLayout,
     hull_pipeline: RenderPipeline,
@@ -343,9 +335,9 @@ pub struct Engine {
     /// Current hull set's piece-fill GPU resources, `None` when empty
     /// (`set_hulls`). Placed against the same `hull_anchor` as `hull_set`.
     hull_fill_set: Option<hull_fill::HullFillSet>,
-    /// Which fill draws the hulls: the new per-pixel piece fill, or the old
-    /// SDF pass (the default). Dev flag (`set_hull_new_fill`), never exposed
-    /// through FFI.
+    /// Which fill draws the hulls: the per-pixel piece fill, or the SDF pass
+    /// (the default). Dev flag (`set_hull_new_fill`), never exposed through
+    /// FFI.
     hull_new_fill: bool,
     /// Last `set_hulls` call's capture diagnostics, index-aligned with the
     /// hull list it was given. Empty for an empty set.
@@ -354,32 +346,21 @@ pub struct Engine {
     hulls: Vec<Hull>,
 
     hull_debug_pipeline: RenderPipeline,
-    /// Current hull set's dev debug-outline geometry (vertex buffer, vertex
-    /// count) — rebuilt only in `set_hulls`, not per frame. `None` for an
-    /// empty hull set.
+    /// Current hull set's dev debug-outline geometry (vertex buffer, count)
+    /// — rebuilt only in `set_hulls`, not per frame. `None` for an empty
+    /// hull set.
     hull_debug_lines: Option<(Buffer, u32)>,
     /// Hull debug-outline overlay toggle, off by default — dev diagnostic
     /// (`set_hull_debug_outlines`), never exposed through FFI.
     hull_debug_enabled: bool,
-    /// Fit the pen follows along the moved polygon — the new fill's and the
-    /// debug outline's alike (`set_hull_fit`). Dev dial, never exposed
-    /// through FFI.
-    hull_fit: StrokeFit,
-    /// Draw multiplier on every hull's pen, 1.0 by default: the excess over
-    /// the pen rides flat on top of whatever the fit left (`set_hull_draw`).
-    /// Scene-wide, since `Hull` carries the pen and the trace but has no
-    /// third radius to hold this. Dev dial, never exposed through FFI.
-    hull_draw: f64,
-    /// Hull style table, `Hull::style` indexes into this — the CPU-side
-    /// source of truth `write_hull_ramp_texture` bakes
-    /// (`hull_ramp::bake_ramp`) and uploads to `hull_styles_texture`, which
-    /// the tile fill/line shaders sample. Defaults to
+    /// Hull style table, indexed by `Hull::style` — the CPU-side source
+    /// `write_hull_ramp_texture` bakes (`hull_ramp::bake_ramp`) and uploads
+    /// to `hull_styles_texture`, which the tile shaders sample. Defaults to
     /// `hull_field::DEFAULT_HULL_STYLES`.
     hull_styles: Vec<HullStyleEntry>,
-    /// Ramp texture the tile fill/line shaders sample: 256(t) x 256(style)
-    /// `HULL_STYLES_FORMAT`. Rewritten wholesale by
-    /// `write_hull_ramp_texture`; not resize-dependent, unlike the strength
-    /// target.
+    /// Ramp texture the tile shaders sample: 256(t) x 256(style),
+    /// `HULL_STYLES_FORMAT`. Rewritten wholesale by `write_hull_ramp_texture`;
+    /// not resize-dependent, unlike the strength target.
     hull_styles_texture: Texture,
     hull_styles_bind_group: BindGroup,
 
@@ -417,18 +398,16 @@ pub struct Engine {
     lut_bind_group: BindGroup,
     palette_srgb_target: bool,
     /// Per-row flat colour the LUT bakes from — `set_palette`'s input, kept
-    /// CPU-side so a theme change alone can rebake without the caller
-    /// resupplying colours.
+    /// CPU-side so a theme change alone can rebake without resupplying
+    /// colours.
     palette: [[f32; 3]; Paint::COUNT],
     theme: patina::Theme,
 
     line_pipeline: RenderPipeline,
-    /// Per-`LineClass` half-width, tile-local units, re-evaluated from
-    /// `tiles::width_px` at the camera's zoom and rewritten once per frame —
-    /// shared by every tile's line draws this frame (unlike the per-tile
-    /// transform, this value doesn't vary per tile, so a plain per-frame
-    /// uniform write is correct: see the module doc on why immediates are used
-    /// for the value that *does* vary per draw).
+    /// Per-`LineClass` half-width, tile-local units — re-evaluated from
+    /// `tiles::width_px` at the camera's zoom and rewritten once per frame,
+    /// shared by every tile's line draws (doesn't vary per tile, unlike the
+    /// per-tile transform, so a plain uniform write is correct here).
     line_widths_buffer: Buffer,
     line_widths_bind_group: BindGroup,
 
@@ -482,10 +461,9 @@ struct Pipelines {
 }
 
 /// Requests an adapter (compatible with `compatible_surface` when given —
-/// required for the on-screen path, `None` for offscreen) and a device with
-/// the iOS Simulator inter-stage-variable limit fix applied. Shared by every
-/// `Engine` constructor so the fix can't drift between the surface and
-/// offscreen paths.
+/// required on-screen, `None` for offscreen) and a device with the iOS
+/// Simulator inter-stage-variable limit fix applied. Shared by every
+/// `Engine` constructor so the fix can't drift between paths.
 async fn request_adapter_and_device(
     instance: &Instance,
     compatible_surface: Option<&Surface<'static>>,
@@ -499,11 +477,10 @@ async fn request_adapter_and_device(
         .await
         .unwrap();
 
-    // Every shader here passes a single flat u32 (the paint row) between
-    // vertex and fragment stages: the iOS Simulator's Metal device offers 15
+    // Every shader here passes one flat u32 (the paint row) between vertex
+    // and fragment stages: the iOS Simulator's Metal device offers 15
     // inter-stage variables where wgpu's default request (16) gets refused
-    // outright, so ask for only what's used, with headroom for future
-    // locations.
+    // outright, so ask for only what's used, with headroom to spare.
     let required_limits = wgpu::Limits {
         max_inter_stage_shader_variables: 4,
         max_immediate_size: BAND_OVERLAY_IMMEDIATE_BYTES,
@@ -1010,17 +987,12 @@ impl Engine {
     }
 
     /// Builds an `Engine` with no `Surface` — the iOS external-texture route
-    /// (`map-ffi`'s `ios.rs`). Renders into a caller-supplied pool of
-    /// externally-owned textures instead of presenting to a window; see
-    /// `set_offscreen_targets`/`render_offscreen`. Colour target format is
-    /// fixed at `Bgra8Unorm`, matching the Swift-owned IOSurface-backed
-    /// `CVPixelBuffer`s `ios.rs` imports into this device after
-    /// construction — must agree with the importer's own format.
-    ///
-    /// Starts with no targets set: `render_offscreen` logs and returns
-    /// `None` until `set_offscreen_targets` is called, mirroring
-    /// `new`/`new_from_raw`'s deferred-tiles start (no tile source until
-    /// `set_tile_source`).
+    /// (`map-ffi`'s `ios.rs`): renders into a caller-supplied pool of
+    /// externally-owned textures instead of a window (see
+    /// `set_offscreen_targets`/`render_offscreen`), colour format fixed at
+    /// `Bgra8Unorm` to match the imported `CVPixelBuffer`s. Starts with no
+    /// targets: `render_offscreen` returns `None` (logged) until
+    /// `set_offscreen_targets` is called.
     pub async fn new_offscreen(width: u32, height: u32) -> Self {
         let instance = Instance::default();
         let (_adapter, device, queue) = request_adapter_and_device(&instance, None).await;
@@ -1058,14 +1030,11 @@ impl Engine {
     }
 
     /// Hands the imported render targets to an offscreen `Engine` (built via
-    /// `new_offscreen`) — `render_offscreen` then round-robins over them.
-    /// Replaces whatever targets were set before, if any.
-    ///
-    /// Contract: these textures are the caller's own (imported from Swift's
-    /// `CVPixelBuffer` pool) — `resize` only reconfigures this `Engine`'s
-    /// internal sizing (the stencil view); it never touches this pool. A
-    /// size change means importing a fresh pool at the new size and calling
-    /// this again (`map-ffi`'s `map_set_ios_targets`).
+    /// `new_offscreen`) — `render_offscreen` round-robins over them,
+    /// replacing whatever was set before. Contract: these textures are the
+    /// caller's own; `resize` only reconfigures internal sizing (the
+    /// stencil view), never this pool — a size change means importing a
+    /// fresh pool and calling this again (`map-ffi`'s `map_set_ios_targets`).
     pub fn set_offscreen_targets(&mut self, targets: Vec<(wgpu::Texture, TextureView)>) {
         self.target = Target::Offscreen {
             targets,
@@ -1150,8 +1119,6 @@ impl Engine {
             hull_debug_pipeline: pipelines.hull_debug_pipeline,
             hull_debug_lines: None,
             hull_debug_enabled: false,
-            hull_fit: Self::DEFAULT_HULL_FIT,
-            hull_draw: 1.0,
             hull_styles: hull_field::DEFAULT_HULL_STYLES.to_vec(),
             hull_styles_texture: pipelines.hull_styles_texture,
             hull_styles_bind_group: pipelines.hull_styles_bind_group,
@@ -1288,10 +1255,9 @@ impl Engine {
     }
 
     /// Reconfigures for a new physical-px size: the surface (on the surface
-    /// path) or just internal sizing (on an offscreen path — see
-    /// `set_offscreen_targets`'s doc for why imported targets themselves
-    /// are the caller's problem), plus the stencil attachment either way.
-    /// A zero dimension (e.g. a minimized window) is ignored entirely.
+    /// path) or just internal sizing on an offscreen path (imported targets
+    /// stay the caller's problem — see `set_offscreen_targets`), plus the
+    /// stencil attachment either way. A zero dimension is ignored entirely.
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
@@ -1308,25 +1274,23 @@ impl Engine {
         self.strength_bind_group = strength_bind_group;
     }
 
-    /// Replaces the patina strength field wholesale: full replacement, not
-    /// incremental — every call rebuilds the whole GPU mesh from `cells`.
-    /// An empty slice clears it (no mesh; the strength pass then just
-    /// clears the RGBA8 target to 0 every frame). `cells`' rings are trusted
-    /// as-is — the FFI boundary (or, in the desktop harness, the caller)
-    /// validates before this is reached.
+    /// Replaces the patina strength field wholesale — every call rebuilds
+    /// the GPU mesh from `cells`. An empty slice clears it (the strength
+    /// pass then just clears to 0 each frame). `cells`' rings are trusted
+    /// as-is, validated before the FFI boundary (or, in the desktop
+    /// harness, by the caller).
     pub fn set_patina_cells(&mut self, cells: &[PatinaCell]) {
         let (mesh, anchor) = strength_field::build_patina_mesh(&self.device, cells);
         self.patina_mesh = mesh;
         self.patina_anchor = anchor;
     }
 
-    /// Replaces the engine's hull set wholesale: full replacement, not
-    /// incremental — every call rebuilds the whole GPU SDF resource set from
-    /// `hulls`. Independent lifetime from the patina cell set
-    /// (`set_patina_cells`). An empty slice clears it (no resources; G/B/A
+    /// Replaces the engine's hull set wholesale — every call rebuilds the
+    /// GPU SDF resource set from `hulls`, independent lifetime from the
+    /// patina cell set (`set_patina_cells`). An empty slice clears it (G/B/A
     /// then just read back the strength pass's clear). `hulls`' rings are
-    /// trusted as-is — the FFI boundary (or, in the desktop harness, the
-    /// caller) validates before this is reached.
+    /// trusted as-is, validated before the FFI boundary (or, in the desktop
+    /// harness, by the caller).
     pub fn set_hulls(&mut self, hulls: &[Hull]) {
         let (set, anchor, captures) =
             hull_field::build_hull_set(&self.device, hulls, &self.hull_bgl);
@@ -1334,16 +1298,9 @@ impl Engine {
         self.hull_anchor = anchor;
         self.hull_captures = captures;
         self.hulls = hulls.to_vec();
-        self.hull_fill_set = hull_fill::build_fill_set(
-            &self.device,
-            hulls,
-            self.hull_fit,
-            self.hull_draw,
-            anchor,
-            &self.hull_fill_bgl,
-        );
-        self.hull_debug_lines =
-            hull_debug::build_lines(&self.device, hulls, self.hull_fit, self.hull_draw);
+        self.hull_fill_set =
+            hull_fill::build_fill_set(&self.device, hulls, anchor, &self.hull_fill_bgl);
+        self.hull_debug_lines = hull_debug::build_lines(&self.device, hulls);
     }
 
     /// Last `set_hulls` call's hull list. Dev/diagnostic surface — no
@@ -1353,36 +1310,17 @@ impl Engine {
     }
 
     /// Sets the dev hull debug-outline overlay on/off (default off): four
-    /// bright line loops per hull (data ring, core, draw-offset boundary,
-    /// fence-offset boundary) drawn over the normal render, letting the
-    /// shader's fill edge be checked by eye against an independently
-    /// computed boundary path. Dev diagnostic — never exposed through FFI.
+    /// bright line loops per hull (data ring, core, draw/fence-offset
+    /// boundaries) over the normal render, for eyeballing the shader's fill
+    /// edge against an independent boundary. Dev diagnostic — never
+    /// exposed through FFI.
     pub fn set_hull_debug_outlines(&mut self, enabled: bool) {
         self.hull_debug_enabled = enabled;
     }
 
-    /// Fit the pen starts on: the design's own default for inside alignment,
-    /// not a placeholder — the pen shrinks to what fits where the shape
-    /// pinches.
-    const DEFAULT_HULL_FIT: StrokeFit = StrokeFit::Adjusting;
-
-    /// Sets the fit the pen follows along the moved polygon, for the new fill
-    /// and the debug outline alike. Takes effect on the next `set_hulls`,
-    /// which is where both are built. Dev dial — never exposed through FFI.
-    pub fn set_hull_fit(&mut self, fit: StrokeFit) {
-        self.hull_fit = fit;
-    }
-
-    /// Sets the draw multiplier on every hull's pen (1.0 draws the pen
-    /// itself). Takes effect on the next `set_hulls`. Dev dial — never
-    /// exposed through FFI.
-    pub fn set_hull_draw(&mut self, draw: f64) {
-        self.hull_draw = draw;
-    }
-
-    /// Switches the hull draw between the new per-pixel piece fill and the
-    /// old SDF fill (the default). The new fill draws each hull's own shape
-    /// from its stroke pieces; overlapping hulls simply overdraw, no fence.
+    /// Switches the hull draw between two fills: the per-pixel piece fill
+    /// (each hull draws its own shape from its stroke pieces; overlapping
+    /// hulls simply overdraw, no fence) and the SDF fill (the default).
     /// Takes effect next frame. Dev flag — never exposed through FFI.
     pub fn set_hull_new_fill(&mut self, enabled: bool) {
         self.hull_new_fill = enabled;
@@ -1400,13 +1338,12 @@ impl Engine {
         HullCaptureSummary::from_captures(&self.hull_captures)
     }
 
-    /// Replaces the hull style table wholesale: full replacement, not
-    /// incremental. `styles` is one `HullStyleEntry` per index, indexed by
-    /// `Hull::style`. An empty slice resets to the built-in default
-    /// (`hull_field::DEFAULT_HULL_STYLES`) rather than clearing to nothing —
-    /// unlike `set_hulls`/`set_patina_cells`, an empty style table has no
-    /// useful meaning. Bakes and rewrites `hull_styles_texture`, so the tile
-    /// fill/line shaders read the new ramp from the next frame onward.
+    /// Replaces the hull style table wholesale, one `HullStyleEntry` per
+    /// index (indexed by `Hull::style`). An empty slice resets to the
+    /// built-in default (`hull_field::DEFAULT_HULL_STYLES`) rather than
+    /// clearing to nothing — unlike `set_hulls`/`set_patina_cells`, an
+    /// empty table has no useful meaning. Bakes and rewrites
+    /// `hull_styles_texture`, effective next frame.
     pub fn set_hull_styles(&mut self, styles: &[HullStyleEntry]) {
         self.hull_styles = if styles.is_empty() {
             hull_field::DEFAULT_HULL_STYLES.to_vec()
@@ -1417,12 +1354,10 @@ impl Engine {
     }
 
     /// Bakes `hull_styles` (`hull_ramp::bake_ramp`) and uploads the ramp to
-    /// `hull_styles_texture` wholesale: every one of its 256x256 texels,
-    /// style rows beyond `hull_styles.len()` baking all-zero — an unset
-    /// index reads alpha 0, invisible by construction, no special casing
-    /// needed at sample time. Shared by `from_parts` (initial bake of the
-    /// default table) and `set_hull_styles`, so the bake+upload only
-    /// happens in this one place.
+    /// `hull_styles_texture` wholesale, all 256x256 texels — rows beyond
+    /// `hull_styles.len()` bake all-zero, so an unset index reads alpha 0
+    /// (invisible, no special casing needed). Shared by `from_parts` (the
+    /// default table's initial bake) and `set_hull_styles`.
     fn write_hull_ramp_texture(&self) {
         let ramp = hull_ramp::bake_ramp(&self.hull_styles);
         self.queue.write_texture(
@@ -1489,15 +1424,13 @@ impl Engine {
         }
     }
 
-    /// Renders one frame into the next pool texture (round-robin over
-    /// whatever `set_offscreen_targets` supplied), then blocks until the GPU
-    /// has finished it — required on iOS: Metal doesn't order across
-    /// command queues, and Flutter samples the pixel buffer on its own
-    /// queue during raster, so the CPU must not return until this
-    /// submission is actually complete. The surface path stays wait-free
-    /// (see `render`) — this cost is specific to the offscreen route.
-    /// Returns the index rendered into, or `None` (with a log) if this
-    /// `Engine` isn't offscreen or has no targets set yet.
+    /// Renders into the next pool texture (round-robin over
+    /// `set_offscreen_targets`' pool), then blocks until the GPU finishes —
+    /// required on iOS: Metal doesn't order across command queues, and
+    /// Flutter samples the pixel buffer on its own queue during raster, so
+    /// the CPU can't return early. The surface path stays wait-free (see
+    /// `render`). Returns the index rendered into, or `None` (logged) if
+    /// not offscreen or no targets are set.
     pub fn render_offscreen(&mut self, camera: &Camera) -> Option<usize> {
         let setup = self.prepare_frame(camera);
 
@@ -1538,10 +1471,9 @@ impl Engine {
     /// Updates the tile cache from the source's completed loads, issues
     /// fresh requests for missing tiles, and computes this frame's drawn
     /// set / stencil refs / mask order — everything `render`/
-    /// `render_offscreen` need before touching a render target, and (per
-    /// the pre-offscreen behaviour) unconditionally, whether or not a frame
-    /// actually gets drawn (e.g. an occluded surface still keeps tiles
-    /// flowing).
+    /// `render_offscreen` need before touching a render target. Runs
+    /// unconditionally, whether or not a frame actually gets drawn (e.g. an
+    /// occluded surface still keeps tiles flowing).
     fn prepare_frame(&mut self, camera: &Camera) -> FrameSetup {
         let now = Instant::now();
         let resident = tiles::resident_set(camera);
@@ -1639,10 +1571,10 @@ impl Engine {
     }
 
     /// Records the shared tile-pass command buffer (checkerboard, mask
-    /// pre-pass, fills, lines, band overlay) targeting `view` — the same
-    /// passes for both the surface and offscreen routes (see `render`/
-    /// `render_offscreen`'s docs); only frame acquisition, submission, and
-    /// present/wait differ between the two, and stay in each caller.
+    /// pre-pass, fills, lines, band overlay) for `view` — the same passes
+    /// for both surface and offscreen routes (see `render`/
+    /// `render_offscreen`). Only frame acquisition, submission, and
+    /// present/wait differ, and stay in each caller.
     fn encode_pass(
         &self,
         camera: &Camera,
@@ -1651,11 +1583,11 @@ impl Engine {
     ) -> wgpu::CommandBuffer {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         {
-            // Strength pass: renders every frame, before the tile pass, so
-            // the tile shaders below read this frame's field, not a stale
-            // one — clears to 0 unconditionally (a set change or camera
-            // move must never leave last frame's texel behind), then draws
-            // the current cell mesh, if any.
+            // Strength pass: renders every frame, before the tile pass, so the
+            // tile shaders below read this frame's field, not a stale one.
+            // Clears to 0 unconditionally (a set change or camera move must
+            // never leave last frame's texel behind), then draws the current
+            // cell mesh, if any.
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("Strength Field Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1689,7 +1621,7 @@ impl Engine {
             // the two (disjoint write masks) — cells-then-hulls anyway.
             // One fill or the other draws the hulls, never both: they write
             // the same channels off the same anchor and quad.
-            let hull_draw = if self.hull_new_fill {
+            let hull_pass = if self.hull_new_fill {
                 self.hull_fill_set
                     .as_ref()
                     .map(|set| (&self.hull_fill_pipeline, &set.bind_group, set.hull_count))
@@ -1698,7 +1630,7 @@ impl Engine {
                     .as_ref()
                     .map(|set| (&self.hull_pipeline, &set.bind_group, set.hull_count))
             };
-            if let Some((pipeline, bind_group, hull_count)) = hull_draw {
+            if let Some((pipeline, bind_group, hull_count)) = hull_pass {
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, Some(bind_group), &[]);
                 let transform = hull_field::hull_transform(camera, self.hull_anchor);
@@ -1939,10 +1871,9 @@ fn coarse_first(resident: &[TileId]) -> Vec<TileId> {
 }
 
 /// Unique per-frame stencil ref (1..=n) for each tile in `drawn`; 0 stays
-/// reserved for unowned/background. `n` is `drawn.len()`: each resident tile
-/// contributes at most one entry (itself if cached, else its nearest cached
-/// ancestor, deduped), so this stays bounded by the resident-set cap
-/// regardless of ancestor widening — asserted, not handled.
+/// reserved for unowned/background. `n` is `drawn.len()`, bounded by the
+/// resident-set cap regardless of ancestor widening (each resident tile
+/// contributes at most one deduped entry) — asserted, not handled.
 fn assign_stencil_refs(drawn: &HashSet<TileId>) -> HashMap<TileId, u8> {
     debug_assert!(
         drawn.len() < 255,
@@ -1956,11 +1887,11 @@ fn assign_stencil_refs(drawn: &HashSet<TileId>) -> HashMap<TileId, u8> {
         .collect()
 }
 
-/// One `log::info!` line's worth of LOD readout: per-band resident tile
-/// counts, then view depth (world units and metres) and fractional effective
-/// zoom at the screen centre and the top-edge midpoint, then the band bias.
-/// Metres/world-unit uses the camera centre's latitude, per Web Mercator's
-/// local scale there.
+/// One `log::info!` line of LOD readout: per-band resident tile counts,
+/// then view depth (world units and metres) and effective zoom at the
+/// screen centre and top-edge midpoint, then the band bias.
+/// Metres/world-unit uses the camera centre's latitude (Web Mercator's
+/// local scale there).
 fn band_log_line(camera: &Camera, resident: &[TileId]) -> String {
     let mut counts = [0usize; (tiles::TILE_Z + 1) as usize];
     for id in resident {
@@ -2168,12 +2099,10 @@ mod fallback_ancestor_tests {
 }
 
 // Offscreen path: construction + round-robin target cycling on a real
-// headless wgpu device (`compatible_surface: None`). Requires a working
-// adapter — CI installs lavapipe (mesa-vulkan-drivers) to provide one.
-//
-// The surface path has no equivalent test: `Target::Surface` needs a real
-// window/layer handle (winit, `ANativeWindow`, `CAMetalLayer`), which
-// can't be constructed headlessly.
+// headless wgpu device (`compatible_surface: None`) — CI installs lavapipe
+// (mesa-vulkan-drivers) for a working adapter. The surface path has no
+// equivalent test: `Target::Surface` needs a real window/layer handle,
+// which can't be constructed headlessly.
 #[cfg(test)]
 mod offscreen_tests {
     use super::*;
@@ -2309,6 +2238,8 @@ mod offscreen_tests {
             trace_radius: 0.0,
             trace_side: TraceSide::Inside,
             draw_radius: 0.0,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         };
         engine.set_hulls(&[hull]);
@@ -2354,12 +2285,14 @@ mod offscreen_tests {
             trace_radius: 0.0,
             trace_side: TraceSide::Inside,
             draw_radius: 0.0,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         }]);
         assert_eq!(engine.render_offscreen(&camera), Some(0));
 
-        // Same frame off the new fill: the A/B flag swaps the pipeline, not
-        // the pass around it.
+        // Same frame with the piece fill: the A/B flag swaps the pipeline,
+        // not the pass around it.
         engine.set_hull_new_fill(true);
         assert_eq!(engine.render_offscreen(&camera), Some(0));
     }

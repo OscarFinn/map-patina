@@ -31,14 +31,12 @@ const WINDOW_HEIGHT: f64 = 800.0;
 /// Initial zoom: matches the app's starting zoom, for direct comparison.
 const INITIAL_ZOOM: f64 = 14.5;
 
-/// Env var naming the on-disk bundled tile directory (see `DiskTileSource`);
-/// unset falls back to `DEFAULT_TILE_DIR`. Always the offline bundled set,
-/// never the network cache.
+/// Env var naming the on-disk bundled tile directory (see `DiskTileSource`),
+/// falling back to `DEFAULT_TILE_DIR` — always the offline set, never cache.
 const TILE_DIR_ENV: &str = "PATINA_TILE_DIR";
 
-/// Default tile directory, resolved relative to the process's working
-/// directory — correct when launched via `cargo run -p map-desktop` from the
-/// repo root.
+/// Default tile directory, relative to the process's working directory —
+/// correct when launched via `cargo run -p map-desktop` from the repo root.
 const DEFAULT_TILE_DIR: &str = "../patina-map-spike/tiles-data";
 
 /// Resolves the tile directory from `TILE_DIR_ENV`, falling back to
@@ -124,8 +122,7 @@ pub struct App {
     camera: Option<Camera>,
     inertia: Option<Inertia>,
     // Fixed once at startup: converts `Instant::now()` into the monotonic
-    // seconds `Inertia` and frame `dt` are computed from. `map-core` stays
-    // clock-free, so this conversion lives here, not in the engine.
+    // seconds `Inertia`/frame `dt` use — `map-core` itself stays clock-free.
     clock_origin: Option<Instant>,
     // Seconds (via `clock_origin`) as of the last `RedrawRequested`, for `dt`.
     last_frame_secs: Option<f64>,
@@ -185,11 +182,11 @@ impl Align {
     }
 }
 
-/// Harness-side overrides on the current scene's hull dials, so a setting can
-/// be found by eye without an edit-and-rebuild cycle, uniform across every
-/// hull in the scene. `pen_m` is the brush width and `align` which side of
-/// the ring it runs; `draw` multiplies the pen, its excess riding flat on top
-/// of the fit. `None` leaves that dial as `hull_demo` built it.
+/// Harness-side overrides on the current scene's hull dials, applied to every
+/// hull so a setting can be tuned by eye without a rebuild. `pen_m` is brush
+/// width, `align` which side of the ring the line runs, `draw` multiplies the
+/// pen. `None` keeps `hull_demo`'s value; the fit has no such state, so it's
+/// always written.
 #[derive(Clone, Copy)]
 struct HullDials {
     pen_m: Option<f64>,
@@ -295,12 +292,10 @@ impl App {
         }
     }
 
-    /// Re-applies the current scene under the dial overrides: the fit and the
-    /// draw multiplier first, since `set_hulls` is where the new fill and the
-    /// debug lines are both built. Each hull carries the pen as its own
-    /// radius (half the dialled width) and the alignment as the offset it
-    /// derives, an outside alignment flipping the side rather than moving any
-    /// point.
+    /// Re-applies the current scene's hulls with the dial overrides written
+    /// on: pen as draw radius, alignment as trace radius/side, plus fit and
+    /// draw multiplier. Pushes through `set_hulls` so the new fill and debug
+    /// lines rebuild too.
     fn apply_hull_dials(&mut self) {
         let Some(camera) = &self.camera else { return };
         let world_per_m = world_units_per_metre(world_y_to_lat(camera.pose().centre.y));
@@ -326,6 +321,10 @@ impl App {
                         _ => TraceSide::Inside,
                     };
                 }
+                hull.fit = dials.fit();
+                if let Some(draw) = dials.draw {
+                    hull.draw = draw;
+                }
                 hull
             })
             .collect();
@@ -333,8 +332,6 @@ impl App {
         let Some(engine) = &mut self.engine else {
             return;
         };
-        engine.set_hull_fit(dials.fit());
-        engine.set_hull_draw(dials.draw.unwrap_or(DRAW_SEED));
         if !scaled.is_empty() {
             engine.set_hulls(&scaled);
         }

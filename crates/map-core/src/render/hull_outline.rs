@@ -5,6 +5,7 @@ use std::f64::consts::TAU;
 
 use glam::DVec2;
 
+use super::hull_field::{Hull, TraceSide};
 use super::hull_path::TracePath;
 
 /// Relative tolerance for this module's degeneracy tests. Scaled by the
@@ -22,15 +23,13 @@ pub enum StrokeFit {
 }
 
 /// The brush a path strokes with, world units.
-/// `half` is the pen's own radius — half the brush width the dials speak in —
-/// and the part the adjusting fit shrinks to what fits. `margin` is the draw
-/// dial's excess over the pen, riding flat on top of whatever the fit left
-/// and never shrinking with it. `outward` is an outside trace's dilation,
-/// added after both.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Pen {
+    /// The pen's own radius; what the adjusting fit shrinks to what fits.
     half: f64,
+    /// The draw dial's excess over the pen, riding flat on top of the fit.
     margin: f64,
+    /// An outside trace's dilation, added after both.
     outward: f64,
 }
 
@@ -56,6 +55,18 @@ impl Pen {
             self.half
         };
         (own + self.margin).max(0.0) + self.outward
+    }
+}
+
+/// The trace radius a hull's path is built at and the brush that strokes it,
+/// read off its own dials: `draw_radius` is the pen's radius, `draw` its
+/// multiplier, `trace_radius` the (unclamped) alignment offset. An outside
+/// alignment moves no point — the offset becomes outward dilation instead.
+pub(super) fn trace_and_pen(hull: &Hull) -> (f64, Pen) {
+    let (half, offset) = (hull.draw_radius.max(0.0), hull.trace_radius.max(0.0));
+    match hull.trace_side {
+        TraceSide::Inside => (offset, Pen::new(half, hull.draw, 0.0)),
+        TraceSide::Outside => (0.0, Pen::new(half, hull.draw, offset)),
     }
 }
 
@@ -124,11 +135,9 @@ struct Stroke {
 }
 
 impl Stroke {
-    /// `path` with `pen` resolved onto it.
-    /// The adjusting fit shrinks the pen to what fits at each point. A path
-    /// with nothing fitted anywhere (no trace, or a ring with no inside at
-    /// all) has nothing to adjust to: both fits stroke it whole, which is
-    /// what an outside trace and a K < 3 ring ask for.
+    /// `path` with `pen` resolved onto it. The adjusting fit shrinks the pen
+    /// to what fits at each point; a path with nothing fitted anywhere (no
+    /// trace, or a ring with no inside) strokes whole under either fit.
     fn build(path: &TracePath, pen: Pen, fit: StrokeFit) -> Stroke {
         let deepest_fit = path.iter().map(|p| p.fitted).fold(0.0, f64::max);
         let shrinks = matches!(fit, StrokeFit::Adjusting) && deepest_fit > 0.0;
@@ -201,12 +210,9 @@ impl Stroke {
     }
 
     /// The ink's boundary: each stroked edge's outer tangent line, joined at
-    /// the vertex two of them share by an arc of that vertex's own radius.
-    /// Exact for the convex and squashed-flat polygons the moved points make.
-    /// Where two spans meet at no shared disc — a cut edge, or an end disc
-    /// swallowed whole by the other — a straight connector crosses the gap,
-    /// and a reflex vertex takes its arc the long way round. Both draw the
-    /// ink loosely, and neither can reach the per-pixel fill.
+    /// the shared vertex by an arc of that vertex's own radius. Exact for the
+    /// convex and squashed-flat polygons the moved points make. Where two
+    /// spans share no disc, a straight connector crosses the gap instead.
     fn outline(&self) -> Vec<OutlineElement> {
         if self.pts.is_empty() {
             return Vec::new();
@@ -295,12 +301,10 @@ struct TangentSpan {
     n: DVec2,
 }
 
-/// Outward contact normal of the tangent line on the right of `a`-`b`, the
-/// line touching both end discs of the uneven capsule with radii `ra`/`rb`.
-/// It leans in towards the narrower end rather than running square to the
-/// segment: tangency puts `d . n` at exactly the radii's drop.
-/// `None` for a segment with no length, or one shorter than the radii differ
-/// by — the wider disc holds the narrower whole and no tangent line exists.
+/// Outward contact normal of the tangent line on the right of `a`-`b`,
+/// touching both end discs of the uneven capsule with radii `ra`/`rb`. It
+/// leans towards the narrower end rather than running square to the segment.
+/// `None` if the wider disc holds the narrower whole and no tangent exists.
 fn outer_tangent(a: DVec2, b: DVec2, ra: f64, rb: f64, eps: f64) -> Option<DVec2> {
     let d = b - a;
     let len = d.length();
@@ -550,6 +554,39 @@ mod tests {
             // Reversed winding of the same kite: the outline must not care.
             kite_ring(20.0, 10.0, 2.0).into_iter().rev().collect(),
         ]
+    }
+
+    #[test]
+    fn a_hulls_own_dials_resolve_to_its_trace_and_pen() {
+        // Inside alignment offsets the line and leaves the pen its own
+        // radius; outside moves no point and turns the offset into dilation;
+        // the draw dial only ever shows up as the margin. Negative dials
+        // clamp away.
+        let ring = square_ring(5.0);
+        let hull = |trace_side, offset: f64, half: f64, draw: f64| Hull {
+            ring: ring.clone(),
+            rings: 1.0,
+            style: 0,
+            trace_radius: offset,
+            trace_side,
+            draw_radius: half,
+            fit: StrokeFit::Adjusting,
+            draw,
+            ensure_capture: false,
+        };
+
+        let (trace, pen) = trace_and_pen(&hull(TraceSide::Inside, 7.0, 3.0, 1.0));
+        assert_eq!((trace, pen), (7.0, Pen::new(3.0, 1.0, 0.0)));
+
+        let (trace, pen) = trace_and_pen(&hull(TraceSide::Outside, 7.0, 3.0, 1.0));
+        assert_eq!(trace, 0.0, "an outside alignment moves no point");
+        assert_eq!(pen, Pen::new(3.0, 1.0, 7.0), "the offset dilates instead");
+
+        let (_, pen) = trace_and_pen(&hull(TraceSide::Inside, 7.0, 3.0, 1.5));
+        assert_eq!(pen, Pen::new(3.0, 1.5, 0.0), "draw rides as the margin");
+
+        let (trace, pen) = trace_and_pen(&hull(TraceSide::Inside, -1.0, -2.0, 1.0));
+        assert_eq!((trace, pen), (0.0, Pen::new(0.0, 1.0, 0.0)));
     }
 
     #[test]

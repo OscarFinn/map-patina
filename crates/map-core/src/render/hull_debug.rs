@@ -1,8 +1,6 @@
 //! Dev-only hull debug-outline pass: draws each hull's data ring, core,
-//! draw-offset boundary, fence-offset boundary, moved polygon and natural
-//! outline as bright lines over the normal render, so the shader's
-//! fill edge can be checked by eye against independently-computed boundary
-//! paths. Off by default; never exposed through FFI.
+//! offset boundaries, moved polygon and natural outline as bright lines,
+//! checkable by eye against the shader's fill edge. Off by default.
 
 use glam::DVec2;
 use wgpu::util::DeviceExt;
@@ -12,15 +10,13 @@ use wgpu::{
     ShaderModuleDescriptor, ShaderSource, TextureFormat, VertexState,
 };
 
-use super::hull_field::{self, Hull, TraceSide};
-use super::hull_outline::{OutlineElement, OutlineLoop, Pen, StrokeFit, natural_outline};
-use super::hull_path::{TracePath, trace_path};
+use super::hull_field::{self, Hull};
+use super::hull_outline::{OutlineElement, OutlineLoop, natural_outline, trace_and_pen};
+use super::hull_path::trace_path;
 
-/// One line-pipeline vertex: mesh-local position (anchor-relative, cast to
-/// f32 at build time — same precision convention as `hull_field`'s SDF
-/// vertex buffer) plus this segment's debug colour, baked in at build time
-/// rather than read from a bind group (a fixed hue per path, never varies
-/// per frame).
+/// One line-pipeline vertex: anchor-relative position cast to f32 (same
+/// precision convention as `hull_field`'s SDF vertex buffer) plus this
+/// segment's debug colour, baked in per-vertex rather than a bind group.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct DebugVertex {
@@ -37,9 +33,8 @@ const FENCE_COLOR: [f32; 3] = [0.0, 1.0, 0.0]; // green: fence-offset boundary
 const NATURAL_COLOR: [f32; 3] = [1.0, 0.5, 0.0]; // orange: natural outline
 const TRACE_LINE_COLOR: [f32; 3] = [1.0, 1.0, 1.0]; // white: moved polygon
 
-/// Angular step for arcs at each rounded-offset boundary's vertices,
-/// degrees — dense enough that a hull's draw radius reads as a curve, not
-/// a polygon, at the draw radii this app actually uses.
+/// Angular step for arcs at each offset boundary's vertices, degrees —
+/// dense enough to read as a curve at the draw radii this app uses.
 const ARC_STEP_DEG: f64 = 6.0;
 
 /// Builds the dev debug-outline pass's render pipeline: `LineList`, 1px,
@@ -102,21 +97,11 @@ pub(super) fn build_pipeline(device: &Device, color_format: TextureFormat) -> Re
 }
 
 /// Builds the dev debug-outline pass's vertex buffer for `hulls`: one line
-/// set per hull — data ring, core, draw-offset boundary, optional
-/// fence-offset boundary, moved polygon and natural outline —
-/// anchor-relative to the same anchor `hull_field::build_hull_set` computes
-/// (both use `hull_field::centroid` on the same hull list, so `render::mod`'s
-/// shared `hull_anchor`/`hull_transform` place this pass identically to the
-/// real hull pass).
-/// `fit` sizes the pen along the moved polygon for the natural outline only.
-/// `None` for an empty hull set — nothing to draw, and wgpu buffers can't
-/// be zero-sized.
-pub(super) fn build_lines(
-    device: &Device,
-    hulls: &[Hull],
-    fit: StrokeFit,
-    draw: f64,
-) -> Option<(Buffer, u32)> {
+/// set per hull (data ring, core, offset boundaries, moved polygon, natural
+/// outline), anchor-relative to the same anchor `hull_field::build_hull_set`
+/// computes so this pass lines up with the real hull pass. `None` for an
+/// empty hull set — wgpu buffers can't be zero-sized.
+pub(super) fn build_lines(device: &Device, hulls: &[Hull]) -> Option<(Buffer, u32)> {
     let (anchor, paths) = hull_field::debug_paths(hulls);
 
     let mut vertices: Vec<DebugVertex> = Vec::new();
@@ -139,12 +124,13 @@ pub(super) fn build_lines(
         }
         // The moved polygon and the stroke around it come off one path, so
         // the white loop always belongs to the orange outline drawn over it.
-        let (traced, pen) = natural_trace(hull, &path.ring, draw);
+        let (trace, pen) = trace_and_pen(hull);
+        let traced = trace_path(&path.ring, trace);
         let moved: Vec<[f64; 2]> = traced.iter().map(|p| p.pos).collect();
         push_loop(&mut vertices, &moved, anchor, TRACE_LINE_COLOR);
         push_loop(
             &mut vertices,
-            &flatten(&natural_outline(&traced, pen, fit)),
+            &flatten(&natural_outline(&traced, pen, hull.fit)),
             anchor,
             NATURAL_COLOR,
         );
@@ -164,10 +150,9 @@ pub(super) fn build_lines(
 }
 
 /// Appends `points` (a closed polygon loop, world coordinates) to
-/// `vertices` as `LineList` segment pairs, anchor-relative and cast to
-/// f32. `< 2` points contribute nothing (no edge to draw); exactly 2
-/// points draws one open segment (a closing edge back to the same two
-/// points would just retrace it); `>= 3` closes the loop.
+/// `vertices` as `LineList` segment pairs, anchor-relative and cast to f32.
+/// `< 2` points draws nothing; 2 points draws one open segment (closing it
+/// would just retrace the same edge); `>= 3` closes the loop.
 fn push_loop(vertices: &mut Vec<DebugVertex>, points: &[[f64; 2]], anchor: DVec2, color: [f32; 3]) {
     let n = points.len();
     if n < 2 {
@@ -197,19 +182,6 @@ fn push_segment(
             pos: [(x - anchor.x) as f32, (y - anchor.y) as f32],
             color,
         });
-    }
-}
-
-/// `hull`'s moved polygon and the brush that strokes it, off the raw dials
-/// and the scene's `draw` multiplier — the trace is not clamped to the ring's
-/// inradius here, so this draws the new system's own shape rather than the
-/// current core's. An outside trace moves no points: the data ring itself is
-/// the path, and the trace becomes outward dilation on top of the pen.
-fn natural_trace(hull: &Hull, ring: &[[f64; 2]], draw: f64) -> (TracePath, Pen) {
-    let (half, trace) = (hull.draw_radius.max(0.0), hull.trace_radius.max(0.0));
-    match hull.trace_side {
-        TraceSide::Inside => (trace_path(ring, trace), Pen::new(half, draw, 0.0)),
-        TraceSide::Outside => (trace_path(ring, 0.0), Pen::new(half, draw, trace)),
     }
 }
 
@@ -244,15 +216,9 @@ fn flatten(outline: &OutlineLoop) -> Vec<[f64; 2]> {
 }
 
 /// Outward `radius`-offset boundary of convex polygon (or K < 3 skeleton)
-/// `poly`, built with plain vector geometry — independent of
-/// `hull_sdf.wgsl` and its CPU mirror (`cpu_poly_eval`/`cpu_poly_depth`), so
-/// it stays an honest by-eye comparator against the shader's actual fill
-/// edge. One straight offset segment per polygon edge, joined at each
-/// vertex by an arc of `radius`. `poly.len() < 2` (a K = 1 circle hull)
-/// has no edge to offset at all, so its whole boundary is one full circle
-/// around that point. Winding-agnostic: the outward direction comes from
-/// `poly`'s own signed area, so this is correct regardless of which way
-/// `poly` happens to be wound.
+/// `poly`, built with plain vector geometry — an honest by-eye comparator,
+/// independent of `hull_sdf.wgsl`. One segment per edge joined by an arc at
+/// each vertex; `< 2` points draws one full circle, winding-agnostic.
 fn offset_boundary(poly: &[[f64; 2]], radius: f64) -> Vec<[f64; 2]> {
     let pts: Vec<DVec2> = poly.iter().map(|&[x, y]| DVec2::new(x, y)).collect();
     if pts.len() < 2 {
@@ -314,10 +280,9 @@ fn full_circle(center: DVec2, radius: f64) -> Vec<DVec2> {
 }
 
 /// Interior samples of the arc at `center`, radius `radius`, turning from
-/// unit vector `from` to unit vector `to` by the signed angle between
-/// them — always the short way round for a convex polygon's turn.
-/// Excludes both endpoints: the straight offset segments either side of
-/// this vertex already supply those exact points.
+/// unit vector `from` to `to` by the signed angle between them. Excludes
+/// both endpoints — the straight offset segments either side already
+/// supply those exact points.
 fn turn_arc(center: DVec2, radius: f64, from: DVec2, to: DVec2) -> Vec<DVec2> {
     let delta = (from.x * to.y - from.y * to.x).atan2(from.dot(to));
     let step = ARC_STEP_DEG.to_radians();
@@ -433,37 +398,6 @@ mod tests {
         assert_eq!(vertices[0].pos, [0.0, 0.0]);
         assert_eq!(vertices[1].pos, [2.0, 4.0]);
         assert_eq!(vertices[1].color, TRACE_LINE_COLOR);
-    }
-
-    #[test]
-    fn natural_trace_reads_the_raw_dials_on_each_trace_side() {
-        // Inside: the trace dial is the inset, unclamped by the inradius
-        // (2 past this square's 5). Outside: no inner line to walk, so the
-        // ring is the path and the two dials stroke it together.
-        let ring = square(-5.0, 5.0);
-        let hull = |trace_side, trace_radius, draw_radius| Hull {
-            ring: ring.clone(),
-            rings: 1.0,
-            style: 0,
-            trace_radius,
-            trace_side,
-            draw_radius,
-            ensure_capture: false,
-        };
-
-        let (path, pen) = natural_trace(&hull(TraceSide::Inside, 7.0, 3.0), &ring, 1.0);
-        assert_eq!(pen, Pen::new(3.0, 1.0, 0.0));
-        assert_eq!(path.len(), 4);
-        for point in &path {
-            assert!(point.fitted > 0.0, "the trace ran inside: {point:?}");
-            assert!(point.pos.iter().all(|v| v.abs() < 5.0), "{point:?}");
-        }
-
-        let (path, pen) = natural_trace(&hull(TraceSide::Outside, 7.0, 3.0), &ring, 1.0);
-        assert_eq!(pen, Pen::new(3.0, 1.0, 7.0), "the trace dilates instead");
-        let walked: Vec<[f64; 2]> = path.iter().map(|p| p.pos).collect();
-        assert_eq!(walked, ring, "outside trace walks the ring itself");
-        assert!(path.iter().all(|p| p.fitted == 0.0));
     }
 
     #[test]

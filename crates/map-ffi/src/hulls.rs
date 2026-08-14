@@ -1,7 +1,7 @@
 //! Hull entry points crossing the FFI boundary.
 
 use map_core::camera::{lng_lat_to_world, world_units_per_metre};
-use map_core::render::{Hull, HullStyleEntry, TraceSide};
+use map_core::render::{Hull, HullStyleEntry, StrokeFit, TraceSide};
 
 use crate::MapEngine;
 use crate::error::MapStatus;
@@ -247,6 +247,10 @@ fn validate_hulls(
             trace_radius: trace_radii_m[i] as f64 * factor,
             trace_side,
             draw_radius: draw_radii_m[i] as f64 * factor,
+            // The new system's own dials have no wire fields yet: every hull
+            // arrives on the engine's defaults until the FFI carries them.
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: ensure_captures[i] != 0,
         });
         metre_factors.push(factor);

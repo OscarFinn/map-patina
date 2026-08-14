@@ -1,7 +1,6 @@
 //! Hull field: the SDF pass (per-hull convex-polygon distance field),
-//! pipeline, and the hull draw — same strength-field target as
-//! `strength_field`, written through a disjoint colour-channel write mask
-//! (G/B/A vs cells' R) so the two pipelines' draws never race.
+//! pipeline, and the hull draw — shares `strength_field`'s target via a
+//! disjoint colour-channel write mask (G/B/A vs cells' R) so the two never race.
 
 use glam::{DMat4, DVec2, Mat4, dvec3};
 use wgpu::util::DeviceExt;
@@ -10,50 +9,40 @@ use wgpu::{
     RenderPipeline, RenderPipelineDescriptor, ShaderModuleDescriptor, ShaderSource, VertexState,
 };
 
+use super::hull_outline::StrokeFit;
 use super::hull_ramp::HullStyleEntry;
 use super::strength_field::STRENGTH_FORMAT;
 use crate::camera::Camera;
 
 /// One hull: a convex boundary ring (normalized-mercator world coords) plus
-/// trace/draw radii, a trace side, an ensure-capture flag, a fractional
-/// ring count, and a style-table index. `ring.len()` (K) selects the
-/// primitive: K = 1 is a circle (`draw_radius` is its true radius), K = 2 a
-/// capsule (its skeleton segment), K >= 3 a rounded convex polygon —
-/// FFI-validated convex, both radii `>= 0`. List order is z-order: with a
-/// replace blend and one instanced draw call, appending in list order gives
-/// painter's semantics for overlaps (see `build_pipeline`).
+/// trace/draw radii, a trace side, an ensure-capture flag, a fractional ring
+/// count, and a style-table index. `ring.len()` (K) selects the primitive:
+/// K = 1 a circle, K = 2 a capsule, K >= 3 a rounded convex polygon
+/// (FFI-validated convex). List order is z-order (see `build_pipeline`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Hull {
     pub ring: Vec<[f64; 2]>,
     pub rings: f32,
     pub style: u8,
-    /// Trace-circle radius, world units (metres converted at the FFI
-    /// boundary, at the hull's own centroid latitude). Clamps to the ring's
-    /// inradius for K >= 3 inside trace, to 0 for K < 3 (no interior to
-    /// trace); never clamps for outside trace.
+    /// Offset of the hull's line from its ring, world units.
     pub trace_radius: f64,
-    /// Which line the trace circle generates the hull's core from. Ignored
-    /// for K < 3 (a point/segment has no interior to trace).
+    /// Which side of the ring the line runs.
     pub trace_side: TraceSide,
-    /// Outward dilation radius, world units, drawn around the traced core.
-    /// The primitive's rounding radius for K >= 3; the shape's own radius
-    /// for K = 1/2.
+    /// The pen's own radius — half the brush width, world units.
     pub draw_radius: f64,
-    /// Guarantees every ring vertex lands within `draw_radius` of the drawn
-    /// core (inside trace only — outside trace is already guaranteed, since
-    /// its dilated ring always contains its own vertices) by pulling the
-    /// eroded core back out toward any vertex it missed. Ignored for
-    /// `TraceSide::Outside`.
+    /// How the pen sizes itself along the line.
+    pub fit: StrokeFit,
+    /// Multiplier on the pen: excess rides flat, under 1.0 eats in.
+    pub draw: f64,
+    /// Pulls the traced core back out to any ring vertex it missed.
     pub ensure_capture: bool,
 }
 
-/// Which line a hull's trace circle generates its core from, relative to
-/// the data ring: `Inside` is the sharp inner line (erosion — corners stay
-/// sharp, recede by `r / sin(halfAngle)`, parts thinner than `2r` pinch).
-/// `Outside` is the rounded outer line (an arc of the trace radius at every
-/// corner); dilation radii compose additively outward, so this is
-/// implemented as extra draw dilation, never erosion. Meaningless for K < 3
-/// — `Hull::trace_side` is ignored there.
+/// Which line a hull's trace circle generates its core from, relative to the
+/// data ring. `Inside` is the sharp inner line (erosion — corners recede by
+/// `r / sin(halfAngle)`, parts thinner than `2r` pinch). `Outside` is the
+/// rounded outer line, implemented as extra draw dilation (dilation radii
+/// compose additively) rather than erosion. Meaningless for K < 3.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TraceSide {
     #[default]
@@ -73,9 +62,8 @@ pub struct HullCapture {
     /// `ensure_capture` (which reshapes the core, not the trace amount).
     pub effective_trace: f64,
     /// Worst vertex overshoot past `draw_radius`, measured BEFORE any
-    /// `ensure_capture` pull points — 0 when nothing missed. With
-    /// `ensure_capture` on, this reads as how much the worst corner
-    /// relaxed.
+    /// `ensure_capture` pull points — 0 when nothing missed, or how much
+    /// the worst corner relaxed when `ensure_capture` is on.
     pub worst_miss: f64,
     /// Pull points `ensure_capture` added, 0 when off or none were needed.
     pub relaxed_count: usize,
@@ -206,35 +194,25 @@ fn max_extent(ring: &[[f64; 2]]) -> f64 {
 /// old 0.25x-inradius look there.
 const STRIP_EXTENT_FRAC: f64 = 0.20;
 
-/// Minimum edge-strip depth, world units — world units are mercator-scaled
-/// metres (exact only at the equator, acceptable across this app's
-/// latitudes; this module has no per-hull latitude to convert exactly
-/// with). Keeps a tiny hull's edge gradient from thinning to an invisible
-/// hairline as `STRIP_EXTENT_FRAC * extent` shrinks toward 0. Starting
-/// value only — picked by eye against the harness's tiny-hull demo, needs
-/// sign-off before it's load-bearing.
+/// Minimum edge-strip depth, world units (mercator-scaled metres, exact
+/// only at the equator). Keeps a tiny hull's edge gradient from thinning
+/// to an invisible hairline as `STRIP_EXTENT_FRAC * extent` shrinks toward
+/// 0. Picked by eye against the harness's tiny-hull demo; not yet signed off.
 const FLOOR: f64 = 5.0e-8;
 
 /// Edge-strip depth from an already-measured `extent`/`inradius` pair:
-/// proportional to extent (so a long thin sliver gets a strip sized off its
-/// visible length, not its thin cross-section), floored at `FLOOR` so a
-/// tiny hull still shows a real gradient, clamped to the full inradius so
-/// `d` never needs more than the incentre to saturate. Shared by every hull
-/// shape (K = 1/2/3+) — callers measure extent/inradius on whichever ring
-/// the shape's final, rounded footprint has (plan D5: the FINAL shape, not
-/// the bare data ring).
+/// proportional to extent (sizes off visible length, not thin
+/// cross-section), floored at `FLOOR`, clamped to the inradius so `d` never
+/// exceeds the incentre. Callers measure on the final rounded footprint.
 fn strip_depth_from(extent: f64, inradius: f64) -> f64 {
     (STRIP_EXTENT_FRAC * extent).max(FLOOR).min(inradius)
 }
 
-/// Erodes convex `ring` (winding-normalized, with `normals` its inward edge
-/// normals) inward by `amount`: intersects the `amount`-offset half-plane of
-/// every edge, in edge order — convex-polygon erosion via successive
-/// half-plane clipping. Vertices whose edges vanish under the offset drop
-/// naturally (Sutherland-Hodgman); falls back to a single point at `ring`'s
-/// own centroid if `amount` erodes the polygon away entirely (callers clamp
-/// `amount` to the ring's inradius first, so this is a numerical-robustness
-/// backstop, not the common case).
+/// Erodes convex `ring` (winding-normalized, `normals` its inward edge
+/// normals) inward by `amount`, via successive half-plane clipping
+/// (Sutherland-Hodgman) at each edge's offset line. Falls back to a single
+/// point at `ring`'s centroid if `amount` erodes it away entirely (a
+/// robustness backstop — callers clamp `amount` to the inradius first).
 fn erode_ring(ring: &[[f64; 2]], normals: &[DVec2], amount: f64) -> Vec<[f64; 2]> {
     if amount <= 0.0 {
         return ring.to_vec();
@@ -307,14 +285,11 @@ fn distance_to_ring(p: DVec2, ring: &[DVec2]) -> f64 {
     p.distance(nearest_point_on_ring(p, ring))
 }
 
-/// Min distance between segments `a1`-`a2` and `b1`-`b2`.
-/// `0.0` if they properly intersect (strict transversal crossing, both
-/// segments' endpoints on opposite sides of the other's line — via `cross`).
-/// Otherwise the minimum for two non-crossing segments always lands on an
-/// endpoint of one of them, so checking both directions covers it.
-/// Degenerate (`a1 == a2` and/or `b1 == b2`) segments fall out for free:
-/// `nearest_point_on_segment` already guards its zero-length division,
-/// collapsing this to point-vs-segment or point-vs-point.
+/// Min distance between segments `a1`-`a2` and `b1`-`b2`. `0.0` if they
+/// properly cross (endpoints straddle the other's line, via `cross`);
+/// otherwise the minimum always lands on an endpoint, so checking both
+/// directions covers it. Degenerate segments fall out for free —
+/// `nearest_point_on_segment` already guards zero-length division.
 fn segment_segment_distance(a1: DVec2, a2: DVec2, b1: DVec2, b2: DVec2) -> f64 {
     let straddles = |p: DVec2, q: DVec2, r: DVec2, s: DVec2| {
         let d1 = cross(p, q, r);
@@ -335,13 +310,10 @@ fn segment_segment_distance(a1: DVec2, a2: DVec2, b1: DVec2, b2: DVec2) -> f64 {
 }
 
 /// Min distance between rings `a` and `b`: min over every pair of their
-/// edges of `segment_segment_distance`.
-/// A `< 3`-point ring is its own skeleton — 1 point a degenerate segment
-/// (both endpoints equal), 2 points a single segment; either way one "edge"
-/// stands in for the whole ring. Assumes disjoint convex input (this
-/// module's rings are Voronoi-separated at the data layer), but stays
-/// honest rather than trusting that blindly: touching or overlapping rings
-/// still measure `0.0`.
+/// edges of `segment_segment_distance`. A `< 3`-point ring is its own
+/// skeleton (1 point a degenerate segment, 2 points a single segment).
+/// Assumes disjoint convex input but stays honest rather than trusting that
+/// blindly — overlapping rings still measure `0.0`.
 fn ring_ring_distance(a: &[[f64; 2]], b: &[[f64; 2]]) -> f64 {
     fn edges(ring: &[[f64; 2]]) -> Vec<(DVec2, DVec2)> {
         let n = ring.len();
@@ -362,15 +334,10 @@ fn ring_ring_distance(a: &[[f64; 2]], b: &[[f64; 2]]) -> f64 {
     min
 }
 
-/// Per-hull nearest-neighbour clearance, index-aligned with `hulls`: for
-/// each hull, the min gap to any other hull in the set.
-/// A `K >= 3` neighbour's gap is `ring_ring_distance` to its own ring; a
-/// `K < 3` neighbour's silhouette is its skeleton dilated by its own
-/// `draw_radius`, so its gap is `ring_ring_distance` to that skeleton minus
-/// `draw_radius.max(0.0)`, floored at `0.0`. The hull's own `K` never
-/// matters — every hull in the set gets a clearance regardless of its own
-/// shape. `f64::INFINITY` for a hull with no neighbours (a single-hull or
-/// empty set) — nothing to be near.
+/// Per-hull nearest-neighbour clearance, index-aligned with `hulls`: the min
+/// gap to any other hull in the set. A `K < 3` neighbour's silhouette is its
+/// skeleton dilated by `draw_radius`, so its gap subtracts
+/// `draw_radius.max(0.0)`, floored at `0.0`. `f64::INFINITY` with no neighbours.
 fn nearest_clearances(hulls: &[Hull]) -> Vec<f64> {
     (0..hulls.len())
         .map(|i| {
@@ -412,11 +379,9 @@ fn cross(o: DVec2, a: DVec2, b: DVec2) -> f64 {
 
 /// Convex hull of `points` (Andrew's monotone chain): sorts by `(x, y)`,
 /// drops exact duplicates, then builds the lower/upper chains dropping any
-/// point that fails to make a strict left turn. Robust to duplicate and
-/// collinear input; `< 3` distinct points pass straight through (nothing to
-/// hull — a point or a segment). Winding is whatever the sort produces —
-/// callers that need the project's canonical winding still run
-/// `normalize_winding` on the result.
+/// point that fails to make a strict left turn. `< 3` distinct points pass
+/// straight through. Winding is whatever the sort produces — callers
+/// needing the project's canonical winding run `normalize_winding` on the result.
 fn convex_hull(mut points: Vec<DVec2>) -> Vec<DVec2> {
     points.sort_by(|p, q| p.x.total_cmp(&q.x).then(p.y.total_cmp(&q.y)));
     points.dedup();
@@ -444,14 +409,10 @@ fn convex_hull(mut points: Vec<DVec2>) -> Vec<DVec2> {
 }
 
 /// `ensure_capture`'s local relaxation: for every original `ring` vertex
-/// the plain eroded `core` misses (further than `draw_radius` away), adds a
-/// pull point on the segment from that vertex toward its nearest core
-/// point, exactly `draw_radius` from the vertex (`draw_radius` 0 puts the
-/// pull point on the vertex itself) — then re-hulls `core`'s own vertices
-/// plus every pull point. Already-captured vertices contribute no pull
-/// point, so an already-fully-captured core comes back unchanged (same
-/// `Vec`, not just an equal one). Returns the (possibly widened) core and
-/// how many pull points it took.
+/// the plain eroded `core` misses, adds a pull point exactly `draw_radius`
+/// from the vertex toward its nearest core point, then re-hulls `core`'s
+/// vertices plus every pull point. An already-captured core comes back
+/// unchanged (same `Vec`). Returns the widened core and pull-point count.
 fn ensure_captured_core(
     ring: &[[f64; 2]],
     core: &[[f64; 2]],
@@ -502,23 +463,18 @@ pub(super) const DEFAULT_HULL_STYLES: [HullStyleEntry; 2] = [
 ];
 
 // Hull pass: draws one instance per hull over the engine's shared unit-quad
-// buffer (`render::mod`'s band-overlay/mask-pass one),
-// `@builtin(instance_index)` indexing straight into the record storage
-// buffer below — see `build_pipeline`'s doc for why that beats a per-vertex
-// hull-index attribute here.
+// buffer, `@builtin(instance_index)` indexing straight into the record
+// storage buffer below — see `build_pipeline`'s doc for why that beats a
+// per-vertex hull-index attribute here.
 
-/// Per-hull SDF record: `offset`/`count` index this hull's traced core ring
-/// within the flat vertex storage buffer; `bbox_min`/`bbox_max`
-/// (anchor-relative) place the instanced unit quad, already inflated by
-/// `radius` (the draw radius plus any outside trace — `ring_bbox`'s job);
-/// `strip_depth`/`rings_q`/`style`/`radius` bake the per-hull curve/wire/
-/// shape values `hull_sdf.wgsl`'s fragment reads. `fence_offset`/
-/// `fence_count` index the optional fence ring (the data ring, dilated by
-/// `fence_radius`) the same way, right after this hull's core points;
-/// `fence_count == 0` means no fence, and the shader skips the clip. Flat
-/// scalars only (no `[f32;2]`/vec members) so this matches `hull_sdf.wgsl`'s
-/// `HullRecord` byte-for-byte with no host/device alignment padding to
-/// reason about.
+/// Per-hull SDF record: `offset`/`count` index the traced core ring in the
+/// flat vertex storage buffer; `bbox_min`/`bbox_max` (anchor-relative) place
+/// the instanced unit quad, already inflated by `radius` (`ring_bbox`'s
+/// job); `strip_depth`/`rings_q`/`style`/`radius` feed `hull_sdf.wgsl`'s
+/// fragment. `fence_offset`/`fence_count` index the optional fence ring
+/// (data ring dilated by `fence_radius`) the same way, right after the core
+/// points — `fence_count == 0` means no fence. Flat scalars only (no
+/// vec members), matching `hull_sdf.wgsl`'s `HullRecord` byte-for-byte.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 struct HullRecord {
@@ -552,11 +508,9 @@ pub(super) struct HullSet {
     pub hull_count: u32,
 }
 
-/// Anchor-relative bounding box of `ring`, inflated by `r` — the caller
-/// passes the hull's traced core ring and its total dilation radius, so
-/// this always returns the finished shape's bbox: exact, since a convex
-/// ring's bbox grows by exactly `r` on every side under a Minkowski sum
-/// with a disk of radius `r`.
+/// Anchor-relative bounding box of `ring`, inflated by `r` — exact, since a
+/// convex ring's bbox grows by exactly `r` on every side under a Minkowski
+/// sum with a disk of radius `r`.
 fn ring_bbox(ring: &[[f64; 2]], anchor: DVec2, r: f64) -> ([f32; 2], [f32; 2]) {
     let mut min = DVec2::splat(f64::INFINITY);
     let mut max = DVec2::splat(f64::NEG_INFINITY);
@@ -602,12 +556,11 @@ pub(super) fn bind_group_layout(device: &Device) -> wgpu::BindGroupLayout {
     })
 }
 
-/// Per-hull core computation `build_records` bakes into the SDF record:
-/// the traced/captured core ring, the `(extent, inradius)` pair
-/// `strip_depth_from` needs, this hull's outward dilation radius, and its
-/// capture diagnostic. `ring` must already be winding-normalized
-/// (`normalize_winding`). Shared with `debug_paths` so its core outline
-/// always matches what actually gets drawn.
+/// Per-hull core computation `build_records` bakes into the SDF record: the
+/// traced/captured core ring, the `(extent, inradius)` pair
+/// `strip_depth_from` needs, the outward dilation radius, and the capture
+/// diagnostic. `ring` must already be winding-normalized. Shared with
+/// `debug_paths` so its core outline always matches what gets drawn.
 fn compute_core(ring: &[[f64; 2]], hull: &Hull) -> (Vec<[f64; 2]>, f64, f64, f64, HullCapture) {
     let draw_radius = hull.draw_radius.max(0.0);
 
@@ -689,12 +642,10 @@ fn compute_core(ring: &[[f64; 2]], hull: &Hull) -> (Vec<[f64; 2]>, f64, f64, f64
         relaxed_count,
     };
 
-    // The core's own inradius, recomputed directly on its actual
-    // (possibly pull-point-widened) geometry rather than derived
-    // from a uniform-erosion identity, which only holds when
-    // ensure_capture left the core untouched. `< 3` points (a fully
-    // collapsed core) has no interior of its own — `dilation` alone
-    // supplies it, same as the K < 3 branch above.
+    // The core's own inradius, recomputed directly on its actual (possibly
+    // pull-point-widened) geometry rather than derived from a
+    // uniform-erosion identity. `< 3` points (a fully collapsed core) has
+    // no interior of its own — `dilation` alone supplies it.
     let core_inradius = if core.len() >= 3 {
         let core_normals = edge_inward_normals(&core);
         let core_centre = ring_centroid(&core);
@@ -721,10 +672,9 @@ fn ring_gets_fence(ring_len: usize, dilation: f64, budget: f64) -> bool {
 }
 
 /// One hull's debug boundary data: the raw data ring plus `compute_core`'s
-/// actual core/dilation/fence output, kept in full f64 precision (not
-/// baked into `HullRecord`'s f32 wire format) — `hull_debug`'s dev outline
-/// pass draws these four paths without ever touching `hull_sdf.wgsl` or
-/// its CPU mirror.
+/// core/dilation/fence output, kept in full f64 precision (not baked into
+/// `HullRecord`'s f32 wire format) — `hull_debug`'s dev outline pass draws
+/// these without touching `hull_sdf.wgsl` or its CPU mirror.
 pub(super) struct DebugHullPaths {
     pub ring: Vec<[f64; 2]>,
     pub core: Vec<[f64; 2]>,
@@ -733,10 +683,9 @@ pub(super) struct DebugHullPaths {
 }
 
 /// Builds `hulls`' debug boundary data: reuses `compute_core`/
-/// `nearest_clearances` exactly as `build_records` does, so the core
-/// path always matches what `build_records` actually draws — only the
-/// outward offset paths built from this data (`hull_debug`'s job) are
-/// independent of this crate's SDF path.
+/// `nearest_clearances` exactly as `build_records` does, so the core path
+/// always matches what actually gets drawn — only the outward offset paths
+/// (`hull_debug`'s job) are independent of this crate's SDF path.
 pub(super) fn debug_paths(hulls: &[Hull]) -> (DVec2, Vec<DebugHullPaths>) {
     let anchor = centroid(hulls);
     let clearances = nearest_clearances(hulls);
@@ -765,13 +714,11 @@ pub(super) fn debug_paths(hulls: &[Hull]) -> (DVec2, Vec<DebugHullPaths>) {
     (anchor, paths)
 }
 
-/// Pure CPU-side hull-set build: per-hull trace (erosion or added dilation)
-/// and draw (inflation) radii, producing the flat vertex/record arrays
-/// `build_hull_set` uploads verbatim, plus the per-hull capture diagnostics
-/// the same pass already has the shapes to compute. Split out from
-/// GPU-resource creation so this step's CPU logic unit-tests without a
-/// device — mirrors `empty_hull_set_builds_no_sdf_resources`'s no-device
-/// pattern.
+/// Pure CPU-side hull-set build: per-hull trace/draw radii, producing the
+/// flat vertex/record arrays `build_hull_set` uploads verbatim, plus the
+/// per-hull capture diagnostics the same pass already has the shapes to
+/// compute. Split out from GPU-resource creation so this CPU logic
+/// unit-tests without a device.
 fn build_records(hulls: &[Hull]) -> (DVec2, Vec<[f32; 2]>, Vec<HullRecord>, Vec<HullCapture>) {
     let anchor = centroid(hulls);
     let clearances = nearest_clearances(hulls);
@@ -879,17 +826,11 @@ pub(super) fn build_hull_set(
     )
 }
 
-/// Builds the hull pass's own render pipeline: transforms + writes G (edge
-/// distance), B (quantised rings), A (style index) — R untouched (write
-/// mask; `strength_field`'s pipeline owns it). No depth/stencil, replace
-/// blend (each hull's texel is this frame's only write; list order gives
-/// painter's semantics — see `Hull`'s doc). Instances a caller-owned
-/// unit-quad vertex/index buffer pair once per hull instead of drawing a
-/// bespoke mesh: `@builtin(instance_index)` gives `hull_sdf.wgsl` its record
-/// index for free, so no per-vertex hull-index attribute (and no bespoke
-/// per-hull quad buffer) is needed — the same unit quad `render::mod`
-/// already builds for the band overlay/mask pre-pass is reused as this
-/// pipeline's vertex buffer at draw time.
+/// Builds the hull pass's own render pipeline: writes G (edge distance), B
+/// (quantised rings), A (style index) — R untouched, owned by
+/// `strength_field`'s pipeline. No depth/stencil, replace blend (list order
+/// gives painter's semantics — see `Hull`'s doc). Instances a shared
+/// unit-quad buffer once per hull via `@builtin(instance_index)`.
 pub(super) fn build_pipeline(
     device: &Device,
     bind_group_layout: &wgpu::BindGroupLayout,
@@ -942,11 +883,9 @@ pub(super) fn build_pipeline(
 
 /// CPU mirror of `hull_sdf.wgsl`'s `poly_eval`: unsigned min edge distance
 /// plus the half-plane inside test for convex `ring`. `ring.len() == 1` is
-/// the circle branch (`inside` false, no half-plane test — matches the
-/// shader's explicit branch); `>= 2` runs the same edge loop the shader
-/// does, with `== 2` (capsule) falling through exactly as `poly_eval`'s doc
-/// explains. Shared by both `mod tests`' CPU-only wiring/sweep tests and
-/// `offscreen_tests`' GPU-vs-CPU parity tests.
+/// the circle branch (`inside` false, no half-plane test); `>= 2` runs the
+/// same edge loop the shader does, `== 2` (capsule) falling through as
+/// designed. Shared by `mod tests` and `offscreen_tests`' GPU parity tests.
 #[cfg(test)]
 fn cpu_poly_eval(p: DVec2, ring: &[[f64; 2]]) -> (f64, bool) {
     let n = ring.len();
@@ -1204,6 +1143,8 @@ mod tests {
             trace_radius: 0.0,
             trace_side: TraceSide::Inside,
             draw_radius,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         }
     }
@@ -1277,7 +1218,7 @@ mod tests {
     }
 
     // Hull pass CPU-side tests — see the `offscreen_tests` module below for
-    // the GPU-side d-sampling tests (D4 bar).
+    // the GPU-side d-sampling tests.
 
     #[test]
     fn hull_record_layout_is_pinned() {
@@ -1364,12 +1305,9 @@ mod tests {
 
     #[test]
     fn capture_survives_the_fence_clip_for_a_sharp_kite_with_a_finite_budget() {
-        // trace/draw from ensure_capture_is_a_no_op_and_bit_identical_when_everything_already_captures's
-        // matrix: draw_radius (20) is generous enough that plain erosion
-        // already captures every vertex with margin — no vertex sits
-        // exactly on the draw radius's own boundary, so this isolates the
-        // fence's effect on an already-comfortably-captured draw shape,
-        // rather than ensure_capture's own pull-point boundary case.
+        // draw_radius (20) is generous enough that plain erosion already
+        // captures every vertex with margin, isolating the fence's effect
+        // on an already-comfortably-captured draw shape.
         let ring = kite_ring(20.0, 10.0, 2.0);
         let kite = Hull {
             ring: ring.clone(),
@@ -1378,6 +1316,8 @@ mod tests {
             trace_radius: 1.0,
             trace_side: TraceSide::Inside,
             draw_radius: 20.0,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: true,
         };
         // A K=1 neighbour straight above the kite's far tip: a small,
@@ -1435,6 +1375,8 @@ mod tests {
             trace_radius: 10.0,
             trace_side: TraceSide::Outside,
             draw_radius: 1.0,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         };
         let b = Hull {
@@ -1444,6 +1386,8 @@ mod tests {
             trace_radius: 0.0,
             trace_side: TraceSide::Inside,
             draw_radius: 0.5,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         };
         let hulls = vec![a, b];
@@ -1526,10 +1470,8 @@ mod tests {
 
     #[test]
     fn two_hull_acceptance_sweep_never_overlaps() {
-        // Two kites, apexes facing each other along the y-axis: each
-        // kite's apex is its own ring's unique minimum-y vertex (every
-        // other vertex sits at wing_y or higher, both strictly positive
-        // for any apex_deg in (0, 180)), so reflecting one kite's ring
+        // Two kites, apexes facing each other along the y-axis: each apex is
+        // its ring's unique minimum-y vertex, so reflecting one kite's ring
         // through y -> -y - GAP makes the two apexes provably the nearest
         // pair — ring_ring_distance is exactly GAP, no numeric fuzz.
         const GAP: f64 = 4.0;
@@ -1555,6 +1497,8 @@ mod tests {
                         trace_radius: pen,
                         trace_side: TraceSide::Inside,
                         draw_radius: pen,
+                        fit: StrokeFit::Adjusting,
+                        draw: 1.0,
                         ensure_capture,
                     };
                     let hull_b = Hull {
@@ -1653,12 +1597,10 @@ mod tests {
     }
 
     /// A convex kite with an apex angle of `apex_deg` at the origin:
-    /// `arm_len`-long edges out to the wing vertices, `base_bulge` further
-    /// out to the opposite vertex. Always convex — two triangles glued
-    /// along the axis of symmetry — for any `apex_deg` in `(0, 180)` and
-    /// positive `arm_len`/`base_bulge`. The sharp end (small `apex_deg`)
-    /// is where inside-trace erosion recedes hardest (miter recession
-    /// `r / sin(halfAngle)`), stressing capture.
+    /// `arm_len`-long edges to the wing vertices, `base_bulge` further to
+    /// the opposite vertex. Always convex for any `apex_deg` in `(0, 180)`.
+    /// The sharp end is where inside-trace erosion recedes hardest (miter
+    /// recession `r / sin(halfAngle)`), stressing capture.
     fn kite_ring(apex_deg: f64, arm_len: f64, base_bulge: f64) -> Vec<[f64; 2]> {
         let half = (apex_deg / 2.0).to_radians();
         let wing_y = arm_len * half.cos();
@@ -1673,12 +1615,11 @@ mod tests {
 
     #[test]
     fn dial_equivalence_reproduces_the_old_inside_centre_outside_shapes() {
-        // 10x10 square centred at the origin (so the single hull's anchor
-        // lands there too) — inradius 5, draw radius 2: the brief's
-        // geometry model says (trace r inside, draw r) / (trace r/2
-        // inside, draw r) / (trace 0, draw r) are exactly the old inside/
-        // centre/outside shapes, so they must erode by the same amount and
-        // carry the same record radius.
+        // 10x10 square centred at the origin (so the hull's anchor lands
+        // there too) — inradius 5, draw radius 2: (trace r inside, draw r) /
+        // (trace r/2 inside, draw r) / (trace 0, draw r) are exactly the old
+        // inside/centre/outside shapes, so they must erode by the same
+        // amount and carry the same record radius.
         let ring = vec![[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]];
         let draw_radius = 2.0;
 
@@ -1694,6 +1635,8 @@ mod tests {
                 trace_radius,
                 trace_side: TraceSide::Inside,
                 draw_radius,
+                fit: StrokeFit::Adjusting,
+                draw: 1.0,
                 ensure_capture: false,
             };
             let (anchor, points, records, _) = build_records(&[hull]);
@@ -1746,6 +1689,8 @@ mod tests {
             trace_radius: 1.5,
             trace_side: TraceSide::Outside,
             draw_radius: 2.0,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         };
         let (_, points, records, captures) = build_records(&[hull]);
@@ -1787,6 +1732,8 @@ mod tests {
             trace_radius: 12.0,
             trace_side: TraceSide::Outside,
             draw_radius: 1.0,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         };
         let (_, points, records, captures) = build_records(&[hull]);
@@ -1818,6 +1765,8 @@ mod tests {
             trace_radius: 10.0, // no interior to trace: clamps to 0
             trace_side: TraceSide::Inside,
             draw_radius: 3.0,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: true, // also ignored: nothing to relax
         };
         let capsule = Hull {
@@ -1827,6 +1776,8 @@ mod tests {
             trace_radius: 10.0,
             trace_side: TraceSide::Outside,
             draw_radius: 2.0,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         };
 
@@ -1876,6 +1827,8 @@ mod tests {
             trace_radius: 9.0,
             trace_side: TraceSide::Inside,
             draw_radius: 1.0,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         };
         let (_, _, _, captures) = build_records(&[hull]);
@@ -1900,6 +1853,8 @@ mod tests {
                         trace_radius,
                         trace_side: TraceSide::Inside,
                         draw_radius,
+                        fit: StrokeFit::Adjusting,
+                        draw: 1.0,
                         ensure_capture: true,
                     };
                     let (_, _, _, captures) = build_records(&[hull]);
@@ -1925,6 +1880,8 @@ mod tests {
             trace_radius: 1000.0,
             trace_side: TraceSide::Inside,
             draw_radius: 0.01,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         };
         let (_, _, _, captures) = build_records(&[hull]);
@@ -1989,6 +1946,8 @@ mod tests {
                         trace_radius,
                         trace_side: TraceSide::Inside,
                         draw_radius,
+                        fit: StrokeFit::Adjusting,
+                        draw: 1.0,
                         ensure_capture: true,
                     };
                     let (_, points, records, _) = build_records(&[hull]);
@@ -2013,9 +1972,13 @@ mod tests {
             trace_radius: 2.0,
             trace_side: TraceSide::Inside,
             draw_radius: 4.0,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         };
         let hull_on = Hull {
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: true,
             ..hull_off.clone()
         };
@@ -2046,9 +2009,13 @@ mod tests {
             trace_radius: 1.0,
             trace_side: TraceSide::Inside,
             draw_radius: 20.0,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         };
         let hull_on = Hull {
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: true,
             ..hull_off.clone()
         };
@@ -2083,9 +2050,13 @@ mod tests {
             trace_radius,
             trace_side: TraceSide::Inside,
             draw_radius,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         };
         let hull_on = Hull {
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: true,
             ..hull_off.clone()
         };
@@ -2156,6 +2127,8 @@ mod tests {
             trace_radius,
             trace_side: TraceSide::Inside,
             draw_radius,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: true,
         };
         let (_, _, _, captures) = build_records(&[hull]);
@@ -2198,6 +2171,8 @@ mod tests {
             trace_radius: 1.0,
             trace_side: TraceSide::Inside,
             draw_radius: 2.0,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         };
         let outside_trivial = Hull {
@@ -2207,6 +2182,8 @@ mod tests {
             trace_radius: 5.0,
             trace_side: TraceSide::Outside,
             draw_radius: 1.0,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         };
         let missed_kite = Hull {
@@ -2216,6 +2193,8 @@ mod tests {
             trace_radius: 1000.0,
             trace_side: TraceSide::Inside,
             draw_radius: 0.01,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         };
         let circle = Hull {
@@ -2225,6 +2204,8 @@ mod tests {
             trace_radius: 5.0,
             trace_side: TraceSide::Inside,
             draw_radius: 1.0,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         };
 
@@ -2409,6 +2390,8 @@ mod tests {
             trace_radius: pen,
             trace_side: TraceSide::Inside,
             draw_radius: pen,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         };
         let (anchor, points, records, captures) = build_records(&[hull]);
@@ -2424,12 +2407,10 @@ mod tests {
             .map(|&[x, y]| [x as f64 + anchor.x, y as f64 + anchor.y])
             .collect();
 
-        // Independent miter-recession prediction: eroding the apex's
-        // half-angle by `pen` pushes the sharp corner back to
-        // pen / sin(half) along the bisector; dilating that corner by
-        // `pen` (not restoring it — dilation rounds rather than un-erodes)
-        // leaves the boundary short of the original apex by the
-        // difference.
+        // Independent miter-recession prediction: eroding by `pen` pushes
+        // the sharp corner back to pen / sin(half) along the bisector;
+        // dilating by `pen` rounds rather than un-erodes, leaving the
+        // boundary short of the original apex by the difference.
         let apex = DVec2::new(0.0, 0.0); // kite_ring's fixed apex vertex
         let half = (20.0f64 / 2.0).to_radians();
         let eroded_y = pen / half.sin();
@@ -2465,6 +2446,8 @@ mod tests {
             trace_radius: pen,
             trace_side: TraceSide::Inside,
             draw_radius: pen,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: true,
         };
         let (anchor, points, records, captures) = build_records(&[hull]);
@@ -2533,6 +2516,8 @@ mod tests {
             trace_radius: trace,
             trace_side: TraceSide::Inside,
             draw_radius: draw,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         };
         // Placed so ring_ring_distance is exactly 2*BUDGET (nearest point
@@ -2584,11 +2569,9 @@ mod tests {
         }
 
         // Corners: draw - trace*sqrt(2) (1.5858) < BUDGET (1.8), so draw's
-        // own rounding is the smaller, binding one near the corner's own
-        // bisector. That comparison inverts near the cone's tangent ends
-        // (it smoothly rejoins the edge case, where fence binds), so only
-        // the bisector-centred band is sampled here — the tangent ends are
-        // a real, expected crossover, not this test's concern.
+        // own rounding binds near the corner's bisector — that inverts near
+        // the cone's tangent ends (a real, expected crossover), so only the
+        // bisector-centred band is sampled here.
         const CORNER_FRACS: [f64; 3] = [0.4, 0.5, 0.6];
         for i in 0..core.len() {
             for (base, dir) in vertex_sample_bases_at(&core, i, &CORNER_FRACS) {
@@ -2807,8 +2790,7 @@ mod offscreen_tests {
 
     /// 8x8-world-unit square centred at the origin — small enough to sit
     /// entirely inside `SIZE`x`SIZE` at `SCALE` with margin either side.
-    /// Draw radius 0: the D4 parity bar this test predates the radius
-    /// plumbing, unaffected by it.
+    /// Draw radius 0: unaffected by the radius plumbing.
     fn test_square() -> Hull {
         Hull {
             ring: vec![[-4.0, -4.0], [4.0, -4.0], [4.0, 4.0], [-4.0, 4.0]],
@@ -2817,6 +2799,8 @@ mod offscreen_tests {
             trace_radius: 0.0,
             trace_side: TraceSide::Inside,
             draw_radius: 0.0,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         }
     }
@@ -2903,6 +2887,8 @@ mod offscreen_tests {
                 trace_radius: 0.0,
                 trace_side: TraceSide::Inside,
                 draw_radius: 0.0,
+                fit: StrokeFit::Adjusting,
+                draw: 1.0,
                 ensure_capture: false,
             },
             Hull {
@@ -2912,6 +2898,8 @@ mod offscreen_tests {
                 trace_radius: 0.0,
                 trace_side: TraceSide::Inside,
                 draw_radius: 0.0,
+                fit: StrokeFit::Adjusting,
+                draw: 1.0,
                 ensure_capture: false,
             },
         ];

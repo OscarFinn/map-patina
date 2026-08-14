@@ -5,7 +5,7 @@
 use glam::DVec2;
 
 use map_core::camera::{Camera, world_units_per_metre, world_y_to_lat};
-use map_core::render::{Engine, Hull, HullStyleEntry, TraceSide};
+use map_core::render::{Engine, Hull, HullStyleEntry, StrokeFit, TraceSide};
 
 /// Regular-hull mode's ring radius, ground metres (~600m across).
 const REGULAR_RADIUS_M: f64 = 300.0;
@@ -72,8 +72,7 @@ const RAMP_ENTRIES: usize = 8;
 /// wash reads as a fade rather than a flat fill.
 const INTERIOR_ALPHA: u8 = 0;
 /// Entry index that gets the pow curve instead of linear, so one style shows
-/// a non-linear gradient falloff on screen — Regular's own ring count lands
-/// on it.
+/// a non-linear falloff — Regular's own ring count lands here.
 const POW_CURVE_ENTRY: usize = 2;
 /// Entry index that gets a shortened gradient span instead of the full strip
 /// — Gallery's second hull shows the faster fade beside its neighbours.
@@ -81,8 +80,7 @@ const SPAN_ENTRY: usize = 1;
 /// `SPAN_ENTRY`'s span byte: `102/255` ≈ 0.4 of the strip.
 const SPAN_ENTRY_SPAN: u8 = 102;
 /// Entry index that gets a non-default hue direction — clockwise instead of
-/// the default shortest arc, so its mid-ramp colour visibly arrives via the
-/// opposite side of the hue wheel from the other (shortest-arc) entries.
+/// shortest-arc, so its mid-ramp colour visibly differs from the others.
 const HUE_DIRECTION_ENTRY: usize = 3;
 /// Ghost entry's edge RGB, `#RRGGBB` — mid-grey.
 const GHOST_EDGE_RGB: &str = "#808080";
@@ -90,19 +88,16 @@ const GHOST_EDGE_RGB: &str = "#808080";
 const GHOST_EDGE_ALPHA: u8 = 140;
 
 /// Maps a hull's fractional ring count to its demo style-table index: one
-/// entry per whole ring, clamped to the table's range — selects a
-/// curve/span variant now, not a colour (see `demo_styles`).
+/// entry per whole ring, clamped to range — a curve/span variant, not a
+/// colour (see `demo_styles`).
 fn style_for_rings(rings: f32) -> u8 {
     rings.clamp(0.0, (RAMP_ENTRIES - 1) as f32) as u8
 }
 
-/// Parses a paste-from-picker `#RRGGBB` string into raw sRGB wire bytes —
-/// `set_hull_styles`'s wire format expects sRGB-encoded bytes directly (the
-/// style texture is Srgb, decoded back to linear on sample), so these pass
-/// straight through with no further encoding. Panics with the offending
-/// string on anything but exactly 7 chars, a leading `#`, and 6
-/// case-insensitive hex digits (a dev harness: a bad paste should fail
-/// loudly at startup, not limp).
+/// Parses a `#RRGGBB` string into raw sRGB wire bytes for `set_hull_styles`
+/// — the style texture is Srgb, decoded to linear on sample, so no encoding
+/// happens here. Panics on anything but 7 chars, a leading `#`, and 6 hex
+/// digits: a dev harness, fail loud rather than limp.
 fn parse_hex_rgb(hex: &str) -> [u8; 3] {
     let digits = hex
         .strip_prefix('#')
@@ -115,14 +110,10 @@ fn parse_hex_rgb(hex: &str) -> [u8; 3] {
     [byte(0), byte(2), byte(4)]
 }
 
-/// Builds the demo style table: entries 0-7 all show one full
-/// `GRADIENT_EDGE_HEX` -> `GRADIENT_INTERIOR_HEX` gradient (edge opaque,
-/// interior at `INTERIOR_ALPHA`), differing only by curve/span — linear
-/// except `POW_CURVE_ENTRY`, full span except `SPAN_ENTRY`, shortest-arc hue
-/// except `HUE_DIRECTION_ENTRY`, so Gallery lays the variants out side by
-/// side. Entry 8 is the ghost grey, an opacity-only fade to alpha 0.
-/// Installed once per `Off` -> non-`Off` transition (`cycle`), so the
-/// committed default table isn't the only thing ever on screen.
+/// Builds the demo style table: entries 0-7 share one gradient
+/// (`GRADIENT_EDGE_HEX` -> `GRADIENT_INTERIOR_HEX`) differing only by
+/// curve/span, for Gallery's side-by-side comparison; entry 8 is a ghost
+/// grey fading to alpha 0. Installed once per `Off` -> non-`Off` transition.
 fn demo_styles() -> Vec<HullStyleEntry> {
     let edge_rgb = parse_hex_rgb(GRADIENT_EDGE_HEX);
     let interior_rgb = parse_hex_rgb(GRADIENT_INTERIOR_HEX);
@@ -181,11 +172,10 @@ impl Mode {
     }
 }
 
-/// Advances `mode` to its next state and applies the corresponding hull set
-/// to `engine` — off clears, every other mode rebuilds fresh, centred on
-/// `camera`'s current pose (so a press after panning recentres it). Logs the
-/// new mode. Returns the window-title suffix `app.rs` appends after
-/// `Patina Map`: the mode on screen, empty for `Off`.
+/// Advances `mode` and applies the corresponding hull set to `engine` — off
+/// clears, every other mode rebuilds fresh centred on `camera`'s current
+/// pose (so panning first recentres it). Returns the window-title suffix
+/// `app.rs` appends after `Patina Map`, empty for `Off`.
 pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) -> String {
     let previous = *mode;
     *mode = mode.next();
@@ -211,6 +201,8 @@ pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) -> String {
             trace_radius: 0.0,
             trace_side: TraceSide::Inside,
             draw_radius: 0.0,
+            fit: StrokeFit::Adjusting,
+            draw: 1.0,
             ensure_capture: false,
         }],
         Mode::Gallery => gallery_hulls(centre, world_per_m),
@@ -273,6 +265,8 @@ fn gallery_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
                 trace_radius: 0.0,
                 trace_side: TraceSide::Inside,
                 draw_radius: 0.0,
+                fit: StrokeFit::Adjusting,
+                draw: 1.0,
                 ensure_capture: false,
             }
         })
@@ -311,11 +305,10 @@ fn kite_ring(
         .collect()
 }
 
-/// A convex ring around a `FITS_LOBE_BODY_RADIUS_M` body, with the gap
-/// facing local north replaced by its own two tangent points and a tip at
-/// `FITS_LOBE_TIP_RADIUS_M` — the convex hull of a circle and an external
-/// point, built directly rather than approximated by pulling a vertex out
-/// (which stops being convex once the tip is far enough past the body).
+/// A convex ring around a `FITS_LOBE_BODY_RADIUS_M` body: the north gap is
+/// replaced by tangent points and a tip at `FITS_LOBE_TIP_RADIUS_M` — the
+/// exact convex hull of a circle and an external point, not a pulled-out
+/// vertex, which loses convexity once the tip is far enough out.
 fn fits_lobe_ring(centre: DVec2, world_per_m: f64, offset_m: DVec2) -> Vec<[f64; 2]> {
     let (body_r, tip_r) = (FITS_LOBE_BODY_RADIUS_M, FITS_LOBE_TIP_RADIUS_M);
     let spike_dir = std::f64::consts::FRAC_PI_2; // local north
@@ -357,6 +350,8 @@ fn fits_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
         trace_radius: pen,
         trace_side: TraceSide::Inside,
         draw_radius: pen,
+        fit: StrokeFit::Adjusting,
+        draw: 1.0,
         ensure_capture: false,
     };
 
