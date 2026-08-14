@@ -335,9 +335,9 @@ pub struct Engine {
     /// Current hull set's piece-fill GPU resources, `None` when empty
     /// (`set_hulls`). Placed against the same `hull_anchor` as `hull_set`.
     hull_fill_set: Option<hull_fill::HullFillSet>,
-    /// Which fill draws the hulls: the per-pixel piece fill, or the SDF pass
-    /// (the default). Dev flag (`set_hull_new_fill`), never exposed through
-    /// FFI.
+    /// Which fill draws the hulls: the per-pixel piece fill (the renderer),
+    /// or the old SDF pass, kept for A/B via `set_hull_new_fill`. Dev flag,
+    /// never exposed through FFI.
     hull_new_fill: bool,
     /// Last `set_hulls` call's capture diagnostics, index-aligned with the
     /// hull list it was given. Empty for an empty set.
@@ -1113,7 +1113,7 @@ impl Engine {
             hull_fill_bgl: pipelines.hull_fill_bgl,
             hull_fill_pipeline: pipelines.hull_fill_pipeline,
             hull_fill_set: None,
-            hull_new_fill: false,
+            hull_new_fill: true,
             hull_captures: Vec::new(),
             hulls: Vec::new(),
             hull_debug_pipeline: pipelines.hull_debug_pipeline,
@@ -1320,8 +1320,9 @@ impl Engine {
 
     /// Switches the hull draw between two fills: the per-pixel piece fill
     /// (each hull draws its own shape from its stroke pieces; overlapping
-    /// hulls simply overdraw, no fence) and the SDF fill (the default).
-    /// Takes effect next frame. Dev flag — never exposed through FFI.
+    /// hulls simply overdraw, no fence — the renderer) and the old SDF fill,
+    /// kept for A/B comparison. Takes effect next frame. Dev flag — never
+    /// exposed through FFI.
     pub fn set_hull_new_fill(&mut self, enabled: bool) {
         self.hull_new_fill = enabled;
     }
