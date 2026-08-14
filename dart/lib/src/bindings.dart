@@ -210,10 +210,10 @@ typedef _MapSetHullsNative =
       IntPtr boundariesLen,
       Pointer<Uint32> pointCounts,
       Pointer<Float> rings,
-      Pointer<Float> traceRadiiM,
-      Pointer<Uint8> traceSides,
-      Pointer<Float> drawRadiiM,
-      Pointer<Uint8> ensureCaptures,
+      Pointer<Float> pensM,
+      Pointer<Uint8> aligns,
+      Pointer<Float> draws,
+      Pointer<Uint8> fits,
       Pointer<Uint8> styles,
       IntPtr hullCount,
     );
@@ -224,10 +224,10 @@ typedef _MapSetHullsDart =
       int boundariesLen,
       Pointer<Uint32> pointCounts,
       Pointer<Float> rings,
-      Pointer<Float> traceRadiiM,
-      Pointer<Uint8> traceSides,
-      Pointer<Float> drawRadiiM,
-      Pointer<Uint8> ensureCaptures,
+      Pointer<Float> pensM,
+      Pointer<Uint8> aligns,
+      Pointer<Float> draws,
+      Pointer<Uint8> fits,
       Pointer<Uint8> styles,
       int hullCount,
     );
@@ -756,19 +756,19 @@ class FfiMapBindings implements MapBindings {
     final boundariesBuf = malloc<Double>(totalPoints * 2);
     final pointCountsBuf = malloc<Uint32>(hulls.length);
     final ringsBuf = malloc<Float>(hulls.length);
-    final traceRadiiBuf = malloc<Float>(hulls.length);
-    final traceSidesBuf = malloc<Uint8>(hulls.length);
-    final drawRadiiBuf = malloc<Float>(hulls.length);
-    final ensureCapturesBuf = malloc<Uint8>(hulls.length);
+    final pensMBuf = malloc<Float>(hulls.length);
+    final alignsBuf = malloc<Uint8>(hulls.length);
+    final drawsBuf = malloc<Float>(hulls.length);
+    final fitsBuf = malloc<Uint8>(hulls.length);
     final stylesBuf = malloc<Uint8>(hulls.length);
     try {
       final boundariesView = boundariesBuf.asTypedList(totalPoints * 2);
       final pointCountsView = pointCountsBuf.asTypedList(hulls.length);
       final ringsView = ringsBuf.asTypedList(hulls.length);
-      final traceRadiiView = traceRadiiBuf.asTypedList(hulls.length);
-      final traceSidesView = traceSidesBuf.asTypedList(hulls.length);
-      final drawRadiiView = drawRadiiBuf.asTypedList(hulls.length);
-      final ensureCapturesView = ensureCapturesBuf.asTypedList(hulls.length);
+      final pensMView = pensMBuf.asTypedList(hulls.length);
+      final alignsView = alignsBuf.asTypedList(hulls.length);
+      final drawsView = drawsBuf.asTypedList(hulls.length);
+      final fitsView = fitsBuf.asTypedList(hulls.length);
       final stylesView = stylesBuf.asTypedList(hulls.length);
       var offset = 0;
       for (var i = 0; i < hulls.length; i++) {
@@ -778,10 +778,10 @@ class FfiMapBindings implements MapBindings {
         offset += ring.length;
         pointCountsView[i] = ring.length ~/ 2;
         ringsView[i] = hull.rings;
-        traceRadiiView[i] = hull.traceRadiusM;
-        traceSidesView[i] = hull.traceSide.wire;
-        drawRadiiView[i] = hull.drawRadiusM;
-        ensureCapturesView[i] = hull.ensureCapture ? 1 : 0;
+        pensMView[i] = hull.penM;
+        alignsView[i] = hull.align.wire;
+        drawsView[i] = hull.draw;
+        fitsView[i] = hull.fit.wire;
         stylesView[i] = hull.style;
       }
       return _mapSetHulls(
@@ -790,10 +790,10 @@ class FfiMapBindings implements MapBindings {
         totalPoints * 2,
         pointCountsBuf,
         ringsBuf,
-        traceRadiiBuf,
-        traceSidesBuf,
-        drawRadiiBuf,
-        ensureCapturesBuf,
+        pensMBuf,
+        alignsBuf,
+        drawsBuf,
+        fitsBuf,
         stylesBuf,
         hulls.length,
       );
@@ -801,10 +801,10 @@ class FfiMapBindings implements MapBindings {
       malloc.free(boundariesBuf);
       malloc.free(pointCountsBuf);
       malloc.free(ringsBuf);
-      malloc.free(traceRadiiBuf);
-      malloc.free(traceSidesBuf);
-      malloc.free(drawRadiiBuf);
-      malloc.free(ensureCapturesBuf);
+      malloc.free(pensMBuf);
+      malloc.free(alignsBuf);
+      malloc.free(drawsBuf);
+      malloc.free(fitsBuf);
       malloc.free(stylesBuf);
     }
   }

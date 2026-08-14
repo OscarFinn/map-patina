@@ -1,6 +1,6 @@
-// Unit tests for Hull's constructor asserts and TraceSide's wire values --
-// no engine, no widget: package:map_patina/map_patina.dart's model types
-// only.
+// Unit tests for Hull's constructor asserts, its three named constructors,
+// and HullAlign/HullFit's wire values -- no engine, no widget:
+// package:map_patina/map_patina.dart's model types only.
 library;
 
 import 'dart:typed_data' show Float64List;
@@ -8,28 +8,35 @@ import 'dart:typed_data' show Float64List;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:map_patina/map_patina.dart';
 
-Float64List _ring(List<double> flatLngLat) =>
-    Float64List.fromList(flatLngLat);
+Float64List _ring(List<double> flatLngLat) => Float64List.fromList(flatLngLat);
 
-// A plain 3-point convex triangle -- K >= 3, so drawRadiusM's "> 0" rule
-// doesn't bind and every other assert can be exercised in isolation.
+// A plain 3-point convex triangle -- K >= 3, so penM's "> 0" rule doesn't
+// bind and every other assert can be exercised in isolation.
 final _triangle = _ring([0, 0, 1, 0, 0, 1]);
 
 void main() {
-  group('TraceSide', () {
+  group('HullAlign', () {
     test('wire values are pinned', () {
-      expect(TraceSide.inside.wire, 0);
-      expect(TraceSide.outside.wire, 1);
+      expect(HullAlign.inside.wire, 0);
+      expect(HullAlign.centre.wire, 1);
+      expect(HullAlign.outside.wire, 2);
+    });
+  });
+
+  group('HullFit', () {
+    test('wire values are pinned', () {
+      expect(HullFit.adjusting.wire, 0);
+      expect(HullFit.consistent.wire, 1);
     });
   });
 
   group('Hull', () {
-    test('defaults: trace off, inside, zero draw, ensureCapture off', () {
+    test('defaults: no pen, inside, plain draw, adjusting fit', () {
       final hull = Hull(ring: _triangle, rings: 1.0, style: 0);
-      expect(hull.traceRadiusM, 0.0);
-      expect(hull.traceSide, TraceSide.inside);
-      expect(hull.drawRadiusM, 0.0);
-      expect(hull.ensureCapture, false);
+      expect(hull.penM, 0.0);
+      expect(hull.align, HullAlign.inside);
+      expect(hull.draw, 1.0);
+      expect(hull.fit, HullFit.adjusting);
     });
 
     test('every field round-trips through the constructor', () {
@@ -37,32 +44,27 @@ void main() {
         ring: _triangle,
         rings: 2.5,
         style: 7,
-        traceRadiusM: 3.0,
-        traceSide: TraceSide.outside,
-        drawRadiusM: 4.0,
-        ensureCapture: true,
+        penM: 3.0,
+        align: HullAlign.outside,
+        draw: 1.5,
+        fit: HullFit.consistent,
       );
-      expect(hull.traceRadiusM, 3.0);
-      expect(hull.traceSide, TraceSide.outside);
-      expect(hull.drawRadiusM, 4.0);
-      expect(hull.ensureCapture, true);
+      expect(hull.penM, 3.0);
+      expect(hull.align, HullAlign.outside);
+      expect(hull.draw, 1.5);
+      expect(hull.fit, HullFit.consistent);
     });
 
     test('ring under 1 (lng,lat) pair is rejected', () {
       expect(
-        () => Hull(ring: _ring([0]), rings: 1.0, style: 0, drawRadiusM: 1.0),
+        () => Hull(ring: _ring([0]), rings: 1.0, style: 0, penM: 1.0),
         throwsAssertionError,
       );
     });
 
     test('odd-length ring is rejected', () {
       expect(
-        () => Hull(
-          ring: _ring([0, 0, 1]),
-          rings: 1.0,
-          style: 0,
-          drawRadiusM: 1.0,
-        ),
+        () => Hull(ring: _ring([0, 0, 1]), rings: 1.0, style: 0, penM: 1.0),
         throwsAssertionError,
       );
     });
@@ -92,97 +94,122 @@ void main() {
       );
     });
 
-    test('negative traceRadiusM is rejected', () {
+    test('negative penM is rejected', () {
       expect(
-        () => Hull(
-          ring: _triangle,
-          rings: 1.0,
-          style: 0,
-          traceRadiusM: -1.0,
-        ),
+        () => Hull(ring: _triangle, rings: 1.0, style: 0, penM: -1.0),
         throwsAssertionError,
       );
     });
 
-    test('non-finite traceRadiusM is rejected', () {
+    test('non-finite penM is rejected', () {
       expect(
-        () => Hull(
-          ring: _triangle,
-          rings: 1.0,
-          style: 0,
-          traceRadiusM: double.infinity,
-        ),
+        () =>
+            Hull(ring: _triangle, rings: 1.0, style: 0, penM: double.infinity),
         throwsAssertionError,
       );
     });
 
-    test('negative drawRadiusM is rejected', () {
+    test('negative draw is rejected', () {
       expect(
-        () => Hull(
-          ring: _triangle,
-          rings: 1.0,
-          style: 0,
-          drawRadiusM: -1.0,
-        ),
+        () => Hull(ring: _triangle, rings: 1.0, style: 0, draw: -1.0),
         throwsAssertionError,
       );
     });
 
-    test('non-finite drawRadiusM is rejected', () {
+    test('non-finite draw is rejected', () {
       expect(
-        () => Hull(
-          ring: _triangle,
-          rings: 1.0,
-          style: 0,
-          drawRadiusM: double.nan,
-        ),
+        () => Hull(ring: _triangle, rings: 1.0, style: 0, draw: double.nan),
         throwsAssertionError,
       );
     });
 
-    test('zero drawRadiusM on a K < 3 ring is rejected (circle skeleton)', () {
+    test('zero penM on a K < 3 ring is rejected (circle skeleton)', () {
       expect(
         () => Hull(ring: _ring([0, 0]), rings: 1.0, style: 0),
         throwsAssertionError,
       );
     });
 
-    test('zero drawRadiusM on a K < 3 ring is rejected (capsule skeleton)', () {
+    test('zero penM on a K < 3 ring is rejected (capsule skeleton)', () {
       expect(
         () => Hull(ring: _ring([0, 0, 1, 0]), rings: 1.0, style: 0),
         throwsAssertionError,
       );
     });
 
-    test('zero drawRadiusM on a K >= 3 ring is accepted', () {
+    test('zero penM on a K >= 3 ring is accepted', () {
       final hull = Hull(ring: _triangle, rings: 1.0, style: 0);
-      expect(hull.drawRadiusM, 0.0);
+      expect(hull.penM, 0.0);
     });
+  });
 
-    test('non-zero traceRadiusM on a K < 3 ring is accepted (engine '
-        'clamps it, not this constructor)', () {
-      final hull = Hull(
-        ring: _ring([0, 0]),
+  group('Hull.inside', () {
+    test('pins inside align, defaults draw and fit', () {
+      final hull = Hull.inside(
+        ring: _triangle,
         rings: 1.0,
         style: 0,
-        traceRadiusM: 5.0,
-        drawRadiusM: 1.0,
+        penM: 5.0,
       );
-      expect(hull.traceRadiusM, 5.0);
+      expect(hull.align, HullAlign.inside);
+      expect(hull.penM, 5.0);
+      expect(hull.draw, 1.0);
+      expect(hull.fit, HullFit.adjusting);
+    });
+
+    test('draw and fit round-trip', () {
+      final hull = Hull.inside(
+        ring: _triangle,
+        rings: 1.0,
+        style: 0,
+        penM: 5.0,
+        draw: 0.5,
+        fit: HullFit.consistent,
+      );
+      expect(hull.draw, 0.5);
+      expect(hull.fit, HullFit.consistent);
+    });
+  });
+
+  group('Hull.regular', () {
+    test('pins centre align and consistent fit', () {
+      final hull = Hull.regular(
+        ring: _triangle,
+        rings: 1.0,
+        style: 0,
+        penM: 5.0,
+      );
+      expect(hull.align, HullAlign.centre);
+      expect(hull.fit, HullFit.consistent);
+      expect(hull.penM, 5.0);
+      expect(hull.draw, 1.0);
+    });
+  });
+
+  group('Hull.insideFit', () {
+    test('pins inside align and adjusting fit', () {
+      final hull = Hull.insideFit(
+        ring: _triangle,
+        rings: 1.0,
+        style: 0,
+        penM: 5.0,
+      );
+      expect(hull.align, HullAlign.inside);
+      expect(hull.fit, HullFit.adjusting);
+      expect(hull.penM, 5.0);
+      expect(hull.draw, 1.0);
     });
   });
 
   group('Hull.circle', () {
-    test('packs a 1-point ring and drawRadiusM, trace/ensureCapture at '
-        'their defaults', () {
+    test('packs a 1-point ring and penM, align/fit at their defaults', () {
       final hull = Hull.circle(1.0, 2.0, 5.0, rings: 3.0, style: 9);
       expect(hull.ring, Float64List.fromList([1.0, 2.0]));
-      expect(hull.drawRadiusM, 5.0);
+      expect(hull.penM, 5.0);
       expect(hull.rings, 3.0);
       expect(hull.style, 9);
-      expect(hull.traceRadiusM, 0.0);
-      expect(hull.traceSide, TraceSide.inside);
-      expect(hull.ensureCapture, false);
+      expect(hull.align, HullAlign.inside);
+      expect(hull.fit, HullFit.adjusting);
     });
 
     test('defaults rings and style when omitted', () {
