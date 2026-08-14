@@ -232,31 +232,6 @@ typedef _MapSetHullsDart =
       int hullCount,
     );
 
-// hull_count is `size_t` (map-ffi/src/hulls.rs) for both entry points --
-// IntPtr, matching map_set_hulls' own convention.
-typedef _MapGetHullCaptureStatsNative =
-    Int32 Function(
-      Pointer<Void> engine,
-      IntPtr hullCount,
-      Pointer<Uint8> capturedOut,
-      Pointer<Float> effectiveTraceMOut,
-      Pointer<Float> worstMissMOut,
-      Pointer<Uint32> relaxedCountOut,
-      Pointer<Int32> capturedCountOut,
-      Pointer<Int32> totalCountOut,
-    );
-typedef _MapGetHullCaptureStatsDart =
-    int Function(
-      Pointer<Void> engine,
-      int hullCount,
-      Pointer<Uint8> capturedOut,
-      Pointer<Float> effectiveTraceMOut,
-      Pointer<Float> worstMissMOut,
-      Pointer<Uint32> relaxedCountOut,
-      Pointer<Int32> capturedCountOut,
-      Pointer<Int32> totalCountOut,
-    );
-
 typedef _MapSetHullStylesNative =
     Int32 Function(
       Pointer<Void> engine,
@@ -424,23 +399,6 @@ abstract class MapBindings {
   /// empty list resets to the engine's built-in default.
   int mapSetHullStyles(int engine, List<HullStyle> styles);
 
-  /// Writes the last `map_set_hulls` call's per-hull capture diagnostics
-  /// plus set-level counts into the caller's buffers. [hullCount] must equal
-  /// that call's own hull count (0 if none has been made) -- a mismatch is
-  /// rejected rather than silently truncated/padded. Dev-only diagnostic
-  /// surface; see [HullCaptureStats] for the typed result callers actually
-  /// want (`MapPatinaState.hullCaptureStats` builds one from this).
-  int mapGetHullCaptureStats(
-    int engine,
-    int hullCount,
-    Pointer<Uint8> capturedOut,
-    Pointer<Float> effectiveTraceMOut,
-    Pointer<Float> worstMissMOut,
-    Pointer<Uint32> relaxedCountOut,
-    Pointer<Int32> capturedCountOut,
-    Pointer<Int32> totalCountOut,
-  );
-
   void mapDestroy(int engine);
 
   /// The last failure message set on this thread by any `map-ffi` call.
@@ -527,11 +485,6 @@ class FfiMapBindings implements MapBindings {
             'map_set_hull_styles',
           )
           .asFunction(),
-      _mapGetHullCaptureStats = lib
-          .lookup<NativeFunction<_MapGetHullCaptureStatsNative>>(
-            'map_get_hull_capture_stats',
-          )
-          .asFunction(),
       _mapDestroy = lib
           .lookup<NativeFunction<_MapDestroyNative>>('map_destroy')
           .asFunction(),
@@ -592,7 +545,6 @@ class FfiMapBindings implements MapBindings {
   final _MapSetPatinaCellsDart _mapSetPatinaCells;
   final _MapSetHullsDart _mapSetHulls;
   final _MapSetHullStylesDart _mapSetHullStyles;
-  final _MapGetHullCaptureStatsDart _mapGetHullCaptureStats;
   final _MapDestroyDart _mapDestroy;
   final _MapLastErrorDart _mapLastError;
   final _MapSetTileSourceDart _mapSetTileSource;
@@ -845,27 +797,6 @@ class FfiMapBindings implements MapBindings {
       malloc.free(buf);
     }
   }
-
-  @override
-  int mapGetHullCaptureStats(
-    int engine,
-    int hullCount,
-    Pointer<Uint8> capturedOut,
-    Pointer<Float> effectiveTraceMOut,
-    Pointer<Float> worstMissMOut,
-    Pointer<Uint32> relaxedCountOut,
-    Pointer<Int32> capturedCountOut,
-    Pointer<Int32> totalCountOut,
-  ) => _mapGetHullCaptureStats(
-    Pointer<Void>.fromAddress(engine),
-    hullCount,
-    capturedOut,
-    effectiveTraceMOut,
-    worstMissMOut,
-    relaxedCountOut,
-    capturedCountOut,
-    totalCountOut,
-  );
 
   @override
   void mapDestroy(int engine) => _mapDestroy(Pointer<Void>.fromAddress(engine));

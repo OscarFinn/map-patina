@@ -572,7 +572,6 @@ mod tests {
             draw_radius: half,
             fit: StrokeFit::Adjusting,
             draw,
-            ensure_capture: false,
         };
 
         let (trace, pen) = trace_and_pen(&hull(TraceSide::Inside, 7.0, 3.0, 1.0));

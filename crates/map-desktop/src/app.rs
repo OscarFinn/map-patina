@@ -144,9 +144,6 @@ pub struct App {
     hull_suffix: String,
     // `O` keybind state: dev hull debug-outline overlay, off by default.
     hull_debug_outlines: bool,
-    // `N` keybind state: the new per-pixel piece fill, off by default (the
-    // old SDF fill draws until it is pressed).
-    hull_new_fill: bool,
     // The current scene's hulls as `hull_demo` built them, before any dial
     // override — what `hull_dials` are re-applied over.
     scene_hulls: Vec<Hull>,
@@ -250,16 +247,6 @@ fn outline_title_suffix(enabled: bool) -> &'static str {
     if enabled { " — outlines" } else { "" }
 }
 
-/// Window title suffix for the `N` fill toggle: which fill is drawing, shown
-/// either way — the two are close enough by eye to be worth naming.
-fn fill_title_suffix(new_fill: bool) -> &'static str {
-    if new_fill {
-        " — fill:new"
-    } else {
-        " — fill:old"
-    }
-}
-
 impl App {
     /// Seconds elapsed since `clock_origin`, or 0 before it is set.
     fn now_secs(&self) -> f64 {
@@ -273,10 +260,9 @@ impl App {
     fn set_title(&self) {
         if let Some(window) = &self.window {
             window.set_title(&format!(
-                "{WINDOW_TITLE_BASE}{}{}{}{}",
+                "{WINDOW_TITLE_BASE}{}{}{}",
                 self.hull_suffix,
                 outline_title_suffix(self.hull_debug_outlines),
-                fill_title_suffix(self.hull_new_fill),
                 self.hull_dials.title_suffix(),
             ));
         }
@@ -524,11 +510,6 @@ impl ApplicationHandler for App {
                         PhysicalKey::Code(KeyCode::KeyO) => {
                             self.hull_debug_outlines = !self.hull_debug_outlines;
                             engine.set_hull_debug_outlines(self.hull_debug_outlines);
-                            true
-                        }
-                        PhysicalKey::Code(KeyCode::KeyN) => {
-                            self.hull_new_fill = !self.hull_new_fill;
-                            engine.set_hull_new_fill(self.hull_new_fill);
                             true
                         }
                         PhysicalKey::Code(KeyCode::Comma) => {

@@ -70,7 +70,8 @@ struct FillRecord {
 /// `bind_group_layout` expects.
 pub(super) struct HullFillSet {
     // Held only so the wgpu resources outlive `bind_group`'s use each frame —
-    // never read directly, matching `hull_field::HullSet`'s convention.
+    // never read directly (`render::mod`'s offscreen-target texture/view
+    // pairing follows the same belt-and-braces convention).
     #[allow(dead_code)]
     point_buffer: Buffer,
     #[allow(dead_code)]
@@ -309,10 +310,10 @@ pub(super) fn build_fill_set(
     })
 }
 
-/// Builds the fill pass's render pipeline: the same strength-field target,
-/// write mask, blend and instanced unit quad as `hull_field::build_pipeline`
-/// — the two fills are interchangeable, and everything downstream (ramp,
-/// rings, border) reads the identical channels.
+/// Builds the fill pass's render pipeline: draws into the strength field's
+/// target with the same write mask, blend and instanced unit quad every hull
+/// draw uses — everything downstream (ramp, rings, border) reads the same
+/// channels.
 pub(super) fn build_pipeline(
     device: &Device,
     bind_group_layout: &wgpu::BindGroupLayout,
@@ -546,7 +547,6 @@ mod tests {
             draw_radius: half,
             fit: StrokeFit::Adjusting,
             draw: 1.0,
-            ensure_capture: false,
         }
     }
 
@@ -1439,7 +1439,6 @@ mod offscreen_tests {
             draw_radius,
             fit: StrokeFit::Adjusting,
             draw: 1.0,
-            ensure_capture: false,
         };
         let hexagon: Vec<[f64; 2]> = (0..6)
             .map(|i| {

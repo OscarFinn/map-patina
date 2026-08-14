@@ -169,56 +169,6 @@ enum HullFit {
   final int wire;
 }
 
-/// One hull's capture diagnostic from the last `map_set_hulls` call -- see
-/// [HullCaptureStats]. Dev/diagnostic surface, unrelated to [Hull]'s own
-/// dials -- the old capture system this reports on stays live until its own
-/// teardown.
-final class HullCapture {
-  const HullCapture({
-    required this.captured,
-    required this.effectiveTraceM,
-    required this.worstMissM,
-    required this.relaxedCount,
-  });
-
-  /// Every original ring vertex landed within the pen's own radius of the
-  /// drawn core.
-  final bool captured;
-
-  /// Trace radius actually eroded at, ground metres -- the clamped request.
-  final double effectiveTraceM;
-
-  /// Worst vertex overshoot past the pen's own radius, ground metres -- 0
-  /// when nothing missed.
-  final double worstMissM;
-
-  /// Pull points the old capture-relaxation pass added -- always 0 now that
-  /// nothing on the wire turns it on.
-  final int relaxedCount;
-}
-
-/// The last `map_set_hulls` call's capture diagnostics: [perHull] is
-/// index-aligned with that call's submitted hull list, plus set-level
-/// [captured]/[total] counts. Diagnostics only -- no product-API stability
-/// guarantee; cluster-level grouping is the app's own job, joined onto
-/// [perHull] by index. See `map_get_hull_capture_stats` (map-ffi/src/
-/// hulls.rs).
-final class HullCaptureStats {
-  const HullCaptureStats({
-    required this.perHull,
-    required this.captured,
-    required this.total,
-  });
-
-  /// Index-aligned with the hull list the diagnostics came from.
-  final List<HullCapture> perHull;
-
-  /// How many of [total] hulls came out [HullCapture.captured].
-  final int captured;
-
-  final int total;
-}
-
 /// Edge-to-interior gradient shape a [HullStyle] bakes. Mirrors
 /// `map_set_hull_styles`'s curve-ID table (map-ffi/src/hulls.rs) -- that doc
 /// comment is the numbering's source of truth; these values are pinned by

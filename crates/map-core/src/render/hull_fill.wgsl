@@ -1,7 +1,7 @@
 // Hull fill pass — see hull_fill.rs's build_pipeline.
 
 // Per-set placement transform: camera matrix x anchor-translation, same
-// contract as hull_sdf.wgsl's.
+// contract as strength.wgsl's.
 var<immediate> transform: mat4x4f;
 
 // Piece kinds, mirroring hull_fill.rs's own constants.
@@ -183,8 +183,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     }
 
     // G = depth gradient (0 at boundary -> 1 at strip depth); B = quantised
-    // ring count; A = style index. R untouched here (pipeline write mask) —
-    // the same channels hull_sdf.wgsl writes, read by the same ramp.
+    // ring count; A = style index. R untouched here (pipeline write mask).
     let d = clamp(depth / max(record.strip_depth, 1e-9), 0.0, 1.0);
     return vec4f(0.0, d, record.rings_q, record.style);
 }

@@ -63,9 +63,8 @@ fn is_convex(ring: &[[f64; 2]]) -> bool {
 
 /// World units per metre at `ring_deg`'s own centroid latitude (plan D1 —
 /// precedent: the old `BAND_DEPTH_M` conversion). `ring_deg` is the hull's
-/// boundary in lng/lat degrees, before world conversion. The single factor
-/// `map_set_hulls` applies to a hull's pen going in, and
-/// `map_get_hull_capture_stats` divides back out to report metres.
+/// boundary in lng/lat degrees, before world conversion. `map_set_hulls`
+/// applies this to a hull's pen going in.
 fn hull_metre_factor(ring_deg: &[[f64; 2]]) -> f64 {
     let centroid_lat: f64 =
         ring_deg.iter().map(|&[_, lat]| lat).sum::<f64>() / ring_deg.len() as f64;
@@ -83,10 +82,9 @@ struct HullDials<'a> {
     fits: &'a [u8],
 }
 
-/// Validates and unpacks a `map_set_hulls` call's flat arrays into `Hull`s
-/// plus the per-hull metre conversion factor `map_get_hull_capture_stats`
-/// later divides back out: patina's rules (point_counts/rings/`dials`'
-/// arrays/styles same length, every (lng, lat) pair finite and in range),
+/// Validates and unpacks a `map_set_hulls` call's flat arrays into `Hull`s:
+/// patina's rules (point_counts/rings/`dials`' arrays/styles same length,
+/// every (lng, lat) pair finite and in range),
 /// plus per-hull: point count in `1..=64` (plan D2), convex ring for K >= 3
 /// (K < 3 has no convexity to check), `rings` finite and >= 0, `pen_m`
 /// finite and >= 0, `pen_m > 0` required when K < 3 (plan D3 — a bare
@@ -102,7 +100,7 @@ fn validate_hulls(
     rings: &[f32],
     dials: HullDials,
     styles: &[u8],
-) -> Result<(Vec<Hull>, Vec<f64>), String> {
+) -> Result<Vec<Hull>, String> {
     let HullDials {
         pens_m,
         aligns,
@@ -220,7 +218,6 @@ fn validate_hulls(
     }
 
     let mut hulls = Vec::with_capacity(point_counts.len());
-    let mut metre_factors = Vec::with_capacity(point_counts.len());
     let mut offset = 0usize;
     for i in 0..point_counts.len() {
         let n = point_counts[i] as usize;
@@ -256,14 +253,12 @@ fn validate_hulls(
             draw_radius: 0.0,
             fit,
             draw: draws[i] as f64,
-            ensure_capture: false,
         };
         hull.set_pen_align(pens_m[i] as f64 * factor, align);
         hulls.push(hull);
-        metre_factors.push(factor);
         offset += n;
     }
-    Ok((hulls, metre_factors))
+    Ok(hulls)
 }
 
 /// Replaces the engine's hull set wholesale: `boundaries` is a flat (lng,
@@ -323,7 +318,6 @@ pub unsafe extern "C" fn map_set_hulls(
 
         if hull_count == 0 {
             e.engine.set_hulls(&[]);
-            e.hull_metre_factors.clear();
             return MapStatus::Ok as i32;
         }
 
@@ -356,107 +350,12 @@ pub unsafe extern "C" fn map_set_hulls(
             draws,
             fits,
         };
-        let (hulls, metre_factors) =
-            match validate_hulls(boundaries, point_counts, rings, dials, styles) {
-                Ok(result) => result,
-                Err(msg) => return MapStatus::InvalidArgument.fail(&msg),
-            };
-
-        e.engine.set_hulls(&hulls);
-        e.hull_metre_factors = metre_factors;
-        MapStatus::Ok as i32
-    })
-}
-
-/// Writes the last `map_set_hulls` call's per-hull capture diagnostics plus
-/// set-level counts — a dev/diagnostic surface, index-aligned with that
-/// call's submission order, no product-API stability guarantee.
-/// Cluster-level grouping is the app's job; the engine never learns cluster
-/// levels.
-///
-/// `hull_count` must equal the last `map_set_hulls` call's own hull count
-/// (0 if none has ever been made, or the last one cleared the field) —
-/// a mismatch rejects rather than silently truncating or padding.
-/// `effective_trace_m_out`/`worst_miss_m_out` are back-converted to metres
-/// with the SAME per-hull factor `map_set_hulls` used to convert in, so they
-/// round-trip against the metre values just submitted, not raw world units.
-///
-/// # Safety
-/// `engine` must be null or a pointer previously returned by an init fn and
-/// not yet passed to `map_destroy`. `captured_count_out`/`total_count_out`
-/// must be non-null and writable for one `i32` each. If `hull_count > 0`:
-/// `captured_out` must be non-null and writable for `hull_count` u8s;
-/// `effective_trace_m_out`/`worst_miss_m_out` must be non-null and writable
-/// for `hull_count` f32s; `relaxed_count_out` must be non-null and writable
-/// for `hull_count` u32s.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn map_get_hull_capture_stats(
-    engine: *mut MapEngine,
-    hull_count: usize,
-    captured_out: *mut u8,
-    effective_trace_m_out: *mut f32,
-    worst_miss_m_out: *mut f32,
-    relaxed_count_out: *mut u32,
-    captured_count_out: *mut i32,
-    total_count_out: *mut i32,
-) -> i32 {
-    crate::error::ffi_guard(|| {
-        let Some(e) = (unsafe { engine.as_ref() }) else {
-            return MapStatus::NullPointer.fail("map_get_hull_capture_stats: null engine pointer");
+        let hulls = match validate_hulls(boundaries, point_counts, rings, dials, styles) {
+            Ok(result) => result,
+            Err(msg) => return MapStatus::InvalidArgument.fail(&msg),
         };
 
-        if captured_count_out.is_null() || total_count_out.is_null() {
-            return MapStatus::InvalidArgument
-                .fail("map_get_hull_capture_stats: null count out pointer");
-        }
-
-        let captures = e.engine.hull_captures();
-        if hull_count != captures.len() {
-            let msg = format!(
-                "map_get_hull_capture_stats: hull_count {hull_count} doesn't match the last \
-                 map_set_hulls call's {} hulls",
-                captures.len()
-            );
-            return MapStatus::InvalidArgument.fail(&msg);
-        }
-
-        let summary = e.engine.hull_capture_summary();
-        // Safety: validated non-null above.
-        unsafe {
-            *captured_count_out = summary.captured as i32;
-            *total_count_out = summary.total as i32;
-        }
-
-        if hull_count == 0 {
-            return MapStatus::Ok as i32;
-        }
-
-        if captured_out.is_null()
-            || effective_trace_m_out.is_null()
-            || worst_miss_m_out.is_null()
-            || relaxed_count_out.is_null()
-        {
-            return MapStatus::InvalidArgument
-                .fail("map_get_hull_capture_stats: null array pointer");
-        }
-
-        // Safety: the caller contract in `# Safety` guarantees these are
-        // writable for `hull_count` contiguous elements.
-        let captured_slice = unsafe { std::slice::from_raw_parts_mut(captured_out, hull_count) };
-        let trace_slice =
-            unsafe { std::slice::from_raw_parts_mut(effective_trace_m_out, hull_count) };
-        let miss_slice = unsafe { std::slice::from_raw_parts_mut(worst_miss_m_out, hull_count) };
-        let relaxed_slice =
-            unsafe { std::slice::from_raw_parts_mut(relaxed_count_out, hull_count) };
-
-        for (i, capture) in captures.iter().enumerate() {
-            let factor = e.hull_metre_factors[i];
-            captured_slice[i] = capture.captured as u8;
-            trace_slice[i] = (capture.effective_trace / factor) as f32;
-            miss_slice[i] = (capture.worst_miss / factor) as f32;
-            relaxed_slice[i] = capture.relaxed_count as u32;
-        }
-
+        e.engine.set_hulls(&hulls);
         MapStatus::Ok as i32
     })
 }
@@ -559,9 +458,9 @@ mod tests {
 
     /// A real (offscreen) `MapEngine`, host-buildable since neither the
     /// Android nor iOS cfg-gated fields exist on this test target — lets
-    /// `map_set_hulls`/`map_get_hull_capture_stats` be exercised end to end
-    /// instead of only through the pure `validate_hulls` helper. Never pass
-    /// this to `map_destroy` — it isn't heap-allocated.
+    /// `map_set_hulls` be exercised end to end instead of only through the
+    /// pure `validate_hulls` helper. Never pass this to `map_destroy` — it
+    /// isn't heap-allocated.
     fn test_engine() -> MapEngine {
         let engine = pollster::block_on(map_core::render::Engine::new_offscreen(64, 64));
         let camera = map_core::camera::Camera::new(
@@ -579,7 +478,6 @@ mod tests {
             inertia: map_core::inertia::Inertia::new(),
             animator: map_core::ease::CameraAnimator::new(),
             touch: map_core::input::TouchController::new(),
-            hull_metre_factors: Vec::new(),
             last_tick: None,
             clock_zero: std::time::Instant::now(),
             dpr: 1.0,
@@ -615,28 +513,33 @@ mod tests {
     }
 
     #[test]
-    fn get_hull_capture_stats_null_engine_fails() {
-        let (mut captured_count, mut total_count) = (0i32, 0i32);
+    fn set_hulls_real_engine_accepts_a_valid_call() {
+        let mut e = test_engine();
+        let boundaries = vec![0.0, 0.0, 0.001, 0.0, 0.001, 0.001, 0.0, 0.001];
+        let point_counts = [4u32];
+        let rings = [1.0f32];
+        let pens_m = [20.0f32];
+        let aligns = [0u8];
+        let draws = [1.0f32];
+        let fits = [0u8];
+        let styles = [0u8];
+
         let status = unsafe {
-            map_get_hull_capture_stats(
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut captured_count,
-                &mut total_count,
+            map_set_hulls(
+                &mut e,
+                boundaries.as_ptr(),
+                boundaries.len(),
+                point_counts.as_ptr(),
+                rings.as_ptr(),
+                pens_m.as_ptr(),
+                aligns.as_ptr(),
+                draws.as_ptr(),
+                fits.as_ptr(),
+                styles.as_ptr(),
+                point_counts.len(),
             )
         };
-        assert_eq!(status, MapStatus::NullPointer as i32);
-        unsafe {
-            let msg = CStr::from_ptr(crate::error::map_last_error());
-            assert_eq!(
-                msg.to_str().unwrap(),
-                "map_get_hull_capture_stats: null engine pointer"
-            );
-        }
+        assert_eq!(status, MapStatus::Ok as i32);
     }
 
     #[test]
@@ -836,7 +739,7 @@ mod tests {
                 aligns: &[byte],
                 ..plain_dials()
             };
-            let (hulls, _) = validate_hulls(&boundaries, &[1], &[1.0], dials, &[0]).unwrap();
+            let hulls = validate_hulls(&boundaries, &[1], &[1.0], dials, &[0]).unwrap();
             assert_eq!(
                 hulls[0].draw_radius, expected_draw_radius,
                 "align byte {byte}"
@@ -851,7 +754,7 @@ mod tests {
             pens_m: &[0.0],
             ..plain_dials()
         };
-        let (hulls, _) = validate_hulls(&boundaries, &[3], &[1.0], dials, &[0]).unwrap();
+        let hulls = validate_hulls(&boundaries, &[3], &[1.0], dials, &[0]).unwrap();
         assert_eq!(hulls[0].draw_radius, 0.0);
         assert_eq!(hulls[0].trace_radius, 0.0);
     }
@@ -886,7 +789,7 @@ mod tests {
                 aligns: &[byte],
                 ..plain_dials()
             };
-            let (hulls, _) = validate_hulls(&boundaries, &[3], &[1.0], dials, &[0]).unwrap();
+            let hulls = validate_hulls(&boundaries, &[3], &[1.0], dials, &[0]).unwrap();
             assert_eq!(hulls[0].draw_radius, draw_radius, "byte {byte}");
             assert_eq!(hulls[0].trace_radius, trace_radius, "byte {byte}");
             assert_eq!(hulls[0].trace_side, trace_side, "byte {byte}");
@@ -915,7 +818,7 @@ mod tests {
                 fits: &[byte],
                 ..plain_dials()
             };
-            let (hulls, _) = validate_hulls(&boundaries, &[3], &[1.0], dials, &[0]).unwrap();
+            let hulls = validate_hulls(&boundaries, &[3], &[1.0], dials, &[0]).unwrap();
             assert_eq!(hulls[0].fit, expected, "byte {byte}");
         }
     }
@@ -938,17 +841,15 @@ mod tests {
     fn validate_hulls_convexity_is_not_checked_below_k_3() {
         // A 2-point "ring" can't be convex/non-convex; the check must skip.
         let boundaries = vec![0.0, 0.0, 1.0, 1.0];
-        let (hulls, _) = validate_hulls(&boundaries, &[2], &[1.0], plain_dials(), &[0]).unwrap();
+        let hulls = validate_hulls(&boundaries, &[2], &[1.0], plain_dials(), &[0]).unwrap();
         assert_eq!(hulls.len(), 1);
     }
 
     #[test]
     fn validate_hulls_happy_path_packs_ring_and_converts_degrees() {
         let boundaries = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0];
-        let (hulls, factors) =
-            validate_hulls(&boundaries, &[4], &[2.5], plain_dials(), &[7]).unwrap();
+        let hulls = validate_hulls(&boundaries, &[4], &[2.5], plain_dials(), &[7]).unwrap();
         assert_eq!(hulls.len(), 1);
-        assert_eq!(factors.len(), 1);
         assert_eq!(hulls[0].rings, 2.5);
         assert_eq!(hulls[0].style, 7);
         assert_eq!(hulls[0].ring.len(), 4);
@@ -968,9 +869,8 @@ mod tests {
             pens_m: &[100.0],
             ..plain_dials()
         };
-        let (hulls, factors) = validate_hulls(&boundaries, &[4], &[1.0], dials, &[0]).unwrap();
+        let hulls = validate_hulls(&boundaries, &[4], &[1.0], dials, &[0]).unwrap();
         let factor = world_units_per_metre(0.0005); // centroid lat
-        assert!((factors[0] - factor).abs() < 1e-18);
         let expected_draw_radius = 0.5 * 100.0 * factor;
         assert!(
             (hulls[0].draw_radius - expected_draw_radius).abs() < 1e-12,
@@ -992,134 +892,8 @@ mod tests {
             draws: &[],
             fits: &[],
         };
-        let (hulls, factors) = validate_hulls(&[], &[], &[], dials, &[]).unwrap();
+        let hulls = validate_hulls(&[], &[], &[], dials, &[]).unwrap();
         assert!(hulls.is_empty());
-        assert!(factors.is_empty());
-    }
-
-    #[test]
-    fn hull_capture_stats_round_trip_on_a_small_set() {
-        let mut e = test_engine();
-
-        // Hull 0: a ~111m square at CENTRE align — trace_radius 0, so the
-        // (old, still-alive) capture diagnostic's core is the ring itself:
-        // trivially captured regardless of pen. Hull 1: a ~111m triangle at
-        // INSIDE align, where trace_radius == draw_radius exactly (no
-        // headroom) — any real corner recedes past its own draw_radius
-        // (`r / sin(halfAngle) > r`), so it trivially misses.
-        #[rustfmt::skip]
-        let boundaries = vec![
-            0.0, 0.0,  0.001, 0.0,  0.001, 0.001,  0.0, 0.001,
-            10.0, 10.0,  10.001, 10.0,  10.001, 10.001,
-        ];
-        let point_counts = [4u32, 3];
-        let rings = [1.0f32, 1.0];
-        let pens_m = [20.0f32, 10.0];
-        let aligns = [1u8, 0]; // centre, inside
-        let draws = [1.0f32, 1.0];
-        let fits = [0u8, 0];
-        let styles = [0u8, 0];
-
-        let status = unsafe {
-            map_set_hulls(
-                &mut e,
-                boundaries.as_ptr(),
-                boundaries.len(),
-                point_counts.as_ptr(),
-                rings.as_ptr(),
-                pens_m.as_ptr(),
-                aligns.as_ptr(),
-                draws.as_ptr(),
-                fits.as_ptr(),
-                styles.as_ptr(),
-                point_counts.len(),
-            )
-        };
-        assert_eq!(status, MapStatus::Ok as i32);
-
-        let mut captured = [0u8; 2];
-        let mut effective_trace_m = [0.0f32; 2];
-        let mut worst_miss_m = [0.0f32; 2];
-        let mut relaxed_count = [0u32; 2];
-        let (mut captured_count, mut total_count) = (0i32, 0i32);
-
-        let status = unsafe {
-            map_get_hull_capture_stats(
-                &mut e,
-                2,
-                captured.as_mut_ptr(),
-                effective_trace_m.as_mut_ptr(),
-                worst_miss_m.as_mut_ptr(),
-                relaxed_count.as_mut_ptr(),
-                &mut captured_count,
-                &mut total_count,
-            )
-        };
-        assert_eq!(status, MapStatus::Ok as i32);
-        assert_eq!(total_count, 2);
-        assert_eq!(captured_count, 1);
-
-        assert_eq!(captured[0], 1, "hull 0: centre align, core is the ring");
-        assert_eq!(captured[1], 0, "hull 1: inside align, corners recede");
-        assert_eq!(relaxed_count[0], 0, "ensure_capture is always off now");
-        assert_eq!(relaxed_count[1], 0, "ensure_capture is always off now");
-
-        assert_eq!(effective_trace_m[0], 0.0, "centre align traces nothing");
-        assert!(
-            (effective_trace_m[1] - 5.0).abs() < 0.05,
-            "inside align traces the pen's own radius: got {}",
-            effective_trace_m[1]
-        );
-        assert_eq!(worst_miss_m[0], 0.0);
-        assert!(worst_miss_m[1] > 0.0, "hull 1 misses");
-    }
-
-    #[test]
-    fn hull_capture_stats_hull_count_mismatch_is_rejected() {
-        let mut e = test_engine(); // no map_set_hulls call yet: 0 hulls
-        let (mut captured_count, mut total_count) = (0i32, 0i32);
-        let status = unsafe {
-            map_get_hull_capture_stats(
-                &mut e,
-                3,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut captured_count,
-                &mut total_count,
-            )
-        };
-        assert_eq!(status, MapStatus::InvalidArgument as i32);
-        unsafe {
-            let msg = CStr::from_ptr(crate::error::map_last_error());
-            assert_eq!(
-                msg.to_str().unwrap(),
-                "map_get_hull_capture_stats: hull_count 3 doesn't match the last \
-                 map_set_hulls call's 0 hulls"
-            );
-        }
-    }
-
-    #[test]
-    fn hull_capture_stats_empty_set_reports_zero_counts() {
-        let mut e = test_engine();
-        let (mut captured_count, mut total_count) = (0i32, 0i32);
-        let status = unsafe {
-            map_get_hull_capture_stats(
-                &mut e,
-                0,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut captured_count,
-                &mut total_count,
-            )
-        };
-        assert_eq!(status, MapStatus::Ok as i32);
-        assert_eq!(captured_count, 0);
-        assert_eq!(total_count, 0);
     }
 
     #[test]

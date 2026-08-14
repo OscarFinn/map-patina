@@ -258,7 +258,6 @@ pub unsafe extern "C" fn map_init_ios_texture(
             inertia: Inertia::new(),
             animator: CameraAnimator::new(),
             touch: TouchController::new(),
-            hull_metre_factors: Vec::new(),
             last_tick: None,
             clock_zero: std::time::Instant::now(),
             dpr,

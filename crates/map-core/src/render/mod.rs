@@ -66,7 +66,7 @@ use gpu_tile::GpuTile;
 use strength_field::PatinaMesh;
 use tile_cache::TileCache;
 
-pub use hull_field::{Hull, HullAlign, HullCapture, HullCaptureSummary, TraceSide};
+pub use hull_field::{Hull, HullAlign, TraceSide};
 pub use hull_outline::StrokeFit;
 pub use hull_ramp::HullStyleEntry;
 pub use strength_field::PatinaCell;
@@ -321,27 +321,15 @@ pub struct Engine {
     /// `None`.
     patina_anchor: DVec2,
 
-    /// Shared f64 anchor the current hull set's SDF resources are relative
+    /// Shared f64 anchor the current hull set's GPU resources are relative
     /// to — the last-set hull set's ring centroid. Meaningless while
-    /// `hull_set` is `None`.
+    /// `hull_fill_set` is `None`.
     hull_anchor: DVec2,
-    hull_bgl: wgpu::BindGroupLayout,
-    hull_pipeline: RenderPipeline,
-    /// Current hull set's SDF-path GPU resources, `None` when empty
-    /// (`set_hulls`).
-    hull_set: Option<hull_field::HullSet>,
     hull_fill_bgl: wgpu::BindGroupLayout,
     hull_fill_pipeline: RenderPipeline,
     /// Current hull set's piece-fill GPU resources, `None` when empty
-    /// (`set_hulls`). Placed against the same `hull_anchor` as `hull_set`.
+    /// (`set_hulls`).
     hull_fill_set: Option<hull_fill::HullFillSet>,
-    /// Which fill draws the hulls: the per-pixel piece fill (the renderer),
-    /// or the old SDF pass, kept for A/B via `set_hull_new_fill`. Dev flag,
-    /// never exposed through FFI.
-    hull_new_fill: bool,
-    /// Last `set_hulls` call's capture diagnostics, index-aligned with the
-    /// hull list it was given. Empty for an empty set.
-    hull_captures: Vec<HullCapture>,
     /// Last `set_hulls` call's hull list, kept for `hulls()`.
     hulls: Vec<Hull>,
 
@@ -426,8 +414,6 @@ pub struct Engine {
 struct Pipelines {
     strength_bgl: wgpu::BindGroupLayout,
     strength_pipeline: RenderPipeline,
-    hull_bgl: wgpu::BindGroupLayout,
-    hull_pipeline: RenderPipeline,
     hull_fill_bgl: wgpu::BindGroupLayout,
     hull_fill_pipeline: RenderPipeline,
     hull_debug_pipeline: RenderPipeline,
@@ -506,8 +492,6 @@ async fn request_adapter_and_device(
 fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
     let strength_bgl = strength_field::bind_group_layout(device);
     let strength_pipeline = strength_field::build_pipeline(device);
-    let hull_bgl = hull_field::bind_group_layout(device);
-    let hull_pipeline = hull_field::build_pipeline(device, &hull_bgl);
     let hull_fill_bgl = hull_fill::bind_group_layout(device);
     let hull_fill_pipeline = hull_fill::build_pipeline(device, &hull_fill_bgl);
     let hull_debug_pipeline = hull_debug::build_pipeline(device, color_format);
@@ -928,8 +912,6 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
     Pipelines {
         strength_bgl,
         strength_pipeline,
-        hull_bgl,
-        hull_pipeline,
         hull_fill_bgl,
         hull_fill_pipeline,
         hull_debug_pipeline,
@@ -1107,14 +1089,9 @@ impl Engine {
             patina_anchor: DVec2::ZERO,
 
             hull_anchor: DVec2::ZERO,
-            hull_bgl: pipelines.hull_bgl,
-            hull_pipeline: pipelines.hull_pipeline,
-            hull_set: None,
             hull_fill_bgl: pipelines.hull_fill_bgl,
             hull_fill_pipeline: pipelines.hull_fill_pipeline,
             hull_fill_set: None,
-            hull_new_fill: true,
-            hull_captures: Vec::new(),
             hulls: Vec::new(),
             hull_debug_pipeline: pipelines.hull_debug_pipeline,
             hull_debug_lines: None,
@@ -1286,17 +1263,14 @@ impl Engine {
     }
 
     /// Replaces the engine's hull set wholesale — every call rebuilds the
-    /// GPU SDF resource set from `hulls`, independent lifetime from the
+    /// GPU fill resource set from `hulls`, independent lifetime from the
     /// patina cell set (`set_patina_cells`). An empty slice clears it (G/B/A
     /// then just read back the strength pass's clear). `hulls`' rings are
     /// trusted as-is, validated before the FFI boundary (or, in the desktop
     /// harness, by the caller).
     pub fn set_hulls(&mut self, hulls: &[Hull]) {
-        let (set, anchor, captures) =
-            hull_field::build_hull_set(&self.device, hulls, &self.hull_bgl);
-        self.hull_set = set;
+        let anchor = hull_field::centroid(hulls);
         self.hull_anchor = anchor;
-        self.hull_captures = captures;
         self.hulls = hulls.to_vec();
         self.hull_fill_set =
             hull_fill::build_fill_set(&self.device, hulls, anchor, &self.hull_fill_bgl);
@@ -1309,34 +1283,13 @@ impl Engine {
         &self.hulls
     }
 
-    /// Sets the dev hull debug-outline overlay on/off (default off): four
-    /// bright line loops per hull (data ring, core, draw/fence-offset
-    /// boundaries) over the normal render, for eyeballing the shader's fill
+    /// Sets the dev hull debug-outline overlay on/off (default off): three
+    /// bright line loops per hull (data ring, moved polygon, natural
+    /// outline) over the normal render, for eyeballing the shader's fill
     /// edge against an independent boundary. Dev diagnostic — never
     /// exposed through FFI.
     pub fn set_hull_debug_outlines(&mut self, enabled: bool) {
         self.hull_debug_enabled = enabled;
-    }
-
-    /// Switches the hull draw between two fills: the per-pixel piece fill
-    /// (each hull draws its own shape from its stroke pieces; overlapping
-    /// hulls simply overdraw, no fence — the renderer) and the old SDF fill,
-    /// kept for A/B comparison. Takes effect next frame. Dev flag — never
-    /// exposed through FFI.
-    pub fn set_hull_new_fill(&mut self, enabled: bool) {
-        self.hull_new_fill = enabled;
-    }
-
-    /// Last `set_hulls` call's per-hull capture diagnostics, index-aligned
-    /// with the hull list it was given. Dev/diagnostic surface — no
-    /// product-API stability guarantee.
-    pub fn hull_captures(&self) -> &[HullCapture] {
-        &self.hull_captures
-    }
-
-    /// Last `set_hulls` call's set-level capture counts.
-    pub fn hull_capture_summary(&self) -> HullCaptureSummary {
-        HullCaptureSummary::from_captures(&self.hull_captures)
     }
 
     /// Replaces the hull style table wholesale, one `HullStyleEntry` per
@@ -1620,17 +1573,10 @@ impl Engine {
 
             // Channel masks make cells/hulls draw order irrelevant between
             // the two (disjoint write masks) — cells-then-hulls anyway.
-            // One fill or the other draws the hulls, never both: they write
-            // the same channels off the same anchor and quad.
-            let hull_pass = if self.hull_new_fill {
-                self.hull_fill_set
-                    .as_ref()
-                    .map(|set| (&self.hull_fill_pipeline, &set.bind_group, set.hull_count))
-            } else {
-                self.hull_set
-                    .as_ref()
-                    .map(|set| (&self.hull_pipeline, &set.bind_group, set.hull_count))
-            };
+            let hull_pass = self
+                .hull_fill_set
+                .as_ref()
+                .map(|set| (&self.hull_fill_pipeline, &set.bind_group, set.hull_count));
             if let Some((pipeline, bind_group, hull_count)) = hull_pass {
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, Some(bind_group), &[]);
@@ -2228,9 +2174,12 @@ mod offscreen_tests {
     }
 
     #[test]
-    fn set_hulls_populates_then_clearing_empties_the_sdf_resources() {
+    fn set_hulls_populates_then_clearing_empties_the_fill_resources() {
         let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
-        assert!(engine.hull_set.is_none(), "starts with no SDF resources");
+        assert!(
+            engine.hull_fill_set.is_none(),
+            "starts with no fill resources"
+        );
 
         let hull = Hull {
             ring: vec![[0.0, 0.0], [0.001, 0.0], [0.001, 0.001], [0.0, 0.001]],
@@ -2241,32 +2190,18 @@ mod offscreen_tests {
             draw_radius: 0.0,
             fit: StrokeFit::Adjusting,
             draw: 1.0,
-            ensure_capture: false,
         };
         engine.set_hulls(&[hull]);
         assert!(
-            engine.hull_set.is_some(),
-            "a real hull builds SDF resources"
-        );
-        assert!(
             engine.hull_fill_set.is_some(),
-            "and the new fill's, off the same call"
-        );
-        assert_eq!(
-            engine.hull_capture_summary(),
-            HullCaptureSummary {
-                captured: 1,
-                total: 1
-            }
+            "a real hull builds fill resources"
         );
 
         engine.set_hulls(&[]);
         assert!(
-            engine.hull_set.is_none(),
-            "an empty set clears the SDF resources"
+            engine.hull_fill_set.is_none(),
+            "an empty set clears the fill resources"
         );
-        assert!(engine.hull_fill_set.is_none(), "and the new fill's");
-        assert!(engine.hull_captures().is_empty());
     }
 
     #[test]
@@ -2276,7 +2211,7 @@ mod offscreen_tests {
         let camera = test_camera();
 
         // Empty-set frame: the strength pass still runs (clear only), no
-        // SDF resources yet.
+        // hull resources yet.
         assert_eq!(engine.render_offscreen(&camera), Some(0));
 
         engine.set_hulls(&[Hull {
@@ -2288,13 +2223,7 @@ mod offscreen_tests {
             draw_radius: 0.0,
             fit: StrokeFit::Adjusting,
             draw: 1.0,
-            ensure_capture: false,
         }]);
-        assert_eq!(engine.render_offscreen(&camera), Some(0));
-
-        // Same frame with the piece fill: the A/B flag swaps the pipeline,
-        // not the pass around it.
-        engine.set_hull_new_fill(true);
         assert_eq!(engine.render_offscreen(&camera), Some(0));
     }
 

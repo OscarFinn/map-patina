@@ -90,7 +90,6 @@ pub extern "system" fn Java_com_patina_map_MapJni_nativeInit<'local>(
             inertia: Inertia::new(),
             animator: CameraAnimator::new(),
             touch: map_core::input::TouchController::new(),
-            hull_metre_factors: Vec::new(),
             last_tick: None,
             clock_zero: std::time::Instant::now(),
             dpr,

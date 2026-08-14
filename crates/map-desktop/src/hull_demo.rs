@@ -5,7 +5,7 @@
 use glam::DVec2;
 
 use map_core::camera::{Camera, world_units_per_metre, world_y_to_lat};
-use map_core::render::{Engine, Hull, HullStyleEntry, StrokeFit, TraceSide};
+use map_core::render::{Engine, Hull, HullAlign, HullStyleEntry, StrokeFit, TraceSide};
 
 /// Regular-hull mode's ring radius, ground metres (~600m across).
 const REGULAR_RADIUS_M: f64 = 300.0;
@@ -172,6 +172,23 @@ impl Mode {
     }
 }
 
+/// One hull from its ring/rings/style plus the pen/align dials — this demo's
+/// scenes never touch draw/fit beyond the plain values every hull here uses.
+fn dial_hull(ring: Vec<[f64; 2]>, rings: f32, style: u8, pen_width: f64, align: HullAlign) -> Hull {
+    let mut hull = Hull {
+        ring,
+        rings,
+        style,
+        trace_radius: 0.0,
+        trace_side: TraceSide::Inside,
+        draw_radius: 0.0,
+        fit: StrokeFit::Adjusting,
+        draw: 1.0,
+    };
+    hull.set_pen_align(pen_width, align);
+    hull
+}
+
 /// Advances `mode` and applies the corresponding hull set to `engine` — off
 /// clears, every other mode rebuilds fresh centred on `camera`'s current
 /// pose (so panning first recentres it). Returns the window-title suffix
@@ -188,23 +205,20 @@ pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) -> String {
 
     let hulls = match *mode {
         Mode::Off => Vec::new(),
-        Mode::Regular => vec![Hull {
-            ring: regular_ring(
+        // Bare ring: no pen. Align is moot at pen 0 (inside/centre agree).
+        Mode::Regular => vec![dial_hull(
+            regular_ring(
                 centre,
                 world_per_m,
                 DVec2::ZERO,
                 REGULAR_RADIUS_M,
                 REGULAR_POINTS,
             ),
-            rings: REGULAR_RINGS,
-            style: style_for_rings(REGULAR_RINGS),
-            trace_radius: 0.0,
-            trace_side: TraceSide::Inside,
-            draw_radius: 0.0,
-            fit: StrokeFit::Adjusting,
-            draw: 1.0,
-            ensure_capture: false,
-        }],
+            REGULAR_RINGS,
+            style_for_rings(REGULAR_RINGS),
+            0.0,
+            HullAlign::Inside,
+        )],
         Mode::Gallery => gallery_hulls(centre, world_per_m),
         Mode::Fits => fits_hulls(centre, world_per_m),
     };
@@ -252,8 +266,9 @@ fn gallery_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
                 (row as f64 - (rows - 1) as f64 / 2.0) * GALLERY_SPACING_M,
             );
             let rings = i as f32 + 0.5;
-            Hull {
-                ring: regular_ring(
+            // Bare ring: no pen, same as Regular mode.
+            dial_hull(
+                regular_ring(
                     centre,
                     world_per_m,
                     offset_m,
@@ -261,14 +276,10 @@ fn gallery_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
                     REGULAR_POINTS,
                 ),
                 rings,
-                style: style_for_rings(rings),
-                trace_radius: 0.0,
-                trace_side: TraceSide::Inside,
-                draw_radius: 0.0,
-                fit: StrokeFit::Adjusting,
-                draw: 1.0,
-                ensure_capture: false,
-            }
+                style_for_rings(rings),
+                0.0,
+                HullAlign::Inside,
+            )
         })
         .collect()
 }
@@ -341,18 +352,20 @@ fn fits_lobe_ring(centre: DVec2, world_per_m: f64, offset_m: DVec2) -> Vec<[f64;
 /// anywhere), SLIVER (a long thin kite, squashed flat at this pen).
 fn fits_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
     let row_x = |slot: f64| DVec2::new(slot * FITS_SPACING_M, 0.0);
+    // The row's shared pen radius: inside align at this width puts trace and
+    // draw radii at the same value, `pen` — the level look every shape here
+    // compares corner behaviour under.
     let pen = FITS_PEN_M * world_per_m;
+    let pen_width = 2.0 * pen;
 
-    let level = |ring: Vec<[f64; 2]>| Hull {
-        ring,
-        rings: FITS_RINGS,
-        style: style_for_rings(FITS_RINGS),
-        trace_radius: pen,
-        trace_side: TraceSide::Inside,
-        draw_radius: pen,
-        fit: StrokeFit::Adjusting,
-        draw: 1.0,
-        ensure_capture: false,
+    let level = |ring: Vec<[f64; 2]>| {
+        dial_hull(
+            ring,
+            FITS_RINGS,
+            style_for_rings(FITS_RINGS),
+            pen_width,
+            HullAlign::Inside,
+        )
     };
 
     vec![
