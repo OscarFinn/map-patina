@@ -44,10 +44,11 @@ static LOG_INIT: Once = Once::new();
 /// Installs a stderr logging backend for the log facade — no logcat
 /// analogue on iOS; Xcode's console (or `simctl launch --console-pty`
 /// headless) is the simplest thing that reaches a visible console.
+/// Foreign crates capped at warn: wgpu/naga at debug flood the console.
 fn init_logging() {
     LOG_INIT.call_once(|| {
         env_logger::Builder::new()
-            .filter_level(log::LevelFilter::Debug)
+            .parse_filters("warn,map_core=debug,map_ffi=debug")
             .init();
     });
 }

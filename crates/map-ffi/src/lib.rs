@@ -324,11 +324,18 @@ static LOG_INIT: std::sync::Once = std::sync::Once::new();
 
 /// Installs the logcat backend for the log facade.
 /// Once-guarded: nativeInit runs again on surface recreate.
+/// Foreign crates capped at warn: wgpu/naga at debug flood the console.
 #[cfg(target_os = "android")]
 fn init_logging() {
     LOG_INIT.call_once(|| {
         android_logger::init_once(
-            android_logger::Config::default().with_max_level(log::LevelFilter::Debug),
+            android_logger::Config::default()
+                .with_max_level(log::LevelFilter::Debug)
+                .with_filter(
+                    android_logger::FilterBuilder::new()
+                        .parse("warn,map_core=debug,map_ffi=debug")
+                        .build(),
+                ),
         );
     });
 }
