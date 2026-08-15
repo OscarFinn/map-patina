@@ -512,7 +512,7 @@ mod tests {
     #[test]
     fn set_hulls_real_engine_accepts_a_valid_call() {
         let mut e = test_engine();
-        let boundaries = vec![0.0, 0.0, 0.001, 0.0, 0.001, 0.001, 0.0, 0.001];
+        let boundaries = [0.0, 0.0, 0.001, 0.0, 0.001, 0.001, 0.0, 0.001];
         let point_counts = [4u32];
         let rings = [1.0f32];
         let brushes_m = [20.0f32];
