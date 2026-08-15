@@ -5,7 +5,7 @@
 use glam::DVec2;
 
 use map_core::camera::{Camera, world_units_per_metre, world_y_to_lat};
-use map_core::render::{Engine, Hull, HullAlign, HullStyleEntry, StrokeFit, TraceSide};
+use map_core::render::{Engine, Hull, HullAlign, HullFit, HullStyleEntry};
 
 /// Regular-hull mode's ring radius, ground metres (~600m across).
 const REGULAR_RADIUS_M: f64 = 300.0;
@@ -27,9 +27,9 @@ const GALLERY_COLUMNS: usize = 4;
 // strips never touch.
 const _: () = assert!(GALLERY_SPACING_M > 2.0 * GALLERY_RADIUS_M);
 
-/// Fits mode's shared level pen (trace == draw), ground metres — every hull
-/// in the row is stroked at this one dial.
-const FITS_PEN_M: f64 = 10.0;
+/// Fits mode's shared level brush, ground metres — every hull in the row is
+/// stroked at this one dial.
+const FITS_BRUSH_M: f64 = 10.0;
 /// Fits mode's row spacing (centre-to-centre), ground metres.
 const FITS_SPACING_M: f64 = 500.0;
 /// Fits mode's ring count — one plain value, since this mode compares corner
@@ -43,18 +43,18 @@ const FITS_MIXED_ARM_M: f64 = 150.0;
 /// brings the base's own interior angle out near 160 degrees: the blunt
 /// corner on the same ring as the spike.
 const FITS_MIXED_BULGE_M: f64 = 2.3;
-/// Lobe hull's fat body radius, ground metres — comfortably over the pen.
+/// Lobe hull's fat body radius, ground metres — comfortably over the brush.
 const FITS_LOBE_BODY_RADIUS_M: f64 = 60.0;
 /// Lobe hull's body point count, before the thin lobe replaces the gap.
 const FITS_LOBE_BODY_POINTS: usize = 6;
 /// Lobe hull's tip radius, ground metres — far enough past the body that the
-/// lobe's own half-width runs well under the pen for a good stretch of it.
+/// lobe's own half-width runs well under the brush for a good stretch of it.
 const FITS_LOBE_TIP_RADIUS_M: f64 = 250.0;
 /// Hexagon hull's circumradius, ground metres — equal to its own side
-/// length, comfortably over the pen.
+/// length, comfortably over the brush.
 const FITS_HEXAGON_RADIUS_M: f64 = 80.0;
 /// Sliver hull's kite apex angle, ground degrees — sharp enough that the
-/// whole shape collapses under the scene pen.
+/// whole shape collapses under the scene brush.
 const FITS_SLIVER_APEX_DEG: f64 = 8.0;
 const FITS_SLIVER_ARM_M: f64 = 100.0;
 const FITS_SLIVER_BULGE_M: f64 = 15.0;
@@ -172,21 +172,19 @@ impl Mode {
     }
 }
 
-/// One hull from its ring/rings/style plus the pen/align dials — this demo's
-/// scenes never touch draw/fit beyond the plain values every hull here uses.
-fn dial_hull(ring: Vec<[f64; 2]>, rings: f32, style: u8, pen_width: f64, align: HullAlign) -> Hull {
-    let mut hull = Hull {
+/// One hull from its ring/rings/style plus the brush/align dials — this
+/// demo's scenes never touch spread/fit beyond the plain values every hull
+/// here uses.
+fn dial_hull(ring: Vec<[f64; 2]>, rings: f32, style: u8, brush: f64, align: HullAlign) -> Hull {
+    Hull {
         ring,
         rings,
         style,
-        trace_radius: 0.0,
-        trace_side: TraceSide::Inside,
-        draw_radius: 0.0,
-        fit: StrokeFit::Adjusting,
-        draw: 1.0,
-    };
-    hull.set_pen_align(pen_width, align);
-    hull
+        brush,
+        align,
+        fit: HullFit::Adjusting,
+        spread: 1.0,
+    }
 }
 
 /// Advances `mode` and applies the corresponding hull set to `engine` — off
@@ -205,7 +203,7 @@ pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) -> String {
 
     let hulls = match *mode {
         Mode::Off => Vec::new(),
-        // Bare ring: no pen. Align is moot at pen 0 (inside/centre agree).
+        // Bare ring: no brush. Align is moot at brush 0 (inside/centre agree).
         Mode::Regular => vec![dial_hull(
             regular_ring(
                 centre,
@@ -266,7 +264,7 @@ fn gallery_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
                 (row as f64 - (rows - 1) as f64 / 2.0) * GALLERY_SPACING_M,
             );
             let rings = i as f32 + 0.5;
-            // Bare ring: no pen, same as Regular mode.
+            // Bare ring: no brush, same as Regular mode.
             dial_hull(
                 regular_ring(
                     centre,
@@ -346,24 +344,23 @@ fn fits_lobe_ring(centre: DVec2, world_per_m: f64, offset_m: DVec2) -> Vec<[f64;
         .collect()
 }
 
-/// Fits mode's four hulls in a row, all at the shared level pen
-/// (`FITS_PEN_M`): MIXED (a spike and a blunt corner on one ring), LOBE (a
+/// Fits mode's four hulls in a row, all at the shared level brush
+/// (`FITS_BRUSH_M`): MIXED (a spike and a blunt corner on one ring), LOBE (a
 /// fat body with one thin protruding lobe), HEXAGON (nothing pinches
-/// anywhere), SLIVER (a long thin kite, squashed flat at this pen).
+/// anywhere), SLIVER (a long thin kite, squashed flat at this brush).
 fn fits_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
     let row_x = |slot: f64| DVec2::new(slot * FITS_SPACING_M, 0.0);
-    // The row's shared pen radius: inside align at this width puts trace and
-    // draw radii at the same value, `pen` — the level look every shape here
-    // compares corner behaviour under.
-    let pen = FITS_PEN_M * world_per_m;
-    let pen_width = 2.0 * pen;
+    // The row's shared brush radius: inside align puts the trace offset at
+    // the same value, `brush` — the level look every shape here compares
+    // corner behaviour under.
+    let brush = FITS_BRUSH_M * world_per_m;
 
     let level = |ring: Vec<[f64; 2]>| {
         dial_hull(
             ring,
             FITS_RINGS,
             style_for_rings(FITS_RINGS),
-            pen_width,
+            brush,
             HullAlign::Inside,
         )
     };
@@ -496,18 +493,17 @@ mod tests {
     }
 
     #[test]
-    fn fits_hulls_is_four_shapes_at_the_shared_level_pen() {
+    fn fits_hulls_is_four_shapes_at_the_shared_level_brush() {
         let camera = test_camera();
         let centre = camera.pose().centre;
         let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
         let hulls = fits_hulls(centre, world_per_m);
 
         assert_eq!(hulls.len(), 4);
-        let pen = FITS_PEN_M * world_per_m;
+        let brush = FITS_BRUSH_M * world_per_m;
         for hull in &hulls {
-            assert_eq!(hull.trace_radius, pen, "level pen");
-            assert_eq!(hull.draw_radius, pen, "level pen");
-            assert_eq!(hull.trace_side, TraceSide::Inside);
+            assert_eq!(hull.brush, brush, "level brush");
+            assert_eq!(hull.align, HullAlign::Inside);
         }
     }
 
@@ -539,7 +535,7 @@ mod tests {
     }
 
     #[test]
-    fn fits_lobe_ring_is_convex_with_a_half_width_well_under_the_pen() {
+    fn fits_lobe_ring_is_convex_with_a_half_width_well_under_the_brush() {
         let camera = test_camera();
         let centre = camera.pose().centre;
         let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
@@ -548,15 +544,16 @@ mod tests {
         assert!(is_convex(&ring), "the lobe ring must be convex");
         let tip = ring.len() - 1;
         let half = (interior_angle_at(&ring, tip) / 2.0).to_radians();
-        let half_width_at_pen_depth = FITS_PEN_M * half.sin();
+        let half_width_at_brush_depth = FITS_BRUSH_M * half.sin();
         assert!(
-            half_width_at_pen_depth < 0.5 * FITS_PEN_M,
-            "half-width {half_width_at_pen_depth}m at one pen depth, want well under {FITS_PEN_M}m"
+            half_width_at_brush_depth < 0.5 * FITS_BRUSH_M,
+            "half-width {half_width_at_brush_depth}m at one brush depth, want well under \
+             {FITS_BRUSH_M}m"
         );
     }
 
     #[test]
-    fn fits_hexagon_ring_has_an_inradius_over_the_pen() {
+    fn fits_hexagon_ring_has_an_inradius_over_the_brush() {
         let camera = test_camera();
         let centre = camera.pose().centre;
         let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
@@ -565,14 +562,14 @@ mod tests {
         // A regular hexagon's inradius is its circumradius * cos(30deg).
         let inradius_m = FITS_HEXAGON_RADIUS_M * (std::f64::consts::PI / 6.0).cos();
         assert!(
-            inradius_m > FITS_PEN_M,
-            "inradius {inradius_m}m must clear the pen {FITS_PEN_M}m"
+            inradius_m > FITS_BRUSH_M,
+            "inradius {inradius_m}m must clear the brush {FITS_BRUSH_M}m"
         );
         assert_eq!(ring.len(), 6);
     }
 
     #[test]
-    fn fits_sliver_ring_collapses_under_the_scene_pen() {
+    fn fits_sliver_ring_collapses_under_the_scene_brush() {
         // Inradius from apex/arm/bulge alone, this test's own geometry.
         let half = (FITS_SLIVER_APEX_DEG / 2.0).to_radians();
         let wing = DVec2::new(
@@ -584,8 +581,8 @@ mod tests {
         let junction_y = base_rate * base_y / (half.sin() + base_rate);
         let inradius_m = junction_y * half.sin();
         assert!(
-            inradius_m < FITS_PEN_M,
-            "inradius {inradius_m}m must sit under the pen {FITS_PEN_M}m"
+            inradius_m < FITS_BRUSH_M,
+            "inradius {inradius_m}m must sit under the brush {FITS_BRUSH_M}m"
         );
     }
 }

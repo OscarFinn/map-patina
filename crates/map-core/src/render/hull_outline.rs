@@ -1,53 +1,53 @@
-//! Natural-outline construction: the moved polygon stroked by the draw pen —
+//! Natural-outline construction: the moved polygon stroked by the brush —
 //! the ink as convex pieces, and the ordered loop that bounds them.
 
 use std::f64::consts::TAU;
 
 use glam::DVec2;
 
-use super::hull_field::{Hull, TraceSide};
 use super::hull_path::TracePath;
+use super::hulls::{Hull, HullAlign};
 
 /// Relative tolerance for this module's degeneracy tests. Scaled by the
-/// path's bbox diagonal plus the pen radius, so a path with no extent of its
-/// own still carries a length scale.
+/// path's bbox diagonal plus the brush radius, so a path with no extent of
+/// its own still carries a length scale.
 const EPS_REL: f64 = 1e-9;
 
-/// How the pen sizes itself along the path.
+/// How the brush sizes itself along the path.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum StrokeFit {
-    /// One radius everywhere: the pen's own.
+pub enum HullFit {
+    /// One radius everywhere: the brush's own.
     Consistent,
-    /// The pen shrinks to what fits at each point, never past its own size.
+    /// The brush shrinks to what fits at each point, never past its own size.
     Adjusting,
 }
 
 /// The brush a path strokes with, world units.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Pen {
-    /// The pen's own radius; what the adjusting fit shrinks to what fits.
+pub(super) struct Brush {
+    /// The brush's own radius; what the adjusting fit shrinks to what fits.
     half: f64,
-    /// The draw dial's excess over the pen, riding flat on top of the fit.
+    /// The spread dial's excess over the brush, riding flat on top of the fit.
     margin: f64,
-    /// An outside trace's dilation, added after both.
+    /// An outside alignment's dilation, added after both.
     outward: f64,
 }
 
-impl Pen {
-    /// A pen of radius `half` run at draw multiplier `draw`, its ink pushed
-    /// `outward` out from the ring. All three clamp at 0; `draw` under 1
-    /// gives a negative margin, which eats into the fitted circle.
-    pub(super) fn new(half: f64, draw: f64, outward: f64) -> Pen {
+impl Brush {
+    /// A brush of radius `half` run at spread multiplier `spread`, its ink
+    /// pushed `outward` out from the ring. All three clamp at 0; `spread`
+    /// under 1 gives a negative margin, which eats into the fitted circle.
+    pub(super) fn new(half: f64, spread: f64, outward: f64) -> Brush {
         let half = half.max(0.0);
-        Pen {
+        Brush {
             half,
-            margin: (draw.max(0.0) - 1.0) * half,
+            margin: (spread.max(0.0) - 1.0) * half,
             outward: outward.max(0.0),
         }
     }
 
-    /// The radius the pen strokes at a point that fits `fitted`, the fit
-    /// having already decided whether the pen may shrink there.
+    /// The radius the brush strokes at a point that fits `fitted`, the fit
+    /// having already decided whether the brush may shrink there.
     fn radius(&self, fitted: f64, shrinks: bool) -> f64 {
         let own = if shrinks {
             self.half.min(fitted)
@@ -58,15 +58,18 @@ impl Pen {
     }
 }
 
-/// The trace radius a hull's path is built at and the brush that strokes it,
-/// read off its own dials: `draw_radius` is the pen's radius, `draw` its
-/// multiplier, `trace_radius` the (unclamped) alignment offset. An outside
-/// alignment moves no point — the offset becomes outward dilation instead.
-pub(super) fn trace_and_pen(hull: &Hull) -> (f64, Pen) {
-    let (half, offset) = (hull.draw_radius.max(0.0), hull.trace_radius.max(0.0));
-    match hull.trace_side {
-        TraceSide::Inside => (offset, Pen::new(half, hull.draw, 0.0)),
-        TraceSide::Outside => (0.0, Pen::new(half, hull.draw, offset)),
+/// The trace offset a hull's path is built at and the brush that strokes it,
+/// read off its own dials: `brush` is the brush's own radius, `spread` its
+/// multiplier, `align` where the line runs. `Inside` offsets the trace by
+/// the brush and dilates nothing; `Centre` moves no point and dilates
+/// nothing; `Outside` moves no point and turns the brush into outward
+/// dilation instead.
+pub(super) fn trace_and_brush(hull: &Hull) -> (f64, Brush) {
+    let half = hull.brush.max(0.0);
+    match hull.align {
+        HullAlign::Inside => (half, Brush::new(half, hull.spread, 0.0)),
+        HullAlign::Centre => (0.0, Brush::new(half, hull.spread, 0.0)),
+        HullAlign::Outside => (0.0, Brush::new(half, hull.spread, half)),
     }
 }
 
@@ -92,9 +95,9 @@ pub(super) struct OutlineLoop {
 }
 
 /// One convex piece of a hull's ink: the moved polygon's interior, its points
-/// carrying the radius the pen strokes each at, or one stroked edge as an
+/// carrying the radius the brush strokes each at, or one stroked edge as an
 /// uneven capsule (`a == b` is a disc).
-pub(super) enum Core {
+pub(super) enum Piece {
     Poly {
         pts: Vec<DVec2>,
         radii: Vec<f64>,
@@ -107,22 +110,22 @@ pub(super) enum Core {
     },
 }
 
-/// `path` stroked by `pen` under `fit` as convex pieces — the ink itself,
+/// `path` stroked by `brush` under `fit` as convex pieces — the ink itself,
 /// handed over whole for the GPU fill to flatten.
-pub(super) fn stroke_cores(path: &TracePath, pen: Pen, fit: StrokeFit) -> Vec<Core> {
-    Stroke::build(path, pen, fit).cores()
+pub(super) fn stroke_pieces(path: &TracePath, brush: Brush, fit: HullFit) -> Vec<Piece> {
+    Stroke::build(path, brush, fit).cores()
 }
 
-/// The boundary of `path` stroked by `pen` under `fit`: one closed loop,
-/// oriented counter-clockwise. Same fit resolution as `stroke_cores`, so the
+/// The boundary of `path` stroked by `brush` under `fit`: one closed loop,
+/// oriented counter-clockwise. Same fit resolution as `stroke_pieces`, so the
 /// loop always bounds the pieces it was built beside.
-pub(super) fn natural_outline(path: &TracePath, pen: Pen, fit: StrokeFit) -> OutlineLoop {
+pub(super) fn outline(path: &TracePath, brush: Brush, fit: HullFit) -> OutlineLoop {
     OutlineLoop {
-        elements: Stroke::build(path, pen, fit).outline(),
+        elements: Stroke::build(path, brush, fit).outline(),
     }
 }
 
-/// The moved polygon with the pen resolved onto it: one radius per point.
+/// The moved polygon with the brush resolved onto it: one radius per point.
 /// Both the piece set and the outline walk read this, so the two can never
 /// disagree about the fit.
 struct Stroke {
@@ -135,15 +138,18 @@ struct Stroke {
 }
 
 impl Stroke {
-    /// `path` with `pen` resolved onto it. The adjusting fit shrinks the pen
-    /// to what fits at each point; a path with nothing fitted anywhere (no
-    /// trace, or a ring with no inside) strokes whole under either fit.
-    fn build(path: &TracePath, pen: Pen, fit: StrokeFit) -> Stroke {
+    /// `path` with `brush` resolved onto it. The adjusting fit shrinks the
+    /// brush to what fits at each point; a path with nothing fitted anywhere
+    /// (no trace, or a ring with no inside) strokes whole under either fit.
+    fn build(path: &TracePath, brush: Brush, fit: HullFit) -> Stroke {
         let deepest_fit = path.iter().map(|p| p.fitted).fold(0.0, f64::max);
-        let shrinks = matches!(fit, StrokeFit::Adjusting) && deepest_fit > 0.0;
+        let shrinks = matches!(fit, HullFit::Adjusting) && deepest_fit > 0.0;
 
         let pts: Vec<DVec2> = path.iter().map(|p| to_vec(p.pos)).collect();
-        let radii: Vec<f64> = path.iter().map(|p| pen.radius(p.fitted, shrinks)).collect();
+        let radii: Vec<f64> = path
+            .iter()
+            .map(|p| brush.radius(p.fitted, shrinks))
+            .collect();
         let edges = match pts.len() {
             0 | 1 => 0,
             2 => 2,
@@ -151,7 +157,7 @@ impl Stroke {
         };
 
         Stroke {
-            eps: EPS_REL * (extent(&pts) + pen.half + pen.outward),
+            eps: EPS_REL * (extent(&pts) + brush.half + brush.outward),
             pts,
             radii,
             edges,
@@ -161,7 +167,7 @@ impl Stroke {
     /// The ink: the moved polygon's interior, plus one uneven capsule per
     /// stroked edge. An edge stroked at nothing either end draws no ink, and
     /// a flattened polygon has no interior to fill.
-    fn cores(&self) -> Vec<Core> {
+    fn cores(&self) -> Vec<Piece> {
         let n = self.pts.len();
         if n == 0 {
             return Vec::new();
@@ -172,7 +178,7 @@ impl Stroke {
         }
         let mut out = Vec::with_capacity(n + 1);
         if n >= 3 && signed_area(&self.pts).abs() > self.eps * extent(&self.pts) {
-            out.push(Core::Poly {
+            out.push(Piece::Poly {
                 pts: self.pts.clone(),
                 radii: self.radii.clone(),
             });
@@ -185,7 +191,7 @@ impl Stroke {
             if self.radii[i].max(self.radii[j]) <= 0.0 {
                 continue;
             }
-            out.push(Core::Seg {
+            out.push(Piece::Seg {
                 a: self.pts[i],
                 b: self.pts[j],
                 ra: self.radii[i],
@@ -195,13 +201,13 @@ impl Stroke {
         out
     }
 
-    /// Point `i`'s own disc as the whole ink; empty where the pen has no
+    /// Point `i`'s own disc as the whole ink; empty where the brush has no
     /// width there.
-    fn disc(&self, i: usize) -> Vec<Core> {
+    fn disc(&self, i: usize) -> Vec<Piece> {
         if self.radii[i] <= 0.0 {
             return Vec::new();
         }
-        vec![Core::Seg {
+        vec![Piece::Seg {
             a: self.pts[i],
             b: self.pts[i],
             ra: self.radii[i],
@@ -557,35 +563,45 @@ mod tests {
     }
 
     #[test]
-    fn a_hulls_own_dials_resolve_to_its_trace_and_pen() {
-        // Inside alignment offsets the line and leaves the pen its own
-        // radius; outside moves no point and turns the offset into dilation;
-        // the draw dial only ever shows up as the margin. Negative dials
-        // clamp away.
+    fn a_hulls_own_dials_resolve_to_its_trace_and_brush() {
+        // Inside alignment offsets the line by the brush and leaves it its
+        // own radius; centre and outside move no point; outside turns the
+        // brush into dilation instead. The spread dial only ever shows up as
+        // the margin. A negative brush clamps away.
         let ring = square_ring(5.0);
-        let hull = |trace_side, offset: f64, half: f64, draw: f64| Hull {
+        let hull = |align, brush: f64, spread: f64| Hull {
             ring: ring.clone(),
             rings: 1.0,
             style: 0,
-            trace_radius: offset,
-            trace_side,
-            draw_radius: half,
-            fit: StrokeFit::Adjusting,
-            draw,
+            brush,
+            align,
+            fit: HullFit::Adjusting,
+            spread,
         };
 
-        let (trace, pen) = trace_and_pen(&hull(TraceSide::Inside, 7.0, 3.0, 1.0));
-        assert_eq!((trace, pen), (7.0, Pen::new(3.0, 1.0, 0.0)));
+        let (trace, brush) = trace_and_brush(&hull(HullAlign::Inside, 3.0, 1.0));
+        assert_eq!((trace, brush), (3.0, Brush::new(3.0, 1.0, 0.0)));
 
-        let (trace, pen) = trace_and_pen(&hull(TraceSide::Outside, 7.0, 3.0, 1.0));
+        let (trace, brush) = trace_and_brush(&hull(HullAlign::Centre, 3.0, 1.0));
+        assert_eq!((trace, brush), (0.0, Brush::new(3.0, 1.0, 0.0)));
+
+        let (trace, brush) = trace_and_brush(&hull(HullAlign::Outside, 3.0, 1.0));
         assert_eq!(trace, 0.0, "an outside alignment moves no point");
-        assert_eq!(pen, Pen::new(3.0, 1.0, 7.0), "the offset dilates instead");
+        assert_eq!(
+            brush,
+            Brush::new(3.0, 1.0, 3.0),
+            "the brush dilates instead"
+        );
 
-        let (_, pen) = trace_and_pen(&hull(TraceSide::Inside, 7.0, 3.0, 1.5));
-        assert_eq!(pen, Pen::new(3.0, 1.5, 0.0), "draw rides as the margin");
+        let (_, brush) = trace_and_brush(&hull(HullAlign::Inside, 3.0, 1.5));
+        assert_eq!(
+            brush,
+            Brush::new(3.0, 1.5, 0.0),
+            "spread rides as the margin"
+        );
 
-        let (trace, pen) = trace_and_pen(&hull(TraceSide::Inside, -1.0, -2.0, 1.0));
-        assert_eq!((trace, pen), (0.0, Pen::new(0.0, 1.0, 0.0)));
+        let (trace, brush) = trace_and_brush(&hull(HullAlign::Inside, -2.0, 1.0));
+        assert_eq!((trace, brush), (0.0, Brush::new(0.0, 1.0, 0.0)));
     }
 
     #[test]
@@ -593,15 +609,11 @@ mod tests {
         for ring in shapes() {
             for &trace in &[0.0, 0.25, 1.0, 3.0, 7.5, 25.0] {
                 for &half in &[0.1, 0.5, 2.0, 6.0] {
-                    for fit in [
-                        StrokeFit::Consistent,
-                        StrokeFit::Adjusting,
-                        StrokeFit::Adjusting,
-                    ] {
+                    for fit in [HullFit::Consistent, HullFit::Adjusting, HullFit::Adjusting] {
                         let path = trace_path(&ring, trace);
-                        let pen = Pen::new(half, 1.0, 0.0);
-                        let outline = natural_outline(&path, pen, fit);
-                        let what = format!("ring {ring:?} trace {trace} pen {half} fit {fit:?}");
+                        let brush = Brush::new(half, 1.0, 0.0);
+                        let outline = outline(&path, brush, fit);
+                        let what = format!("ring {ring:?} trace {trace} brush {half} fit {fit:?}");
                         assert_valid_loop(&outline, &what);
                         assert!(
                             path.iter().any(|p| inside_loop(pt(p.pos), &outline)),
@@ -621,8 +633,8 @@ mod tests {
             for &trace in &[0.25, 1.0, 3.0] {
                 for &half in &[0.5, 2.0] {
                     let path = trace_path(&ring, trace);
-                    let pen = Pen::new(half, 1.0, 0.0);
-                    let outline = natural_outline(&path, pen, StrokeFit::Consistent);
+                    let brush = Brush::new(half, 1.0, 0.0);
+                    let outline = outline(&path, brush, HullFit::Consistent);
                     assert_smooth_loop(&outline, &format!("ring {ring:?} trace {trace}"));
                 }
             }
@@ -631,10 +643,10 @@ mod tests {
 
     #[test]
     fn a_single_point_strokes_a_full_circle() {
-        let outline = natural_outline(
+        let outline = outline(
             &trace_path(&[[2.0, 3.0]], 4.0),
-            Pen::new(1.5, 1.0, 0.0),
-            StrokeFit::Consistent,
+            Brush::new(1.5, 1.0, 0.0),
+            HullFit::Consistent,
         );
         assert_eq!(outline.elements.len(), 1);
         let OutlineElement::Arc {
@@ -654,7 +666,7 @@ mod tests {
     #[test]
     fn a_segment_strokes_a_capsule() {
         let path = trace_path(&[[0.0, 0.0], [4.0, 0.0]], 1.0);
-        let outline = natural_outline(&path, Pen::new(1.0, 1.0, 0.0), StrokeFit::Consistent);
+        let outline = outline(&path, Brush::new(1.0, 1.0, 0.0), HullFit::Consistent);
         assert_valid_loop(&outline, "capsule");
         assert_smooth_loop(&outline, "capsule");
         assert_eq!(outline.elements.len(), 4, "two sides, two caps");
@@ -674,7 +686,7 @@ mod tests {
     }
 
     #[test]
-    fn an_uneven_pen_leans_its_tangent_lines_towards_the_narrow_end() {
+    fn an_uneven_brush_leans_its_tangent_lines_towards_the_narrow_end() {
         // A two-point path stroked wide at one end and narrow at the other:
         // the sides are the two outer tangent lines of the end discs, square
         // to their own contact normals, not to the segment.
@@ -723,20 +735,20 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_pen_leaves_the_moved_polygon_as_the_outline() {
+    fn a_zero_brush_leaves_the_moved_polygon_as_the_outline() {
         // 10x10 square, trace 2: the points travel the full 2 along their
-        // bisectors to 5 - sqrt(2) on both axes, and a pen with no width
+        // bisectors to 5 - sqrt(2) on both axes, and a brush with no width
         // strokes nothing around them.
         let trace = 2.0;
-        let outline = natural_outline(
+        let outline = outline(
             &trace_path(&square_ring(5.0), trace),
-            Pen::new(0.0, 1.0, 0.0),
-            StrokeFit::Consistent,
+            Brush::new(0.0, 1.0, 0.0),
+            HullFit::Consistent,
         );
         let want = 5.0 - std::f64::consts::SQRT_2;
 
         assert_eq!(outline.elements.len(), 4);
-        assert_valid_loop(&outline, "zero pen");
+        assert_valid_loop(&outline, "zero brush");
         for e in &outline.elements {
             let (s, t) = ends(e);
             assert!(
@@ -751,8 +763,8 @@ mod tests {
     }
 
     #[test]
-    fn a_level_consistent_pen_holds_the_hexagons_loop_just_off_its_ring() {
-        // Regular hexagon, level pen (its radius is the trace): each point
+    fn a_level_consistent_brush_holds_the_hexagons_loop_just_off_its_ring() {
+        // Regular hexagon, level brush (its radius is the trace): each point
         // sits trace * sin(60deg) from its own two walls, so the loop's
         // straight sides land trace * (1 - sin(60deg)) outside the ring —
         // the consistent fit's own accepted overrun.
@@ -762,7 +774,7 @@ mod tests {
         let overrun = trace * (1.0 - (std::f64::consts::PI / 3.0).sin());
 
         let path = trace_path(&ring, trace);
-        let outline = natural_outline(&path, Pen::new(trace, 1.0, 0.0), StrokeFit::Consistent);
+        let outline = outline(&path, Brush::new(trace, 1.0, 0.0), HullFit::Consistent);
         assert_valid_loop(&outline, "hexagon");
 
         let worst = polyline(&outline)
@@ -776,20 +788,20 @@ mod tests {
     }
 
     #[test]
-    fn an_adjusting_pen_keeps_the_loop_inside_the_ring() {
-        // The separation story, read off the walk: at draw 1 or less every
+    fn an_adjusting_brush_keeps_the_loop_inside_the_ring() {
+        // The separation story, read off the walk: at spread 1 or less every
         // point strokes at no more than what fits there, so no part of the
         // loop can leave the data ring.
         for ring in shapes().into_iter().filter(|r| r.len() >= 3) {
             for &half in &[1.0, 3.0, 7.5] {
-                for &draw in &[0.5, 0.95, 1.0] {
+                for &spread in &[0.5, 0.95, 1.0] {
                     let path = trace_path(&ring, half);
-                    let pen = Pen::new(half, draw, 0.0);
-                    let outline = natural_outline(&path, pen, StrokeFit::Adjusting);
+                    let brush = Brush::new(half, spread, 0.0);
+                    let outline = outline(&path, brush, HullFit::Adjusting);
                     for p in polyline(&outline) {
                         assert!(
                             outside_ring(p, &ring) <= TOL,
-                            "ring {ring:?} pen {half} draw {draw}: {p:?} left the ring"
+                            "ring {ring:?} brush {half} spread {spread}: {p:?} left the ring"
                         );
                     }
                 }
@@ -820,14 +832,14 @@ mod tests {
         for ring in &rings {
             for &trace in &[0.0, 1e-6, 0.5, 4.0] {
                 for &half in &[0.0, 1e-9, 0.25, 3.0] {
-                    for fit in [StrokeFit::Consistent, StrokeFit::Adjusting] {
-                        let pen = Pen::new(half, 1.0, 0.0);
-                        let outline = natural_outline(&trace_path(ring, trace), pen, fit);
+                    for fit in [HullFit::Consistent, HullFit::Adjusting] {
+                        let brush = Brush::new(half, 1.0, 0.0);
+                        let outline = outline(&trace_path(ring, trace), brush, fit);
                         for e in &outline.elements {
                             let (s, t) = ends(e);
                             assert!(
                                 s.is_finite() && t.is_finite(),
-                                "ring {ring:?} trace {trace} pen {half}"
+                                "ring {ring:?} trace {trace} brush {half}"
                             );
                         }
                     }

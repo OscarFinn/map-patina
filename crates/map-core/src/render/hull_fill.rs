@@ -9,9 +9,9 @@ use wgpu::{
     RenderPipeline, RenderPipelineDescriptor, ShaderModuleDescriptor, ShaderSource, VertexState,
 };
 
-use super::hull_field::{Hull, bake_rings_q};
-use super::hull_outline::{Core, stroke_cores, trace_and_pen};
+use super::hull_outline::{Piece, stroke_pieces, trace_and_brush};
 use super::hull_path::trace_path;
+use super::hulls::{Hull, bake_rings_q};
 use super::strength_field::STRENGTH_FORMAT;
 
 /// Piece kinds, mirroring `hull_fill.wgsl`'s own constants.
@@ -19,7 +19,7 @@ const PIECE_POLY: u32 = 0;
 const PIECE_CAPSULE: u32 = 1;
 
 /// One point of a moved polygon as the shader reads it: anchor-relative
-/// position plus the radius the pen strokes it at. Flat scalars, matching
+/// position plus the radius the brush strokes it at. Flat scalars, matching
 /// `hull_fill.wgsl`'s `FillPoint` byte-for-byte.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -123,7 +123,7 @@ fn grow(min: &mut DVec2, max: &mut DVec2, p: DVec2, r: f64) {
     *max = max.max(p + DVec2::splat(r));
 }
 
-/// Pure CPU-side fill build: per-hull trace path, fit-resolved stroke pieces (`hull_outline::stroke_cores`, shared
+/// Pure CPU-side fill build: per-hull trace path, fit-resolved stroke pieces (`hull_outline::stroke_pieces`, shared
 /// with the outline walk), and the flat point/piece/record arrays `build_fill_set` uploads verbatim.
 /// `anchor` matches the hull pass's own so both fills place identically.
 /// Strip depth is the deepest ink the pieces reach — what the fragment's gradient saturates against.
@@ -141,7 +141,7 @@ fn build_records(
     };
 
     for hull in hulls {
-        let (trace, pen) = trace_and_pen(hull);
+        let (trace, brush) = trace_and_brush(hull);
         let path = trace_path(&hull.ring, trace);
 
         let piece_offset = pieces.len() as u32;
@@ -149,9 +149,9 @@ fn build_records(
         let mut max = DVec2::splat(f64::NEG_INFINITY);
         let mut strip_depth = 0.0f64;
 
-        for core in stroke_cores(&path, pen, hull.fit) {
-            match core {
-                Core::Poly { pts, radii } => {
+        for piece in stroke_pieces(&path, brush, hull.fit) {
+            match piece {
+                Piece::Poly { pts, radii } => {
                     let offset = points.len() as u32;
                     for (&p, &r) in pts.iter().zip(&radii) {
                         points.push(local(p, r));
@@ -174,7 +174,7 @@ fn build_records(
                         by: 0.0,
                     });
                 }
-                Core::Seg { a, b, ra, rb } => {
+                Piece::Seg { a, b, ra, rb } => {
                     let (pa, pb) = (local(a, ra), local(b, rb));
                     pieces.push(FillPiece {
                         kind: PIECE_CAPSULE,
@@ -429,8 +429,8 @@ fn hull_depth(p: DVec2, record: &FillRecord, pieces: &[FillPiece], points: &[Fil
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::hull_field::TraceSide;
-    use crate::render::hull_outline::StrokeFit;
+    use crate::render::hull_outline::HullFit;
+    use crate::render::hulls::HullAlign;
 
     fn square_ring(half_side: f64) -> Vec<[f64; 2]> {
         vec![
@@ -510,7 +510,7 @@ mod tests {
     /// The demo's Fits row, at its own ground scale: MIXED (a spike and a
     /// blunt corner on one ring), LOBE (a fat body with one thin lobe),
     /// HEXAGON (nothing pinches), SLIVER (a long thin kite, squashed flat at
-    /// this pen).
+    /// this brush).
     fn fits_rings() -> Vec<(&'static str, Vec<[f64; 2]>)> {
         vec![
             ("mixed", kite_ring(10.0, 150.0, 2.3)),
@@ -520,33 +520,33 @@ mod tests {
         ]
     }
 
-    /// The Fits row's own dials: inside alignment at a pen whose radius is
-    /// the offset, drawn plain.
+    /// The Fits row's own dials: inside alignment at a brush whose radius is
+    /// the offset, spread plain.
     const FITS_TRACE: f64 = 10.0;
     const FITS_HALF: f64 = 10.0;
     const FITS_DRAW: f64 = 1.0;
 
     /// `hull` with the dials the harness writes per hull.
-    fn dialled(hull: &Hull, fit: StrokeFit, draw: f64) -> Hull {
+    fn dialled(hull: &Hull, fit: HullFit, spread: f64) -> Hull {
         Hull {
             fit,
-            draw,
+            spread,
             ..hull.clone()
         }
     }
 
-    /// A hull at trace `trace` (inside) with a pen of radius `half`, at the
-    /// adjusting fit and the plain draw.
-    fn hull_with(ring: Vec<[f64; 2]>, trace: f64, half: f64) -> Hull {
+    /// A hull at inside alignment with a brush of radius `half` (so its
+    /// trace offset is `half` too), at the adjusting fit and the plain
+    /// spread.
+    fn hull_with(ring: Vec<[f64; 2]>, half: f64) -> Hull {
         Hull {
             ring,
             rings: 1.0,
             style: 1,
-            trace_radius: trace,
-            trace_side: TraceSide::Inside,
-            draw_radius: half,
-            fit: StrokeFit::Adjusting,
-            draw: 1.0,
+            brush: half,
+            align: HullAlign::Inside,
+            fit: HullFit::Adjusting,
+            spread: 1.0,
         }
     }
 
@@ -581,9 +581,9 @@ mod tests {
     /// those cells form (4-neighbour), and the furthest any covered cell sits
     /// outside `ring`.
     const STEPS: usize = 96;
-    fn ink_survey(hull: &Hull, fit: StrokeFit, draw: f64) -> (usize, usize, f64) {
+    fn ink_survey(hull: &Hull, fit: HullFit, spread: f64) -> (usize, usize, f64) {
         let ring = &hull.ring;
-        let (points, pieces, records) = build_records(&[dialled(hull, fit, draw)], DVec2::ZERO);
+        let (points, pieces, records) = build_records(&[dialled(hull, fit, spread)], DVec2::ZERO);
         let record = records[0];
         let (min, max) = (
             DVec2::new(record.bbox_min_x as f64, record.bbox_min_y as f64),
@@ -679,15 +679,17 @@ mod tests {
     }
 
     #[test]
-    fn a_consistent_pen_strokes_its_own_radius_everywhere() {
+    fn a_consistent_brush_strokes_its_own_radius_everywhere() {
         // One radius everywhere is the consistent fit's whole rule: every
-        // polygon point and every capsule end carries the pen untouched.
+        // polygon point and every capsule end carries the brush untouched.
+        // The fit ignores what fits, so the trace offset (always the brush's
+        // own radius, inside alignment) can't affect the outcome.
         for ring in sweep_rings() {
-            for &(trace, half) in &[(0.0, 2.0), (1.0, 1.0), (3.0, 0.5), (7.5, 6.0)] {
-                let hull = hull_with(ring.clone(), trace, half);
+            for &half in &[2.0, 1.0, 0.5, 6.0] {
+                let hull = hull_with(ring.clone(), half);
                 let (points, pieces, records) =
-                    build_records(&[dialled(&hull, StrokeFit::Consistent, 1.0)], DVec2::ZERO);
-                let what = format!("ring {ring:?} trace {trace} pen {half}");
+                    build_records(&[dialled(&hull, HullFit::Consistent, 1.0)], DVec2::ZERO);
+                let what = format!("ring {ring:?} brush {half}");
                 assert!(records[0].piece_count > 0, "{what}: no pieces");
                 for point in &points {
                     assert_eq!(point.r, half as f32, "{what}: {point:?}");
@@ -700,17 +702,19 @@ mod tests {
     }
 
     #[test]
-    fn an_adjusting_pen_shrinks_to_what_fits_and_no_further() {
-        // The pen keeps its own radius wherever that much fits and shrinks to
-        // the fitted circle where it does not — never the other way round.
+    fn an_adjusting_brush_shrinks_to_what_fits_and_no_further() {
+        // The brush keeps its own radius wherever that much fits and shrinks
+        // to the fitted circle where it does not — never the other way
+        // round. Inside alignment ties the trace offset to the brush, so the
+        // fitted circle can never exceed it.
         const TOL: f32 = 1e-4; // f32 round-trip slack at these magnitudes.
         for ring in sweep_rings() {
-            for &(trace, half) in &[(1.0, 1.0), (2.0, 3.0), (3.0, 1.0), (7.5, 7.5)] {
-                let fit = StrokeFit::Adjusting;
-                let hull = hull_with(ring.clone(), trace, half);
+            for &half in &[1.0, 2.0, 3.0, 7.5] {
+                let fit = HullFit::Adjusting;
+                let hull = hull_with(ring.clone(), half);
                 let (points, pieces, _) = build_records(&[dialled(&hull, fit, 1.0)], DVec2::ZERO);
-                let path = trace_path(&ring, trace);
-                let what = format!("ring {ring:?} trace {trace} pen {half}");
+                let path = trace_path(&ring, half);
+                let what = format!("ring {ring:?} brush {half}");
 
                 for (point, at) in points.iter().zip(&path) {
                     let want = at.fitted.min(half) as f32;
@@ -740,18 +744,18 @@ mod tests {
     }
 
     #[test]
-    fn the_draw_margin_rides_flat_over_thick_and_thin_alike() {
-        // Draw excess is a margin, not a scale: the rim it adds beyond the
+    fn the_spread_margin_rides_flat_over_thick_and_thin_alike() {
+        // Spread excess is a margin, not a scale: the rim it adds beyond the
         // fitted circle is the same at the lobe's fat body as at the tip of
-        // its thin tail, where only a quarter of the pen fits.
-        const DRAW: f64 = 1.05;
+        // its thin tail, where only a quarter of the brush fits.
+        const SPREAD: f64 = 1.05;
         let ring = lobe_ring(60.0, 250.0, 6);
         let path = trace_path(&ring, FITS_TRACE);
-        let hull = hull_with(ring, FITS_TRACE, FITS_HALF);
-        let fit = StrokeFit::Adjusting;
-        let (points, _, _) = build_records(&[dialled(&hull, fit, DRAW)], DVec2::ZERO);
+        let hull = hull_with(ring, FITS_HALF);
+        let fit = HullFit::Adjusting;
+        let (points, _, _) = build_records(&[dialled(&hull, fit, SPREAD)], DVec2::ZERO);
 
-        let margin = (DRAW - 1.0) * FITS_HALF;
+        let margin = (SPREAD - 1.0) * FITS_HALF;
         let (mut fat, mut thin) = (0usize, 0usize);
         for (point, at) in points.iter().zip(&path) {
             let rim = point.r as f64 - at.fitted.min(FITS_HALF);
@@ -770,14 +774,14 @@ mod tests {
 
     #[test]
     fn a_zero_dial_hull_fills_its_bare_ring() {
-        // No trace and no pen leaves the ring's own points at radius 0 and no
-        // ink around them — the depth is the ring's own inward distance,
+        // No trace and no brush leaves the ring's own points at radius 0 and
+        // no ink around them — the depth is the ring's own inward distance,
         // saturating at the centre.
         let ring = square_ring(5.0);
-        let bare = hull_with(ring, 0.0, 0.0);
+        let bare = hull_with(ring, 0.0);
         let (points, pieces, records) =
-            build_records(&[dialled(&bare, StrokeFit::Consistent, 1.0)], DVec2::ZERO);
-        assert_eq!(pieces.len(), 1, "a pen with no width strokes no capsules");
+            build_records(&[dialled(&bare, HullFit::Consistent, 1.0)], DVec2::ZERO);
+        assert_eq!(pieces.len(), 1, "a brush with no width strokes no capsules");
         assert_eq!(pieces[0].kind, PIECE_POLY);
         assert_eq!(pieces[0].count, 4);
         assert_eq!(records[0].strip_depth, 5.0, "the inradius is the strip");
@@ -789,20 +793,23 @@ mod tests {
     }
 
     #[test]
-    fn a_centred_pen_straddles_the_ring() {
+    fn a_centred_brush_straddles_the_ring() {
         // Centre alignment leaves the path on the ring itself, with nothing
-        // fitted inside it to shrink to: the pen straddles the wall, half its
-        // width either side, and the draw margin pushes the outer edge
+        // fitted inside it to shrink to: the brush straddles the wall, half
+        // its width either side, and the spread margin pushes the outer edge
         // further out without moving the line.
         let ring = regular_ring(6, 80.0);
         let half = 10.0;
-        for (draw, reach) in [(1.0, 10.0), (1.5, 15.0)] {
-            for fit in [StrokeFit::Consistent, StrokeFit::Adjusting] {
-                let hull = hull_with(ring.clone(), 0.0, half);
+        for (spread, reach) in [(1.0, 10.0), (1.5, 15.0)] {
+            for fit in [HullFit::Consistent, HullFit::Adjusting] {
+                let hull = Hull {
+                    align: HullAlign::Centre,
+                    ..hull_with(ring.clone(), half)
+                };
                 let (points, pieces, records) =
-                    build_records(&[dialled(&hull, fit, draw)], DVec2::ZERO);
+                    build_records(&[dialled(&hull, fit, spread)], DVec2::ZERO);
                 let record = records[0];
-                let what = format!("draw {draw} fit {fit:?}");
+                let what = format!("spread {spread} fit {fit:?}");
 
                 for &v in &ring {
                     let depth = hull_depth(pt(v), &record, &pieces, &points);
@@ -825,20 +832,31 @@ mod tests {
 
     #[test]
     fn the_three_alignments_place_the_ink_against_the_ring() {
-        // The harness derives the line's offset from the pen — inward, nothing, or
-        // outward by its radius — so at draw 1.0 the ink lands against the ring
-        // three ways: inside puts its outer edge on the wall, centre straddles it
-        // half a width either side, outside reaches a full width past it.
+        // At spread 1.0 the ink lands against the ring three ways: inside
+        // puts its outer edge on the wall, centre straddles it half a width
+        // either side, outside reaches a full width past it.
         let ring = regular_ring(6, 80.0);
         let half = 10.0;
-        let fit = StrokeFit::Adjusting;
+        let fit = HullFit::Adjusting;
 
-        let mut outside = hull_with(ring.clone(), half, half);
-        outside.trace_side = TraceSide::Outside;
         let cases = [
-            ("inside", hull_with(ring.clone(), half, half), 0.0),
-            ("centre", hull_with(ring.clone(), 0.0, half), half),
-            ("outside", outside, 2.0 * half),
+            ("inside", hull_with(ring.clone(), half), 0.0),
+            (
+                "centre",
+                Hull {
+                    align: HullAlign::Centre,
+                    ..hull_with(ring.clone(), half)
+                },
+                half,
+            ),
+            (
+                "outside",
+                Hull {
+                    align: HullAlign::Outside,
+                    ..hull_with(ring.clone(), half)
+                },
+                2.0 * half,
+            ),
         ];
 
         for (align, hull, reach) in cases {
@@ -861,11 +879,11 @@ mod tests {
 
     #[test]
     fn a_point_ring_fills_the_disc_its_dials_ask_for() {
-        // K = 1: no inside to fit, so the pen alone defines the shape — one
-        // degenerate capsule, depth `half` at the point itself, under either
-        // fit.
-        for fit in [StrokeFit::Consistent, StrokeFit::Adjusting] {
-            let hull = hull_with(vec![[2.0, 3.0]], 4.0, 1.5);
+        // K = 1: no inside to fit, so the brush alone defines the shape —
+        // one degenerate capsule, depth `half` at the point itself, under
+        // either fit.
+        for fit in [HullFit::Consistent, HullFit::Adjusting] {
+            let hull = hull_with(vec![[2.0, 3.0]], 1.5);
             let (points, pieces, records) = build_records(&[dialled(&hull, fit, 1.0)], DVec2::ZERO);
             assert_eq!(pieces.len(), 1);
             assert_eq!(pieces[0].kind, PIECE_CAPSULE);
@@ -879,17 +897,19 @@ mod tests {
     }
 
     #[test]
-    fn an_outside_trace_dilates_the_ring_by_the_trace_and_the_pen() {
-        // A negative trace moves no points: the ring stays the path and the
-        // trace pushes the ink out on top of the pen, both fits alike.
+    fn an_outside_alignment_dilates_the_ring_by_the_brush() {
+        // Outside moves no points: the ring stays the path and the brush
+        // pushes the ink out as dilation instead, both fits alike.
         let ring = square_ring(5.0);
-        let (half, outward) = (2.0, 3.0);
-        for fit in [StrokeFit::Consistent, StrokeFit::Adjusting] {
-            let mut hull = hull_with(ring.clone(), outward, half);
-            hull.trace_side = TraceSide::Outside;
+        let half = 2.0;
+        for fit in [HullFit::Consistent, HullFit::Adjusting] {
+            let hull = Hull {
+                align: HullAlign::Outside,
+                ..hull_with(ring.clone(), half)
+            };
             let (points, pieces, records) = build_records(&[dialled(&hull, fit, 1.0)], DVec2::ZERO);
             let record = records[0];
-            let reach = half + outward;
+            let reach = 2.0 * half;
             let at = |out: f64| hull_depth(DVec2::new(5.0 + out, 0.0), &record, &pieces, &points);
             assert!(at(reach - 0.01) > 0.0, "{fit:?}: short of the dilation");
             assert!(at(reach + 0.01) < 0.0, "{fit:?}: past the dilation");
@@ -902,12 +922,12 @@ mod tests {
         // fill draws must sit inside it: sample the box's own border and
         // assert the hull reads as outside all the way round.
         for ring in sweep_rings() {
-            for &(trace, half) in &[(1.0, 1.0), (2.0, 4.0), (6.0, 2.0)] {
-                for &draw in &[1.0, 1.4] {
-                    let hull = hull_with(ring.clone(), trace, half);
-                    let fit = StrokeFit::Adjusting;
+            for &half in &[1.0, 4.0, 2.5] {
+                for &spread in &[1.0, 1.4] {
+                    let hull = hull_with(ring.clone(), half);
+                    let fit = HullFit::Adjusting;
                     let (points, pieces, records) =
-                        build_records(&[dialled(&hull, fit, draw)], DVec2::ZERO);
+                        build_records(&[dialled(&hull, fit, spread)], DVec2::ZERO);
                     let r = records[0];
                     let (min, max) = (
                         DVec2::new(r.bbox_min_x as f64, r.bbox_min_y as f64),
@@ -925,7 +945,7 @@ mod tests {
                             let depth = hull_depth(p, &r, &pieces, &points);
                             assert!(
                                 depth <= 1e-6,
-                                "ring {ring:?} trace {trace} pen {half} draw {draw}: {p:?} \
+                                "ring {ring:?} brush {half} spread {spread}: {p:?} \
                                  reads {depth} deep on the bbox border"
                             );
                         }
@@ -942,9 +962,9 @@ mod tests {
         // interior run's centroid, a capsule's end centres — so probing those
         // bounds the whole shape without a grid.
         for ring in sweep_rings() {
-            for &(trace, half) in &[(0.0, 1.0), (1.5, 1.5), (4.0, 2.0)] {
-                for fit in [StrokeFit::Consistent, StrokeFit::Adjusting] {
-                    let hull = hull_with(ring.clone(), trace, half);
+            for &half in &[1.0, 1.5, 2.0] {
+                for fit in [HullFit::Consistent, HullFit::Adjusting] {
+                    let hull = hull_with(ring.clone(), half);
                     let (points, pieces, records) =
                         build_records(&[dialled(&hull, fit, 1.0)], DVec2::ZERO);
                     let record = records[0];
@@ -970,7 +990,7 @@ mod tests {
                         .fold(f64::NEG_INFINITY, f64::max);
                     assert!(
                         deepest >= strip - 1e-6,
-                        "ring {ring:?} trace {trace} pen {half}: ink reaches \
+                        "ring {ring:?} brush {half}: ink reaches \
                          {deepest}, strip {strip}"
                     );
                 }
@@ -981,11 +1001,11 @@ mod tests {
     #[test]
     fn a_second_hulls_pieces_and_points_follow_the_first() {
         let hulls: Vec<Hull> = [
-            hull_with(square_ring(5.0), 2.0, 2.0),
-            hull_with(kite_ring(20.0, 10.0, 2.0), 2.0, 2.0),
+            hull_with(square_ring(5.0), 2.0),
+            hull_with(kite_ring(20.0, 10.0, 2.0), 2.0),
         ]
         .iter()
-        .map(|h| dialled(h, StrokeFit::Consistent, 1.0))
+        .map(|h| dialled(h, HullFit::Consistent, 1.0))
         .collect();
         let (_, pieces, records) = build_records(&hulls, DVec2::ZERO);
         assert_eq!(records.len(), 2);
@@ -1012,14 +1032,14 @@ mod tests {
 
     #[test]
     fn each_hull_in_a_set_strokes_at_its_own_fit() {
-        // One set, two fits: the consistent hull keeps the pen's own radius
-        // all the way round, the adjusting one shrinks to what fits at each
-        // of its corners — trace * sin(60deg) on this hexagon.
+        // One set, two fits: the consistent hull keeps the brush's own
+        // radius all the way round, the adjusting one shrinks to what fits
+        // at each of its corners — trace * sin(60deg) on this hexagon.
         let half = 10.0;
-        let base = hull_with(regular_ring(6, 80.0), half, half);
+        let base = hull_with(regular_ring(6, 80.0), half);
         let hulls = vec![
-            dialled(&base, StrokeFit::Consistent, 1.0),
-            dialled(&base, StrokeFit::Adjusting, 1.0),
+            dialled(&base, HullFit::Consistent, 1.0),
+            dialled(&base, HullFit::Adjusting, 1.0),
         ];
         let (_, pieces, records) = build_records(&hulls, DVec2::ZERO);
 
@@ -1034,30 +1054,30 @@ mod tests {
     }
 
     #[test]
-    fn each_hull_in_a_set_strokes_at_its_own_draw() {
-        // Same fit, two draws: the second hull's ink carries the flat margin
-        // the first has none of.
+    fn each_hull_in_a_set_strokes_at_its_own_spread() {
+        // Same fit, two spreads: the second hull's ink carries the flat
+        // margin the first has none of.
         let half = 10.0;
-        let draw = 1.5;
-        let base = hull_with(regular_ring(6, 80.0), half, half);
+        let spread = 1.5;
+        let base = hull_with(regular_ring(6, 80.0), half);
         let hulls = vec![
-            dialled(&base, StrokeFit::Adjusting, 1.0),
-            dialled(&base, StrokeFit::Adjusting, draw),
+            dialled(&base, HullFit::Adjusting, 1.0),
+            dialled(&base, HullFit::Adjusting, spread),
         ];
         let (_, pieces, records) = build_records(&hulls, DVec2::ZERO);
 
         let fitted = half * (std::f64::consts::PI / 3.0).sin();
-        let margin = (draw - 1.0) * half;
+        let margin = (spread - 1.0) * half;
         for radius in edge_radii(&records[0], &pieces) {
             assert!(
                 (radius as f64 - fitted).abs() < 1e-4,
-                "plain draw: {radius}"
+                "plain spread: {radius}"
             );
         }
         for radius in edge_radii(&records[1], &pieces) {
             assert!(
                 (radius as f64 - (fitted + margin)).abs() < 1e-4,
-                "margin draw: {radius}"
+                "margin spread: {radius}"
             );
         }
     }
@@ -1065,8 +1085,8 @@ mod tests {
     #[test]
     fn the_mixed_shape_inks_one_connected_body_inside_its_ring() {
         let (_, ring) = fits_rings().into_iter().next().unwrap();
-        let hull = hull_with(ring.clone(), FITS_TRACE, FITS_HALF);
-        let fit = StrokeFit::Adjusting;
+        let hull = hull_with(ring.clone(), FITS_HALF);
+        let fit = HullFit::Adjusting;
         let (covered, runs, worst) = ink_survey(&hull, fit, FITS_DRAW);
 
         assert!(covered > 200, "only {covered} cells inked");
@@ -1078,7 +1098,7 @@ mod tests {
     fn the_lobes_tail_tapers_with_its_fit_instead_of_sticking_out() {
         // The tail's point slides down the lobe and strokes at what fits
         // there — the lobe's half angle is asin(60/250), so the tip fits
-        // trace * sin(that) = 2.4, a quarter of the pen the body carries.
+        // trace * sin(that) = 2.4, a quarter of the brush the body carries.
         // Guards against a full-width tail sausage.
         let ring = lobe_ring(60.0, 250.0, 6);
         let path = trace_path(&ring, FITS_TRACE);
@@ -1090,14 +1110,14 @@ mod tests {
         let want_fit = FITS_TRACE * (60.0f64 / 250.0).asin().sin();
         assert!((tip.fitted - want_fit).abs() < 1e-9, "{tip:?}");
 
-        let fit = StrokeFit::Adjusting;
-        let hull = hull_with(ring.clone(), FITS_TRACE, FITS_HALF);
+        let fit = HullFit::Adjusting;
+        let hull = hull_with(ring.clone(), FITS_HALF);
         let (points, pieces, records) =
             build_records(&[dialled(&hull, fit, FITS_DRAW)], DVec2::ZERO);
         let record = records[0];
 
         // The ink stops short of the ring's own point, by the trace it slid
-        // back less the pen it strokes there.
+        // back less the brush it strokes there.
         let short = FITS_TRACE - want_fit;
         let depth_at_tip = hull_depth(DVec2::new(0.0, 250.0), &record, &pieces, &points);
         assert!(
@@ -1106,7 +1126,7 @@ mod tests {
             -depth_at_tip
         );
 
-        // Nothing on the tail strokes near the body's own pen: no stick.
+        // Nothing on the tail strokes near the body's own brush: no stick.
         let tail_max = pieces
             .iter()
             .filter(|p| p.kind == PIECE_CAPSULE)
@@ -1128,9 +1148,9 @@ mod tests {
     #[test]
     fn the_hexagon_inks_a_clean_rounded_inset_of_itself() {
         // Nothing pinches: every point takes the full trace and fits
-        // trace * sin(60deg), under the pen's own radius, so the adjusting
-        // pen strokes each at exactly what fits — the flats land on the ring
-        // and the corners round off inside it.
+        // trace * sin(60deg), under the brush's own radius, so the adjusting
+        // brush strokes each at exactly what fits — the flats land on the
+        // ring and the corners round off inside it.
         let ring = regular_ring(6, 80.0);
         let path = trace_path(&ring, FITS_TRACE);
         let want_fit = FITS_TRACE * (std::f64::consts::PI / 3.0).sin();
@@ -1138,8 +1158,8 @@ mod tests {
             assert!((point.fitted - want_fit).abs() < 1e-9, "{point:?}");
         }
 
-        let fit = StrokeFit::Adjusting;
-        let hull = hull_with(ring.clone(), FITS_TRACE, FITS_HALF);
+        let fit = HullFit::Adjusting;
+        let hull = hull_with(ring.clone(), FITS_HALF);
         let (points, pieces, records) =
             build_records(&[dialled(&hull, fit, FITS_DRAW)], DVec2::ZERO);
         let record = records[0];
@@ -1167,11 +1187,11 @@ mod tests {
 
     #[test]
     fn the_sliver_still_draws_something() {
-        // A shape the pen barely fits anywhere: whatever it strokes, the
+        // A shape the brush barely fits anywhere: whatever it strokes, the
         // hull is never empty.
         let ring = kite_ring(8.0, 100.0, 15.0);
-        let fit = StrokeFit::Adjusting;
-        let hull = hull_with(ring.clone(), FITS_TRACE, FITS_HALF);
+        let fit = HullFit::Adjusting;
+        let hull = hull_with(ring.clone(), FITS_HALF);
         let (points, pieces, records) =
             build_records(&[dialled(&hull, fit, FITS_DRAW)], DVec2::ZERO);
         assert!(records[0].piece_count > 0, "the sliver built no pieces");
@@ -1194,15 +1214,15 @@ mod tests {
     }
 
     #[test]
-    fn a_level_consistent_pen_puts_the_hexagons_edges_on_its_ring() {
-        // The consistent fit's own round trip: the pen keeps its radius, so
-        // the ink's straight edges land on the ring give or take the trace's
-        // own corner share (trace * (1 - sin(60deg))) — the overrun this fit
-        // accepts.
+    fn a_level_consistent_brush_puts_the_hexagons_edges_on_its_ring() {
+        // The consistent fit's own round trip: the brush keeps its radius,
+        // so the ink's straight edges land on the ring give or take the
+        // trace's own corner share (trace * (1 - sin(60deg))) — the overrun
+        // this fit accepts.
         let ring = regular_ring(6, 80.0);
-        let hull = hull_with(ring.clone(), FITS_TRACE, FITS_HALF);
+        let hull = hull_with(ring.clone(), FITS_HALF);
         let (points, pieces, records) =
-            build_records(&[dialled(&hull, StrokeFit::Consistent, 1.0)], DVec2::ZERO);
+            build_records(&[dialled(&hull, HullFit::Consistent, 1.0)], DVec2::ZERO);
         let record = records[0];
         let overrun = FITS_TRACE * (1.0 - (std::f64::consts::PI / 3.0).sin());
 
@@ -1223,25 +1243,26 @@ mod tests {
 
     #[test]
     fn inside_fit_ink_never_leaves_the_data_ring() {
-        // Inside alignment (offset by the pen's radius) at the adjusting fit, drawn
-        // at or under 1, on a ring with an inside: the pen is never wider than the
-        // circle that fits where it strokes, and a fitting circle inside a convex
-        // ring cannot poke out of it — so disjoint rings can never grow crossing hulls.
+        // Inside alignment (offset by the brush's radius) at the adjusting
+        // fit, spread at or under 1, on a ring with an inside: the brush is
+        // never wider than the circle that fits where it strokes, and a
+        // fitting circle inside a convex ring cannot poke out of it — so
+        // disjoint rings can never grow crossing hulls.
         let mut rings: Vec<Vec<[f64; 2]>> = fits_rings().into_iter().map(|(_, r)| r).collect();
         rings.extend(sweep_rings());
         rings.push(sliver_ring(12, 12.0, 200.0));
 
         for ring in &rings {
             for &half in &[1.0, 5.0, 10.0, 40.0] {
-                for &draw in &[0.5, 0.95, 1.0] {
-                    // Inside alignment: the offset is the pen's own radius.
-                    let hull = hull_with(ring.clone(), half, half);
-                    let fit = StrokeFit::Adjusting;
-                    let (covered, _, worst) = ink_survey(&hull, fit, draw);
-                    let what = format!("ring {ring:?} pen {half} draw {draw}");
-                    // Below draw 1 the margin is free to eat a pen that
-                    // barely fits; at the plain draw there is always ink.
-                    assert!(covered > 0 || draw < 1.0, "{what}: the hull drew nothing");
+                for &spread in &[0.5, 0.95, 1.0] {
+                    // Inside alignment: the offset is the brush's own radius.
+                    let hull = hull_with(ring.clone(), half);
+                    let fit = HullFit::Adjusting;
+                    let (covered, _, worst) = ink_survey(&hull, fit, spread);
+                    let what = format!("ring {ring:?} brush {half} spread {spread}");
+                    // Below spread 1 the margin is free to eat a brush that
+                    // barely fits; at the plain spread there is always ink.
+                    assert!(covered > 0 || spread < 1.0, "{what}: the hull drew nothing");
                     assert!(worst <= 1e-9, "{what}: ink sits {worst} outside the ring");
                 }
             }
@@ -1252,12 +1273,12 @@ mod tests {
 // Hull fill GPU tests — offscreen coverage sampling against CPU truth
 // computed directly from the pieces. Own headless device (not
 // `Engine::new_offscreen`) so these run the fill pipeline directly, without
-// going through `Engine` at all — `hull_field::offscreen_tests`' pattern.
+// going through `Engine` at all — `hulls::offscreen_tests`' pattern.
 #[cfg(test)]
 mod offscreen_tests {
     use super::*;
-    use crate::render::hull_field::TraceSide;
-    use crate::render::hull_outline::StrokeFit;
+    use crate::render::hull_outline::HullFit;
+    use crate::render::hulls::HullAlign;
 
     async fn test_device() -> (Device, wgpu::Queue) {
         let instance = wgpu::Instance::default();
@@ -1425,20 +1446,20 @@ mod offscreen_tests {
         (data, bytes_per_row)
     }
 
-    /// The sampled scene: a squat hexagon whose pen fits and a thin kite that
-    /// squashes flat, covering a polygon interior with tapering edges and a
-    /// fully collapsed shape. Style 1 and one ring keep every covered texel
-    /// non-zero in B/A — the channel coverage reads (`d` alone quantises to 0 near the boundary).
+    /// The sampled scene: a squat hexagon whose brush fits and a thin kite
+    /// that squashes flat, covering a polygon interior with tapering edges
+    /// and a fully collapsed shape. Style 1 and one ring keep every covered
+    /// texel non-zero in B/A — the channel coverage reads (`d` alone
+    /// quantises to 0 near the boundary).
     fn scene() -> Vec<Hull> {
-        let hull = |ring: Vec<[f64; 2]>, trace_radius, draw_radius| Hull {
+        let hull = |ring: Vec<[f64; 2]>, half| Hull {
             ring,
             rings: 1.0,
             style: 1,
-            trace_radius,
-            trace_side: TraceSide::Inside,
-            draw_radius,
-            fit: StrokeFit::Adjusting,
-            draw: 1.0,
+            brush: half,
+            align: HullAlign::Inside,
+            fit: HullFit::Adjusting,
+            spread: 1.0,
         };
         let hexagon: Vec<[f64; 2]> = (0..6)
             .map(|i| {
@@ -1447,7 +1468,7 @@ mod offscreen_tests {
             })
             .collect();
         let kite = vec![[5.0, -6.0], [8.0, 0.0], [5.0, 7.0], [4.0, 0.0]];
-        vec![hull(hexagon, 1.5, 1.5), hull(kite, 2.0, 2.0)]
+        vec![hull(hexagon, 1.5), hull(kite, 2.0)]
     }
 
     #[test]

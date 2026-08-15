@@ -1,7 +1,7 @@
 //! Hull entry points crossing the FFI boundary.
 
 use map_core::camera::{lng_lat_to_world, world_units_per_metre};
-use map_core::render::{Hull, HullAlign, HullStyleEntry, StrokeFit, TraceSide};
+use map_core::render::{Hull, HullAlign, HullFit, HullStyleEntry};
 
 use crate::MapEngine;
 use crate::error::MapStatus;
@@ -64,7 +64,7 @@ fn is_convex(ring: &[[f64; 2]]) -> bool {
 /// World units per metre at `ring_deg`'s own centroid latitude (plan D1 —
 /// precedent: the old `BAND_DEPTH_M` conversion). `ring_deg` is the hull's
 /// boundary in lng/lat degrees, before world conversion. `map_set_hulls`
-/// applies this to a hull's pen going in.
+/// applies this to a hull's brush going in.
 fn hull_metre_factor(ring_deg: &[[f64; 2]]) -> f64 {
     let centroid_lat: f64 =
         ring_deg.iter().map(|&[_, lat]| lat).sum::<f64>() / ring_deg.len() as f64;
@@ -73,12 +73,12 @@ fn hull_metre_factor(ring_deg: &[[f64; 2]]) -> f64 {
 
 /// One `map_set_hulls` call's per-hull dial arrays, grouped into their own
 /// type so `validate_hulls`'s own parameter list stays short — mirrors the
-/// wire's own `pen_m`/`align`/`draw`/`fit` grouping (see `map_set_hulls`'s
-/// doc comment, the numbering's source of truth).
+/// wire's own `brush_m`/`align`/`spread`/`fit` grouping (see
+/// `map_set_hulls`'s doc comment, the numbering's source of truth).
 struct HullDials<'a> {
-    pens_m: &'a [f32],
+    brushes_m: &'a [f32],
     aligns: &'a [u8],
-    draws: &'a [f32],
+    spreads: &'a [f32],
     fits: &'a [u8],
 }
 
@@ -86,9 +86,9 @@ struct HullDials<'a> {
 /// patina's rules (point_counts/rings/`dials`' arrays/styles same length,
 /// every (lng, lat) pair finite and in range),
 /// plus per-hull: point count in `1..=64` (plan D2), convex ring for K >= 3
-/// (K < 3 has no convexity to check), `rings` finite and >= 0, `pen_m`
-/// finite and >= 0, `pen_m > 0` required when K < 3 (plan D3 — a bare
-/// point/segment has no area without one), `draw` finite and >= 0, `align`
+/// (K < 3 has no convexity to check), `rings` finite and >= 0, `brush_m`
+/// finite and >= 0, `brush_m > 0` required when K < 3 (plan D3 — a bare
+/// point/segment has no area without one), `spread` finite and >= 0, `align`
 /// byte in `0..=2`, `fit` byte in `0..=1` — unknown align/fit bytes reject
 /// loudly, nothing recoverable from one (Dart pins the bytes by
 /// construction, so a mismatch can only mean the `.so` and the Dart package
@@ -102,27 +102,27 @@ fn validate_hulls(
     styles: &[u8],
 ) -> Result<Vec<Hull>, String> {
     let HullDials {
-        pens_m,
+        brushes_m,
         aligns,
-        draws,
+        spreads,
         fits,
     } = dials;
 
     if point_counts.len() != rings.len()
-        || point_counts.len() != pens_m.len()
+        || point_counts.len() != brushes_m.len()
         || point_counts.len() != aligns.len()
-        || point_counts.len() != draws.len()
+        || point_counts.len() != spreads.len()
         || point_counts.len() != fits.len()
         || point_counts.len() != styles.len()
     {
         return Err(format!(
-            "map_set_hulls: point_counts len ({}) != rings len ({}), pens_m len ({}), aligns \
-             len ({}), draws len ({}), fits len ({}), or styles len ({})",
+            "map_set_hulls: point_counts len ({}) != rings len ({}), brushes_m len ({}), aligns \
+             len ({}), spreads len ({}), fits len ({}), or styles len ({})",
             point_counts.len(),
             rings.len(),
-            pens_m.len(),
+            brushes_m.len(),
             aligns.len(),
-            draws.len(),
+            spreads.len(),
             fits.len(),
             styles.len()
         ));
@@ -176,25 +176,25 @@ fn validate_hulls(
         }
     }
 
-    for (i, (&count, (&pen_m, &draw))) in point_counts
+    for (i, (&count, (&brush_m, &spread))) in point_counts
         .iter()
-        .zip(pens_m.iter().zip(draws))
+        .zip(brushes_m.iter().zip(spreads))
         .enumerate()
     {
-        if !pen_m.is_finite() || pen_m < 0.0 {
+        if !brush_m.is_finite() || brush_m < 0.0 {
             return Err(format!(
-                "map_set_hulls: pen_m at hull {i} must be finite and >= 0 (got {pen_m})"
+                "map_set_hulls: brush_m at hull {i} must be finite and >= 0 (got {brush_m})"
             ));
         }
-        if count < 3 && pen_m <= 0.0 {
+        if count < 3 && brush_m <= 0.0 {
             return Err(format!(
-                "map_set_hulls: pen_m at hull {i} must be > 0 (got {pen_m}) — a K < 3 hull \
+                "map_set_hulls: brush_m at hull {i} must be > 0 (got {brush_m}) — a K < 3 hull \
                  (point_count {count}) has no area without one"
             ));
         }
-        if !draw.is_finite() || draw < 0.0 {
+        if !spread.is_finite() || spread < 0.0 {
             return Err(format!(
-                "map_set_hulls: draw at hull {i} must be finite and >= 0 (got {draw})"
+                "map_set_hulls: spread at hull {i} must be finite and >= 0 (got {spread})"
             ));
         }
     }
@@ -236,25 +236,23 @@ fn validate_hulls(
             _ => unreachable!("align already validated to be 0..=2"),
         };
         let fit = match fits[i] {
-            0 => StrokeFit::Adjusting,
-            1 => StrokeFit::Consistent,
+            0 => HullFit::Adjusting,
+            1 => HullFit::Consistent,
             _ => unreachable!("fit already validated to be 0 or 1"),
         };
         let world_ring = ring
             .into_iter()
             .map(|[lng, lat]| lng_lat_to_world(lng, lat).to_array())
             .collect();
-        let mut hull = Hull {
+        let hull = Hull {
             ring: world_ring,
             rings: rings[i],
             style: styles[i],
-            trace_radius: 0.0,
-            trace_side: TraceSide::Inside,
-            draw_radius: 0.0,
+            brush: brushes_m[i] as f64 * factor,
+            align,
             fit,
-            draw: draws[i] as f64,
+            spread: spreads[i] as f64,
         };
-        hull.set_pen_align(pens_m[i] as f64 * factor, align);
         hulls.push(hull);
         offset += n;
     }
@@ -269,21 +267,20 @@ fn validate_hulls(
 /// (`>= 0`, finite).
 ///
 /// The four dials, one value per hull:
-/// - `pens_m` — the brush WIDTH in METRES (its radius is half this),
-///   finite, `>= 0`, `> 0` required when `K < 3` (a bare point/segment has
-///   no area without one); converted to world units at the hull's own
-///   centroid latitude before `map-core` derives `draw_radius`/
-///   `trace_radius`/`trace_side` from it (see `Hull::set_pen_align`).
+/// - `brushes_m` — the brush RADIUS in METRES, finite, `>= 0`, `> 0`
+///   required when `K < 3` (a bare point/segment has no area without one);
+///   converted to world units at the hull's own centroid latitude before
+///   crossing into `map-core`'s `Hull::brush`.
 /// - `aligns` — where the line runs against the ring: 0 inside (ink's outer
-///   edge on the ring), 1 centre (pen straddles the ring), 2 outside (ink's
-///   inner edge on the ring). Anything else rejects the call — an unknown
-///   byte can only mean the `.so` and the Dart package are out of sync, and
-///   nothing sensible is recoverable from it.
-/// - `draws` — multiplier on the pen, finite, `>= 0`. Excess over 1.0 rides
-///   as a flat margin; under 1.0 eats in uniformly.
-/// - `fits` — 0 adjusting (pen shrinks to what fits, corners inscribed), 1
-///   consistent (pen keeps its own size everywhere). Anything else rejects
-///   the call, same reasoning as `aligns`.
+///   edge on the ring), 1 centre (brush straddles the ring), 2 outside
+///   (ink's inner edge on the ring). Anything else rejects the call — an
+///   unknown byte can only mean the `.so` and the Dart package are out of
+///   sync, and nothing sensible is recoverable from it.
+/// - `spreads` — multiplier on the brush, finite, `>= 0`. Excess over 1.0
+///   rides as a flat margin; under 1.0 eats in uniformly.
+/// - `fits` — 0 adjusting (brush shrinks to what fits, corners inscribed), 1
+///   consistent (brush keeps its own size everywhere). Anything else
+///   rejects the call, same reasoning as `aligns`.
 ///
 /// `styles` is each hull's style-table index, unvalidated. `hull_count == 0`
 /// clears the field (any/null array pointers accepted in that case). Takes
@@ -294,7 +291,7 @@ fn validate_hulls(
 /// not yet passed to `map_destroy`. If `hull_count > 0`: `boundaries` must
 /// be non-null and readable for `boundaries_len` contiguous f64s;
 /// `point_counts` must be non-null and readable for `hull_count` contiguous
-/// u32s; `rings`/`pens_m`/`draws` must be non-null and readable for
+/// u32s; `rings`/`brushes_m`/`spreads` must be non-null and readable for
 /// `hull_count` contiguous f32s; `aligns`/`fits`/`styles` must be non-null
 /// and readable for `hull_count` contiguous u8s.
 #[unsafe(no_mangle)]
@@ -304,9 +301,9 @@ pub unsafe extern "C" fn map_set_hulls(
     boundaries_len: usize,
     point_counts: *const u32,
     rings: *const f32,
-    pens_m: *const f32,
+    brushes_m: *const f32,
     aligns: *const u8,
-    draws: *const f32,
+    spreads: *const f32,
     fits: *const u8,
     styles: *const u8,
     hull_count: usize,
@@ -324,9 +321,9 @@ pub unsafe extern "C" fn map_set_hulls(
         if boundaries.is_null()
             || point_counts.is_null()
             || rings.is_null()
-            || pens_m.is_null()
+            || brushes_m.is_null()
             || aligns.is_null()
-            || draws.is_null()
+            || spreads.is_null()
             || fits.is_null()
             || styles.is_null()
         {
@@ -338,16 +335,16 @@ pub unsafe extern "C" fn map_set_hulls(
         let boundaries = unsafe { std::slice::from_raw_parts(boundaries, boundaries_len) };
         let point_counts = unsafe { std::slice::from_raw_parts(point_counts, hull_count) };
         let rings = unsafe { std::slice::from_raw_parts(rings, hull_count) };
-        let pens_m = unsafe { std::slice::from_raw_parts(pens_m, hull_count) };
+        let brushes_m = unsafe { std::slice::from_raw_parts(brushes_m, hull_count) };
         let aligns = unsafe { std::slice::from_raw_parts(aligns, hull_count) };
-        let draws = unsafe { std::slice::from_raw_parts(draws, hull_count) };
+        let spreads = unsafe { std::slice::from_raw_parts(spreads, hull_count) };
         let fits = unsafe { std::slice::from_raw_parts(fits, hull_count) };
         let styles = unsafe { std::slice::from_raw_parts(styles, hull_count) };
 
         let dials = HullDials {
-            pens_m,
+            brushes_m,
             aligns,
-            draws,
+            spreads,
             fits,
         };
         let hulls = match validate_hulls(boundaries, point_counts, rings, dials, styles) {
@@ -518,9 +515,9 @@ mod tests {
         let boundaries = vec![0.0, 0.0, 0.001, 0.0, 0.001, 0.001, 0.0, 0.001];
         let point_counts = [4u32];
         let rings = [1.0f32];
-        let pens_m = [20.0f32];
+        let brushes_m = [20.0f32];
         let aligns = [0u8];
-        let draws = [1.0f32];
+        let spreads = [1.0f32];
         let fits = [0u8];
         let styles = [0u8];
 
@@ -531,9 +528,9 @@ mod tests {
                 boundaries.len(),
                 point_counts.as_ptr(),
                 rings.as_ptr(),
-                pens_m.as_ptr(),
+                brushes_m.as_ptr(),
                 aligns.as_ptr(),
-                draws.as_ptr(),
+                spreads.as_ptr(),
                 fits.as_ptr(),
                 styles.as_ptr(),
                 point_counts.len(),
@@ -559,9 +556,9 @@ mod tests {
     /// validation test that doesn't care about the dials themselves uses.
     fn plain_dials() -> HullDials<'static> {
         HullDials {
-            pens_m: &[1.0],
+            brushes_m: &[1.0],
             aligns: &[0],
-            draws: &[1.0],
+            spreads: &[1.0],
             fits: &[0],
         }
     }
@@ -569,16 +566,16 @@ mod tests {
     #[test]
     fn validate_hulls_length_mismatch_is_rejected() {
         let dials = HullDials {
-            pens_m: &[1.0],
+            brushes_m: &[1.0],
             aligns: &[0],
-            draws: &[1.0],
+            spreads: &[1.0],
             fits: &[0],
         };
         let err = validate_hulls(&[], &[3, 3], &[1.0], dials, &[0, 0]).unwrap_err();
         assert_eq!(
             err,
-            "map_set_hulls: point_counts len (2) != rings len (1), pens_m len (1), aligns len \
-             (1), draws len (1), fits len (1), or styles len (2)"
+            "map_set_hulls: point_counts len (2) != rings len (1), brushes_m len (1), aligns \
+             len (1), spreads len (1), fits len (1), or styles len (2)"
         );
     }
 
@@ -643,120 +640,116 @@ mod tests {
     }
 
     #[test]
-    fn validate_hulls_negative_pen_is_rejected() {
+    fn validate_hulls_negative_brush_is_rejected() {
         let boundaries = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0];
         let dials = HullDials {
-            pens_m: &[-2.0],
+            brushes_m: &[-2.0],
             ..plain_dials()
         };
         let err = validate_hulls(&boundaries, &[3], &[1.0], dials, &[0]).unwrap_err();
         assert_eq!(
             err,
-            "map_set_hulls: pen_m at hull 0 must be finite and >= 0 (got -2)"
+            "map_set_hulls: brush_m at hull 0 must be finite and >= 0 (got -2)"
         );
     }
 
     #[test]
-    fn validate_hulls_nan_pen_is_rejected() {
+    fn validate_hulls_nan_brush_is_rejected() {
         let boundaries = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0];
         let dials = HullDials {
-            pens_m: &[f32::NAN],
+            brushes_m: &[f32::NAN],
             ..plain_dials()
         };
         let err = validate_hulls(&boundaries, &[3], &[1.0], dials, &[0]).unwrap_err();
         assert_eq!(
             err,
-            "map_set_hulls: pen_m at hull 0 must be finite and >= 0 (got NaN)"
+            "map_set_hulls: brush_m at hull 0 must be finite and >= 0 (got NaN)"
         );
     }
 
     #[test]
-    fn validate_hulls_negative_draw_is_rejected() {
+    fn validate_hulls_negative_spread_is_rejected() {
         let boundaries = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0];
         let dials = HullDials {
-            draws: &[-2.0],
+            spreads: &[-2.0],
             ..plain_dials()
         };
         let err = validate_hulls(&boundaries, &[3], &[1.0], dials, &[0]).unwrap_err();
         assert_eq!(
             err,
-            "map_set_hulls: draw at hull 0 must be finite and >= 0 (got -2)"
+            "map_set_hulls: spread at hull 0 must be finite and >= 0 (got -2)"
         );
     }
 
     #[test]
-    fn validate_hulls_nan_draw_is_rejected() {
+    fn validate_hulls_nan_spread_is_rejected() {
         let boundaries = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0];
         let dials = HullDials {
-            draws: &[f32::NAN],
+            spreads: &[f32::NAN],
             ..plain_dials()
         };
         let err = validate_hulls(&boundaries, &[3], &[1.0], dials, &[0]).unwrap_err();
         assert_eq!(
             err,
-            "map_set_hulls: draw at hull 0 must be finite and >= 0 (got NaN)"
+            "map_set_hulls: spread at hull 0 must be finite and >= 0 (got NaN)"
         );
     }
 
     #[test]
-    fn validate_hulls_zero_pen_on_a_circle_is_rejected() {
+    fn validate_hulls_zero_brush_on_a_circle_is_rejected() {
         let boundaries = vec![0.0, 0.0];
         let dials = HullDials {
-            pens_m: &[0.0],
+            brushes_m: &[0.0],
             ..plain_dials()
         };
         let err = validate_hulls(&boundaries, &[1], &[1.0], dials, &[0]).unwrap_err();
         assert_eq!(
             err,
-            "map_set_hulls: pen_m at hull 0 must be > 0 (got 0) — a K < 3 hull (point_count 1) \
-             has no area without one"
+            "map_set_hulls: brush_m at hull 0 must be > 0 (got 0) — a K < 3 hull (point_count \
+             1) has no area without one"
         );
     }
 
     #[test]
-    fn validate_hulls_zero_pen_on_a_capsule_is_rejected() {
+    fn validate_hulls_zero_brush_on_a_capsule_is_rejected() {
         let boundaries = vec![0.0, 0.0, 1.0, 0.0];
         let dials = HullDials {
-            pens_m: &[0.0],
+            brushes_m: &[0.0],
             ..plain_dials()
         };
         let err = validate_hulls(&boundaries, &[2], &[1.0], dials, &[0]).unwrap_err();
         assert_eq!(
             err,
-            "map_set_hulls: pen_m at hull 0 must be > 0 (got 0) — a K < 3 hull (point_count 2) \
-             has no area without one"
+            "map_set_hulls: brush_m at hull 0 must be > 0 (got 0) — a K < 3 hull (point_count \
+             2) has no area without one"
         );
     }
 
     #[test]
     fn validate_hulls_align_is_ignored_by_a_circles_area_requirement() {
-        // K < 3 rejects a zero pen regardless of align — a bare skeleton has
-        // no area under any of the three.
+        // K < 3 rejects a zero brush regardless of align — a bare skeleton
+        // has no area under any of the three.
         let boundaries = vec![0.0, 0.0];
-        let expected_draw_radius = 0.5 * hull_metre_factor(&[[0.0, 0.0]]); // pen_m 1.0
+        let expected_brush = hull_metre_factor(&[[0.0, 0.0]]); // brush_m 1.0
         for byte in [0u8, 1, 2] {
             let dials = HullDials {
                 aligns: &[byte],
                 ..plain_dials()
             };
             let hulls = validate_hulls(&boundaries, &[1], &[1.0], dials, &[0]).unwrap();
-            assert_eq!(
-                hulls[0].draw_radius, expected_draw_radius,
-                "align byte {byte}"
-            );
+            assert_eq!(hulls[0].brush, expected_brush, "align byte {byte}");
         }
     }
 
     #[test]
-    fn validate_hulls_zero_pen_on_a_polygon_is_accepted() {
+    fn validate_hulls_zero_brush_on_a_polygon_is_accepted() {
         let boundaries = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0];
         let dials = HullDials {
-            pens_m: &[0.0],
+            brushes_m: &[0.0],
             ..plain_dials()
         };
         let hulls = validate_hulls(&boundaries, &[3], &[1.0], dials, &[0]).unwrap();
-        assert_eq!(hulls[0].draw_radius, 0.0);
-        assert_eq!(hulls[0].trace_radius, 0.0);
+        assert_eq!(hulls[0].brush, 0.0);
     }
 
     #[test]
@@ -775,24 +768,20 @@ mod tests {
     }
 
     #[test]
-    fn validate_hulls_align_bytes_map_to_the_documented_field_triples() {
-        let ring = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]];
+    fn validate_hulls_align_bytes_map_to_the_documented_variants() {
         let boundaries = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0];
-        let draw_radius = 0.5 * hull_metre_factor(&ring); // pen_m 1.0
         let expected = [
-            (0u8, draw_radius, TraceSide::Inside), // inside
-            (1, 0.0, TraceSide::Inside),           // centre
-            (2, draw_radius, TraceSide::Outside),  // outside
+            (0u8, HullAlign::Inside),
+            (1, HullAlign::Centre),
+            (2, HullAlign::Outside),
         ];
-        for (byte, trace_radius, trace_side) in expected {
+        for (byte, align) in expected {
             let dials = HullDials {
                 aligns: &[byte],
                 ..plain_dials()
             };
             let hulls = validate_hulls(&boundaries, &[3], &[1.0], dials, &[0]).unwrap();
-            assert_eq!(hulls[0].draw_radius, draw_radius, "byte {byte}");
-            assert_eq!(hulls[0].trace_radius, trace_radius, "byte {byte}");
-            assert_eq!(hulls[0].trace_side, trace_side, "byte {byte}");
+            assert_eq!(hulls[0].align, align, "byte {byte}");
         }
     }
 
@@ -813,7 +802,7 @@ mod tests {
     #[test]
     fn validate_hulls_fit_bytes_map_to_adjusting_and_consistent() {
         let boundaries = vec![0.0, 0.0, 1.0, 0.0, 1.0, 1.0];
-        for (byte, expected) in [(0u8, StrokeFit::Adjusting), (1, StrokeFit::Consistent)] {
+        for (byte, expected) in [(0u8, HullFit::Adjusting), (1, HullFit::Consistent)] {
             let dials = HullDials {
                 fits: &[byte],
                 ..plain_dials()
@@ -853,32 +842,31 @@ mod tests {
         assert_eq!(hulls[0].rings, 2.5);
         assert_eq!(hulls[0].style, 7);
         assert_eq!(hulls[0].ring.len(), 4);
-        assert_eq!(hulls[0].trace_side, TraceSide::Inside);
-        assert_eq!(hulls[0].fit, StrokeFit::Adjusting);
-        assert_eq!(hulls[0].draw, 1.0);
+        assert_eq!(hulls[0].align, HullAlign::Inside);
+        assert_eq!(hulls[0].fit, HullFit::Adjusting);
+        assert_eq!(hulls[0].spread, 1.0);
         let expected_origin = lng_lat_to_world(0.0, 0.0).to_array();
         assert_eq!(hulls[0].ring[0], expected_origin);
     }
 
     #[test]
-    fn validate_hulls_converts_pen_metres_to_world_units_at_the_centroid_latitude() {
+    fn validate_hulls_converts_brush_metres_to_world_units_at_the_centroid_latitude() {
         // A tiny ring near the equator: world_units_per_metre(0) is a known
         // constant, so the expected world radius is checkable exactly.
         let boundaries = vec![0.0, 0.0, 0.001, 0.0, 0.001, 0.001, 0.0, 0.001];
         let dials = HullDials {
-            pens_m: &[100.0],
+            brushes_m: &[100.0],
             ..plain_dials()
         };
         let hulls = validate_hulls(&boundaries, &[4], &[1.0], dials, &[0]).unwrap();
         let factor = world_units_per_metre(0.0005); // centroid lat
-        let expected_draw_radius = 0.5 * 100.0 * factor;
+        let expected_brush = 100.0 * factor;
         assert!(
-            (hulls[0].draw_radius - expected_draw_radius).abs() < 1e-12,
+            (hulls[0].brush - expected_brush).abs() < 1e-12,
             "got {} want {}",
-            hulls[0].draw_radius,
-            expected_draw_radius
+            hulls[0].brush,
+            expected_brush
         );
-        assert_eq!(hulls[0].trace_radius, hulls[0].draw_radius, "inside align");
     }
 
     #[test]
@@ -887,9 +875,9 @@ mod tests {
         // this, but the pure function agrees independently: empty in,
         // empty (not rejected) out.
         let dials = HullDials {
-            pens_m: &[],
+            brushes_m: &[],
             aligns: &[],
-            draws: &[],
+            spreads: &[],
             fits: &[],
         };
         let hulls = validate_hulls(&[], &[], &[], dials, &[]).unwrap();

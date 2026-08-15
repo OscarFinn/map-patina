@@ -10,7 +10,7 @@ import 'package:map_patina/map_patina.dart';
 
 Float64List _ring(List<double> flatLngLat) => Float64List.fromList(flatLngLat);
 
-// A plain 3-point convex triangle -- K >= 3, so penM's "> 0" rule doesn't
+// A plain 3-point convex triangle -- K >= 3, so brushM's "> 0" rule doesn't
 // bind and every other assert can be exercised in isolation.
 final _triangle = _ring([0, 0, 1, 0, 0, 1]);
 
@@ -31,11 +31,11 @@ void main() {
   });
 
   group('Hull', () {
-    test('defaults: no pen, inside, plain draw, adjusting fit', () {
+    test('defaults: no brush, inside, plain spread, adjusting fit', () {
       final hull = Hull(ring: _triangle, rings: 1.0, style: 0);
-      expect(hull.penM, 0.0);
+      expect(hull.brushM, 0.0);
       expect(hull.align, HullAlign.inside);
-      expect(hull.draw, 1.0);
+      expect(hull.spread, 1.0);
       expect(hull.fit, HullFit.adjusting);
     });
 
@@ -44,27 +44,27 @@ void main() {
         ring: _triangle,
         rings: 2.5,
         style: 7,
-        penM: 3.0,
+        brushM: 3.0,
         align: HullAlign.outside,
-        draw: 1.5,
+        spread: 1.5,
         fit: HullFit.consistent,
       );
-      expect(hull.penM, 3.0);
+      expect(hull.brushM, 3.0);
       expect(hull.align, HullAlign.outside);
-      expect(hull.draw, 1.5);
+      expect(hull.spread, 1.5);
       expect(hull.fit, HullFit.consistent);
     });
 
     test('ring under 1 (lng,lat) pair is rejected', () {
       expect(
-        () => Hull(ring: _ring([0]), rings: 1.0, style: 0, penM: 1.0),
+        () => Hull(ring: _ring([0]), rings: 1.0, style: 0, brushM: 1.0),
         throwsAssertionError,
       );
     });
 
     test('odd-length ring is rejected', () {
       expect(
-        () => Hull(ring: _ring([0, 0, 1]), rings: 1.0, style: 0, penM: 1.0),
+        () => Hull(ring: _ring([0, 0, 1]), rings: 1.0, style: 0, brushM: 1.0),
         throwsAssertionError,
       );
     });
@@ -94,79 +94,83 @@ void main() {
       );
     });
 
-    test('negative penM is rejected', () {
+    test('negative brushM is rejected', () {
       expect(
-        () => Hull(ring: _triangle, rings: 1.0, style: 0, penM: -1.0),
+        () => Hull(ring: _triangle, rings: 1.0, style: 0, brushM: -1.0),
         throwsAssertionError,
       );
     });
 
-    test('non-finite penM is rejected', () {
+    test('non-finite brushM is rejected', () {
       expect(
-        () =>
-            Hull(ring: _triangle, rings: 1.0, style: 0, penM: double.infinity),
+        () => Hull(
+          ring: _triangle,
+          rings: 1.0,
+          style: 0,
+          brushM: double.infinity,
+        ),
         throwsAssertionError,
       );
     });
 
-    test('negative draw is rejected', () {
+    test('negative spread is rejected', () {
       expect(
-        () => Hull(ring: _triangle, rings: 1.0, style: 0, draw: -1.0),
+        () => Hull(ring: _triangle, rings: 1.0, style: 0, spread: -1.0),
         throwsAssertionError,
       );
     });
 
-    test('non-finite draw is rejected', () {
+    test('non-finite spread is rejected', () {
       expect(
-        () => Hull(ring: _triangle, rings: 1.0, style: 0, draw: double.nan),
+        () => Hull(ring: _triangle, rings: 1.0, style: 0, spread: double.nan),
         throwsAssertionError,
       );
     });
 
-    test('zero penM on a K < 3 ring is rejected (circle skeleton)', () {
+    test('zero brushM on a K < 3 ring is rejected (circle skeleton)', () {
       expect(
         () => Hull(ring: _ring([0, 0]), rings: 1.0, style: 0),
         throwsAssertionError,
       );
     });
 
-    test('zero penM on a K < 3 ring is rejected (capsule skeleton)', () {
+    test('zero brushM on a K < 3 ring is rejected (capsule skeleton)', () {
       expect(
         () => Hull(ring: _ring([0, 0, 1, 0]), rings: 1.0, style: 0),
         throwsAssertionError,
       );
     });
 
-    test('zero penM on a K >= 3 ring is accepted', () {
+    test('zero brushM on a K >= 3 ring is accepted', () {
       final hull = Hull(ring: _triangle, rings: 1.0, style: 0);
-      expect(hull.penM, 0.0);
+      expect(hull.brushM, 0.0);
     });
   });
 
   group('Hull.inside', () {
-    test('pins inside align, defaults draw and fit', () {
+    test('pins inside align, defaults spread and fit', () {
       final hull = Hull.inside(
         ring: _triangle,
         rings: 1.0,
         style: 0,
-        penM: 5.0,
+        brushM: 5.0,
       );
       expect(hull.align, HullAlign.inside);
-      expect(hull.penM, 5.0);
-      expect(hull.draw, 1.0);
+      expect(hull.brushM, 5.0);
+      expect(hull.spread, 1.0);
       expect(hull.fit, HullFit.adjusting);
     });
 
-    test('draw and fit round-trip', () {
+    test('spread and fit round-trip', () {
       final hull = Hull.inside(
         ring: _triangle,
         rings: 1.0,
         style: 0,
-        penM: 5.0,
-        draw: 0.5,
+        brushM: 5.0,
+        spread: 0.5,
         fit: HullFit.consistent,
       );
-      expect(hull.draw, 0.5);
+      expect(hull.spread, 0.5);
       expect(hull.fit, HullFit.consistent);
     });
   });
@@ -177,12 +181,12 @@ void main() {
         ring: _triangle,
         rings: 1.0,
         style: 0,
-        penM: 5.0,
+        brushM: 5.0,
       );
       expect(hull.align, HullAlign.centre);
       expect(hull.fit, HullFit.consistent);
-      expect(hull.penM, 5.0);
-      expect(hull.draw, 1.0);
+      expect(hull.brushM, 5.0);
+      expect(hull.spread, 1.0);
     });
   });
 
@@ -192,20 +196,20 @@ void main() {
         ring: _triangle,
         rings: 1.0,
         style: 0,
-        penM: 5.0,
+        brushM: 5.0,
       );
       expect(hull.align, HullAlign.inside);
       expect(hull.fit, HullFit.adjusting);
-      expect(hull.penM, 5.0);
-      expect(hull.draw, 1.0);
+      expect(hull.brushM, 5.0);
+      expect(hull.spread, 1.0);
     });
   });
 
   group('Hull.circle', () {
-    test('packs a 1-point ring and penM, align/fit at their defaults', () {
+    test('packs a 1-point ring and brushM, align/fit at their defaults', () {
       final hull = Hull.circle(1.0, 2.0, 5.0, rings: 3.0, style: 9);
       expect(hull.ring, Float64List.fromList([1.0, 2.0]));
-      expect(hull.penM, 5.0);
+      expect(hull.brushM, 5.0);
       expect(hull.rings, 3.0);
       expect(hull.style, 9);
       expect(hull.align, HullAlign.inside);

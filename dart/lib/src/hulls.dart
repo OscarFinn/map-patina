@@ -7,7 +7,7 @@ import 'dart:ui' show Color;
 
 /// One hull: a convex boundary ring (flat lng/lat degree pairs, canonical
 /// order, matching the pose boundary convention) plus the four dials
-/// ([penM], [align], [draw], [fit]), a fractional ring count, and a
+/// ([brushM], [align], [spread], [fit]), a fractional ring count, and a
 /// style-table index. Mirrors map-core's `Hull` -- the engine doesn't know
 /// what a hull represents app-side, so neither does this type. `ring`'s
 /// point count (K) selects the primitive: K = 1 a circle (see
@@ -17,19 +17,19 @@ final class Hull {
     required this.ring,
     required this.rings,
     required this.style,
-    this.penM = 0.0,
+    this.brushM = 0.0,
     this.align = HullAlign.inside,
-    this.draw = 1.0,
+    this.spread = 1.0,
     this.fit = HullFit.adjusting,
   }) : assert(ring.length >= 2, 'ring needs at least 1 (lng,lat) pair'),
        assert(ring.length.isEven, 'ring must be flat (lng,lat) pairs'),
        assert(rings >= 0 && rings.isFinite, 'rings must be finite and >= 0'),
        assert(style >= 0 && style <= 255, 'style must be 0-255'),
-       assert(penM >= 0 && penM.isFinite, 'penM must be finite and >= 0'),
-       assert(draw >= 0 && draw.isFinite, 'draw must be finite and >= 0'),
+       assert(brushM >= 0 && brushM.isFinite, 'brushM must be finite and >= 0'),
+       assert(spread >= 0 && spread.isFinite, 'spread must be finite and >= 0'),
        assert(
-         penM > 0 || ring.length >= 6,
-         'penM must be > 0 when ring has fewer than 3 points',
+         brushM > 0 || ring.length >= 6,
+         'brushM must be > 0 when ring has fewer than 3 points',
        );
 
   /// Flat (lng, lat) degree pairs, convex hull boundary ring.
@@ -41,84 +41,83 @@ final class Hull {
   /// 0-255 index into the hull style table (see `setHullStyles`).
   final int style;
 
-  /// Brush WIDTH, ground metres -- the pen's own radius is half this.
-  /// Required > 0 when [ring] has fewer than 3 points (a bare point/segment
-  /// has no area on its own).
-  final double penM;
+  /// Brush RADIUS, ground metres. Required > 0 when [ring] has fewer than 3
+  /// points (a bare point/segment has no area on its own).
+  final double brushM;
 
   /// Where the line runs against [ring] -- see [HullAlign].
   final HullAlign align;
 
-  /// Multiplier on [penM]: excess over 1.0 rides as a flat margin on top of
-  /// the fitted pen; under 1.0 eats in uniformly.
-  final double draw;
+  /// Multiplier on [brushM]: excess over 1.0 rides as a flat margin on top
+  /// of the fitted brush; under 1.0 eats in uniformly.
+  final double spread;
 
-  /// How the pen sizes itself along the line -- see [HullFit].
+  /// How the brush sizes itself along the line -- see [HullFit].
   final HullFit fit;
 
   /// [align] pinned to [HullAlign.inside] -- ink's outer edge on [ring], the
-  /// default look. The daily-use factory when only the pen and (maybe) the
+  /// default look. The daily-use factory when only the brush and (maybe) the
   /// fit need choosing.
   factory Hull.inside({
     required Float64List ring,
     required double rings,
     required int style,
-    required double penM,
-    double draw = 1.0,
+    required double brushM,
+    double spread = 1.0,
     HullFit fit = HullFit.adjusting,
   }) => Hull(
     ring: ring,
     rings: rings,
     style: style,
-    penM: penM,
+    brushM: brushM,
     align: HullAlign.inside,
-    draw: draw,
+    spread: spread,
     fit: fit,
   );
 
-  /// Centre align, consistent fit: the pen straddles [ring] at one size
+  /// Centre align, consistent fit: the brush straddles [ring] at one size
   /// everywhere.
   factory Hull.regular({
     required Float64List ring,
     required double rings,
     required int style,
-    required double penM,
-    double draw = 1.0,
+    required double brushM,
+    double spread = 1.0,
   }) => Hull(
     ring: ring,
     rings: rings,
     style: style,
-    penM: penM,
+    brushM: brushM,
     align: HullAlign.centre,
-    draw: draw,
+    spread: spread,
     fit: HullFit.consistent,
   );
 
-  /// Inside align, adjusting fit: the pen shrinks to what fits at each
+  /// Inside align, adjusting fit: the brush shrinks to what fits at each
   /// point, corners inscribed.
   factory Hull.insideFit({
     required Float64List ring,
     required double rings,
     required int style,
-    required double penM,
-    double draw = 1.0,
+    required double brushM,
+    double spread = 1.0,
   }) => Hull(
     ring: ring,
     rings: rings,
     style: style,
-    penM: penM,
+    brushM: brushM,
     align: HullAlign.inside,
-    draw: draw,
+    spread: spread,
     fit: HullFit.adjusting,
   );
 
-  /// Exact circle: a 1-point ring plus [penM], no tessellation. Align/fit
+  /// Exact circle: a 1-point ring plus [brushM], no tessellation. Align/fit
   /// are meaningless for a circle (no interior to trace or fit against), so
   /// this carries no align/fit params -- both default.
   factory Hull.circle(
     double centreLng,
     double centreLat,
-    double penM, {
+    double brushM, {
     double rings = 0.0,
     int style = 0,
   }) {
@@ -126,7 +125,7 @@ final class Hull {
       ring: Float64List.fromList([centreLng, centreLat]),
       rings: rings,
       style: style,
-      penM: penM,
+      brushM: brushM,
     );
   }
 }
@@ -134,13 +133,13 @@ final class Hull {
 /// Where a hull's line runs against [Hull.ring]. Mirrors `map_set_hulls`'s
 /// align byte (map-ffi/src/hulls.rs) -- that doc comment is the numbering's
 /// source of truth; these values are pinned by construction here. The
-/// offset is always the pen's own radius -- there is no separate trace
+/// offset is always the brush's own radius -- there is no separate trace
 /// length on this dial.
 enum HullAlign {
   /// Ink's outer edge on the ring -- the default look.
   inside(0),
 
-  /// The pen straddles the ring.
+  /// The brush straddles the ring.
   centre(1),
 
   /// Ink's inner edge on the ring.
@@ -152,15 +151,16 @@ enum HullAlign {
   final int wire;
 }
 
-/// How a hull's pen sizes itself along its line. Mirrors `map_set_hulls`'s
+/// How a hull's brush sizes itself along its line. Mirrors `map_set_hulls`'s
 /// fit byte (map-ffi/src/hulls.rs) -- that doc comment is the numbering's
 /// source of truth; these values are pinned by construction here.
 enum HullFit {
-  /// The pen shrinks to what fits at each point, never past its own size --
-  /// corners inscribed.
+  /// The brush shrinks to what fits at each point, never past its own size
+  /// -- corners inscribed.
   adjusting(0),
 
-  /// One radius everywhere: the pen's own, thin parts show the full width.
+  /// One radius everywhere: the brush's own, thin parts show the full
+  /// width.
   consistent(1);
 
   const HullFit(this.wire);

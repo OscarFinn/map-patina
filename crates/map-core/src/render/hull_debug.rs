@@ -10,9 +10,9 @@ use wgpu::{
     ShaderModuleDescriptor, ShaderSource, TextureFormat, VertexState,
 };
 
-use super::hull_field::{self, Hull};
-use super::hull_outline::{OutlineElement, OutlineLoop, natural_outline, trace_and_pen};
+use super::hull_outline::{OutlineElement, OutlineLoop, outline, trace_and_brush};
 use super::hull_path::trace_path;
+use super::hulls::{self, Hull};
 
 /// One line-pipeline vertex: anchor-relative position cast to f32 plus this
 /// segment's debug colour, baked in per-vertex rather than a bind group.
@@ -93,11 +93,11 @@ pub(super) fn build_pipeline(device: &Device, color_format: TextureFormat) -> Re
 }
 
 /// Debug vertices for `hulls`: one line set per hull (data ring, moved
-/// polygon, natural outline), anchor-relative to `hull_field::centroid` so
+/// polygon, natural outline), anchor-relative to `hulls::centroid` so
 /// this pass lines up with the real hull pass — the CPU half of
 /// `build_lines`, split out so it's testable without a device.
 fn debug_vertices(hulls: &[Hull]) -> (DVec2, Vec<DebugVertex>) {
-    let anchor = hull_field::centroid(hulls);
+    let anchor = hulls::centroid(hulls);
 
     let mut vertices: Vec<DebugVertex> = Vec::new();
     for hull in hulls {
@@ -105,13 +105,13 @@ fn debug_vertices(hulls: &[Hull]) -> (DVec2, Vec<DebugVertex>) {
 
         // The moved polygon and the stroke around it come off one path, so
         // the white loop always belongs to the orange outline drawn over it.
-        let (trace, pen) = trace_and_pen(hull);
+        let (trace, brush) = trace_and_brush(hull);
         let traced = trace_path(&hull.ring, trace);
         let moved: Vec<[f64; 2]> = traced.iter().map(|p| p.pos).collect();
         push_loop(&mut vertices, &moved, anchor, TRACE_LINE_COLOR);
         push_loop(
             &mut vertices,
-            &flatten(&natural_outline(&traced, pen, hull.fit)),
+            &flatten(&outline(&traced, brush, hull.fit)),
             anchor,
             NATURAL_COLOR,
         );

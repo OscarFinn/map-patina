@@ -18,7 +18,7 @@ use crate::camera::Camera;
 /// Offscreen texture format the strength pass renders into and the tile
 /// shaders sample. Four channels: R = patina strength (this pipeline);
 /// G/B/A = hull edge-distance gradient, ring count, and style index
-/// (`hull_field`'s pipeline, same target, disjoint write mask).
+/// (`hulls`'s pipeline, same target, disjoint write mask).
 pub(super) const STRENGTH_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 
 /// One strength-field cell: a boundary ring (normalized-mercator world
@@ -195,7 +195,7 @@ pub(super) fn create_strength_target(
 }
 
 /// Builds the strength pass's render pipeline: writes strength into R only
-/// (write mask) — G/B/A belong to `hull_field`'s pipeline on the same
+/// (write mask) — G/B/A belong to `hulls`'s pipeline on the same
 /// target. No depth/stencil; replace blend, each cell's texel is this
 /// frame's only write. Immediate block matches the tile pipelines'
 /// (`super::TILE_TRANSFORM_IMMEDIATE_BYTES`).
@@ -257,7 +257,7 @@ mod tests {
 
     #[test]
     fn strength_format_is_four_channel() {
-        // R = patina strength (cells); G/B/A = the hull system (hull_field).
+        // R = patina strength (cells); G/B/A = the hull system (hulls).
         assert_eq!(STRENGTH_FORMAT, TextureFormat::Rgba8Unorm);
     }
 

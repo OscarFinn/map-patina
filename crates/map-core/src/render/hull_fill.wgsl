@@ -8,7 +8,7 @@ var<immediate> transform: mat4x4f;
 const PIECE_POLY: u32 = 0u;
 
 // One point of a moved polygon: anchor-relative position plus the radius the
-// pen strokes it at. Flat scalars, matching `FillPoint`'s `#[repr(C)]`.
+// brush strokes it at. Flat scalars, matching `FillPoint`'s `#[repr(C)]`.
 struct FillPoint {
     x: f32,
     y: f32,

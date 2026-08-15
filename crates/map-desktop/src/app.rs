@@ -17,7 +17,7 @@ use winit::window::{Window, WindowId};
 use map_core::camera::{Camera, Pose, Viewport, world_units_per_metre, world_y_to_lat};
 use map_core::inertia::Inertia;
 use map_core::patina::Theme;
-use map_core::render::{Engine, Hull, HullAlign, StrokeFit};
+use map_core::render::{Engine, Hull, HullAlign, HullFit};
 use map_core::tiles::{DiskTileSource, HttpTileSource};
 
 /// Base window title — `hull_demo::cycle`'s mode suffix appends after this
@@ -170,64 +170,65 @@ fn align_cycled(align: HullAlign, forward: bool) -> HullAlign {
 }
 
 /// Harness-side overrides on the current scene's hull dials, applied to every
-/// hull so a setting can be tuned by eye without a rebuild. `pen_m` is brush
-/// width, `align` which side of the ring the line runs, `draw` multiplies the
-/// pen. `None` keeps `hull_demo`'s value; the fit has no such state, so it's
-/// always written.
+/// hull so a setting can be tuned by eye without a rebuild. `brush_m` is the
+/// brush radius, `align` which side of the ring the line runs, `spread`
+/// multiplies the brush. `None` keeps `hull_demo`'s value; the fit has no
+/// such state, so it's always written.
 #[derive(Clone, Copy)]
 struct HullDials {
-    pen_m: Option<f64>,
+    brush_m: Option<f64>,
     align: Option<HullAlign>,
-    draw: Option<f64>,
+    spread: Option<f64>,
     adjusting: bool,
 }
 
 impl Default for HullDials {
     fn default() -> Self {
         Self {
-            pen_m: None,
+            brush_m: None,
             align: None,
-            draw: None,
+            spread: None,
             adjusting: true,
         }
     }
 }
 
-/// Pen step per key press and the width the first press seeds, ground metres.
-const PEN_STEP_M: f64 = 2.0;
-const PEN_SEED_M: f64 = 20.0;
+/// Brush step per key press and the radius the first press seeds, ground
+/// metres.
+const BRUSH_STEP_M: f64 = 2.0;
+const BRUSH_SEED_M: f64 = 20.0;
 
 /// The alignment the first press of either cycle key seeds.
 const ALIGN_SEED: HullAlign = HullAlign::Inside;
 
-/// Draw step per key press and the multiplier the first press seeds.
-const DRAW_STEP: f64 = 0.05;
-const DRAW_SEED: f64 = 1.0;
+/// Spread step per key press and the multiplier the first press seeds.
+const SPREAD_STEP: f64 = 0.05;
+const SPREAD_SEED: f64 = 1.0;
 
 impl HullDials {
     /// The stroke fit these dials ask for.
-    fn fit(&self) -> StrokeFit {
+    fn fit(&self) -> HullFit {
         if self.adjusting {
-            StrokeFit::Adjusting
+            HullFit::Adjusting
         } else {
-            StrokeFit::Consistent
+            HullFit::Consistent
         }
     }
 
     /// Window title tail: the three dials, then the fit. A dial the scene
     /// still owns reads `scene` rather than a setting.
     fn title_suffix(&self) -> String {
-        let pen = match self.pen_m {
+        let brush = match self.brush_m {
             Some(m) => format!("{m:.0}"),
             None => "scene".to_string(),
         };
         let align = self.align.map_or("scene", align_name);
-        let draw = match self.draw {
-            Some(d) => format!("x{d:.2}"),
+        let spread = match self.spread {
+            Some(s) => format!("x{s:.2}"),
             None => "scene".to_string(),
         };
         let fit = if self.adjusting { "adj" } else { "con" };
-        format!(" — pen:{pen} align:{align} draw:{draw} fit:{fit}")
+        format!(" — brush:{brush} align:{align} spread:{spread} fit:{fit}")
     }
 }
 
@@ -269,9 +270,8 @@ impl App {
     }
 
     /// Re-applies the current scene's hulls with the dial overrides written
-    /// on: pen as draw radius, alignment as trace radius/side, plus fit and
-    /// draw multiplier. Pushes through `set_hulls` so the new fill and debug
-    /// lines rebuild too.
+    /// on: brush radius, alignment, plus fit and spread multiplier. Pushes
+    /// through `set_hulls` so the new fill and debug lines rebuild too.
     fn apply_hull_dials(&mut self) {
         let Some(camera) = &self.camera else { return };
         let world_per_m = world_units_per_metre(world_y_to_lat(camera.pose().centre.y));
@@ -281,19 +281,15 @@ impl App {
             .iter()
             .map(|hull| {
                 let mut hull = hull.clone();
-                if let Some(pen_m) = dials.pen_m {
-                    hull.draw_radius = 0.5 * pen_m * world_per_m;
+                if let Some(brush_m) = dials.brush_m {
+                    hull.brush = brush_m * world_per_m;
                 }
                 if let Some(align) = dials.align {
-                    // Re-derives from the pen's CURRENT radius (`* 2.0`
-                    // round-trips exactly) — a pen press with no align press
-                    // yet must leave trace_radius/trace_side untouched, so
-                    // this only runs when align itself was pressed.
-                    hull.set_pen_align(2.0 * hull.draw_radius, align);
+                    hull.align = align;
                 }
                 hull.fit = dials.fit();
-                if let Some(draw) = dials.draw {
-                    hull.draw = draw;
+                if let Some(spread) = dials.spread {
+                    hull.spread = spread;
                 }
                 hull
             })
@@ -513,14 +509,14 @@ impl ApplicationHandler for App {
                             true
                         }
                         PhysicalKey::Code(KeyCode::Comma) => {
-                            self.hull_dials.pen_m =
-                                stepped(self.hull_dials.pen_m, -PEN_STEP_M, PEN_SEED_M, 0.0);
+                            self.hull_dials.brush_m =
+                                stepped(self.hull_dials.brush_m, -BRUSH_STEP_M, BRUSH_SEED_M, 0.0);
                             dials_changed = true;
                             true
                         }
                         PhysicalKey::Code(KeyCode::Period) => {
-                            self.hull_dials.pen_m =
-                                stepped(self.hull_dials.pen_m, PEN_STEP_M, PEN_SEED_M, 0.0);
+                            self.hull_dials.brush_m =
+                                stepped(self.hull_dials.brush_m, BRUSH_STEP_M, BRUSH_SEED_M, 0.0);
                             dials_changed = true;
                             true
                         }
@@ -543,14 +539,14 @@ impl ApplicationHandler for App {
                             true
                         }
                         PhysicalKey::Code(KeyCode::Semicolon) => {
-                            self.hull_dials.draw =
-                                stepped(self.hull_dials.draw, -DRAW_STEP, DRAW_SEED, 0.0);
+                            self.hull_dials.spread =
+                                stepped(self.hull_dials.spread, -SPREAD_STEP, SPREAD_SEED, 0.0);
                             dials_changed = true;
                             true
                         }
                         PhysicalKey::Code(KeyCode::Quote) => {
-                            self.hull_dials.draw =
-                                stepped(self.hull_dials.draw, DRAW_STEP, DRAW_SEED, 0.0);
+                            self.hull_dials.spread =
+                                stepped(self.hull_dials.spread, SPREAD_STEP, SPREAD_SEED, 0.0);
                             dials_changed = true;
                             true
                         }
@@ -559,17 +555,17 @@ impl ApplicationHandler for App {
                             dials_changed = true;
                             true
                         }
-                        // The mode presets, in the dials' own terms: no pen
+                        // The mode presets, in the dials' own terms: no brush
                         // is the bare ring, and inside alignment at the plain
-                        // draw puts the ink's outer edge on it, either fit.
+                        // spread puts the ink's outer edge on it, either fit.
                         PhysicalKey::Code(KeyCode::Digit1) => {
-                            self.hull_dials.pen_m = Some(0.0);
+                            self.hull_dials.brush_m = Some(0.0);
                             dials_changed = true;
                             true
                         }
                         PhysicalKey::Code(KeyCode::Digit2 | KeyCode::Digit3) => {
                             self.hull_dials.align = Some(HullAlign::Inside);
-                            self.hull_dials.draw = Some(DRAW_SEED);
+                            self.hull_dials.spread = Some(SPREAD_SEED);
                             self.hull_dials.adjusting =
                                 event.physical_key == PhysicalKey::Code(KeyCode::Digit3);
                             dials_changed = true;

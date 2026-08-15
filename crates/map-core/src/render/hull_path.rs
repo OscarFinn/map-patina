@@ -15,7 +15,7 @@ pub(super) struct PathPoint {
     pub fitted: f64,
 }
 
-/// The line a hull's pen strokes: the data ring with every point moved
+/// The line a hull's brush strokes: the data ring with every point moved
 /// inward, in ring order, wound counter-clockwise.
 pub(super) type TracePath = Vec<PathPoint>;
 
@@ -519,7 +519,7 @@ mod tests {
 
     /// The demo's MIXED shape: a long 10-degree kite whose base bulges by
     /// almost nothing, so its top corner is blunt and its two base edges are
-    /// short — the corner a generous pen sinks past its own neighbours.
+    /// short — the corner a generous brush sinks past its own neighbours.
     fn mixed_ring() -> Vec<[f64; 2]> {
         kite_ring(10.0, 150.0, 2.3)
     }

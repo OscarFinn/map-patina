@@ -29,11 +29,11 @@
 
 mod gpu_tile;
 mod hull_debug;
-mod hull_field;
 mod hull_fill;
 mod hull_outline;
 mod hull_path;
 mod hull_ramp;
+mod hulls;
 mod mesh;
 mod strength_field;
 mod tile_cache;
@@ -66,9 +66,9 @@ use gpu_tile::GpuTile;
 use strength_field::PatinaMesh;
 use tile_cache::TileCache;
 
-pub use hull_field::{Hull, HullAlign, TraceSide};
-pub use hull_outline::StrokeFit;
+pub use hull_outline::HullFit;
 pub use hull_ramp::HullStyleEntry;
+pub use hulls::{Hull, HullAlign};
 pub use strength_field::PatinaCell;
 pub use tile_cache::Activity;
 
@@ -344,7 +344,7 @@ pub struct Engine {
     /// Hull style table, indexed by `Hull::style` — the CPU-side source
     /// `write_hull_ramp_texture` bakes (`hull_ramp::bake_ramp`) and uploads
     /// to `hull_styles_texture`, which the tile shaders sample. Defaults to
-    /// `hull_field::DEFAULT_HULL_STYLES`.
+    /// `hulls::DEFAULT_HULL_STYLES`.
     hull_styles: Vec<HullStyleEntry>,
     /// Ramp texture the tile shaders sample: 256(t) x 256(style),
     /// `HULL_STYLES_FORMAT`. Rewritten wholesale by `write_hull_ramp_texture`;
@@ -1096,7 +1096,7 @@ impl Engine {
             hull_debug_pipeline: pipelines.hull_debug_pipeline,
             hull_debug_lines: None,
             hull_debug_enabled: false,
-            hull_styles: hull_field::DEFAULT_HULL_STYLES.to_vec(),
+            hull_styles: hulls::DEFAULT_HULL_STYLES.to_vec(),
             hull_styles_texture: pipelines.hull_styles_texture,
             hull_styles_bind_group: pipelines.hull_styles_bind_group,
 
@@ -1269,7 +1269,7 @@ impl Engine {
     /// trusted as-is, validated before the FFI boundary (or, in the desktop
     /// harness, by the caller).
     pub fn set_hulls(&mut self, hulls: &[Hull]) {
-        let anchor = hull_field::centroid(hulls);
+        let anchor = hulls::centroid(hulls);
         self.hull_anchor = anchor;
         self.hulls = hulls.to_vec();
         self.hull_fill_set =
@@ -1294,13 +1294,13 @@ impl Engine {
 
     /// Replaces the hull style table wholesale, one `HullStyleEntry` per
     /// index (indexed by `Hull::style`). An empty slice resets to the
-    /// built-in default (`hull_field::DEFAULT_HULL_STYLES`) rather than
+    /// built-in default (`hulls::DEFAULT_HULL_STYLES`) rather than
     /// clearing to nothing — unlike `set_hulls`/`set_patina_cells`, an
     /// empty table has no useful meaning. Bakes and rewrites
     /// `hull_styles_texture`, effective next frame.
     pub fn set_hull_styles(&mut self, styles: &[HullStyleEntry]) {
         self.hull_styles = if styles.is_empty() {
-            hull_field::DEFAULT_HULL_STYLES.to_vec()
+            hulls::DEFAULT_HULL_STYLES.to_vec()
         } else {
             styles.to_vec()
         };
@@ -1580,7 +1580,7 @@ impl Engine {
             if let Some((pipeline, bind_group, hull_count)) = hull_pass {
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, Some(bind_group), &[]);
-                let transform = hull_field::hull_transform(camera, self.hull_anchor);
+                let transform = hulls::hull_transform(camera, self.hull_anchor);
                 pass.set_immediates(0, bytemuck::bytes_of(&transform));
                 pass.set_vertex_buffer(0, self.unit_quad_vertex_buffer.slice(..));
                 pass.set_index_buffer(
@@ -1720,7 +1720,7 @@ impl Engine {
                 && let Some((buffer, count)) = &self.hull_debug_lines
             {
                 pass.set_pipeline(&self.hull_debug_pipeline);
-                let transform = hull_field::hull_transform(camera, self.hull_anchor);
+                let transform = hulls::hull_transform(camera, self.hull_anchor);
                 pass.set_immediates(0, bytemuck::bytes_of(&transform));
                 pass.set_vertex_buffer(0, buffer.slice(..));
                 pass.draw(0..*count, 0..1);
@@ -2185,11 +2185,10 @@ mod offscreen_tests {
             ring: vec![[0.0, 0.0], [0.001, 0.0], [0.001, 0.001], [0.0, 0.001]],
             rings: 2.5,
             style: 0,
-            trace_radius: 0.0,
-            trace_side: TraceSide::Inside,
-            draw_radius: 0.0,
-            fit: StrokeFit::Adjusting,
-            draw: 1.0,
+            brush: 0.0,
+            align: HullAlign::Inside,
+            fit: HullFit::Adjusting,
+            spread: 1.0,
         };
         engine.set_hulls(&[hull]);
         assert!(
@@ -2218,11 +2217,10 @@ mod offscreen_tests {
             ring: vec![[0.5, 0.5], [0.501, 0.5], [0.501, 0.501], [0.5, 0.501]],
             rings: 1.0,
             style: 0,
-            trace_radius: 0.0,
-            trace_side: TraceSide::Inside,
-            draw_radius: 0.0,
-            fit: StrokeFit::Adjusting,
-            draw: 1.0,
+            brush: 0.0,
+            align: HullAlign::Inside,
+            fit: HullFit::Adjusting,
+            spread: 1.0,
         }]);
         assert_eq!(engine.render_offscreen(&camera), Some(0));
     }
@@ -2230,14 +2228,14 @@ mod offscreen_tests {
     #[test]
     fn set_hull_styles_empty_resets_to_the_default() {
         let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
-        assert_eq!(engine.hull_styles, hull_field::DEFAULT_HULL_STYLES);
+        assert_eq!(engine.hull_styles, hulls::DEFAULT_HULL_STYLES);
 
         let custom = HullStyleEntry::new([1, 2, 3, 4], [5, 6, 7, 8], 0);
         engine.set_hull_styles(&[custom]);
         assert_eq!(engine.hull_styles, vec![custom]);
 
         engine.set_hull_styles(&[]);
-        assert_eq!(engine.hull_styles, hull_field::DEFAULT_HULL_STYLES);
+        assert_eq!(engine.hull_styles, hulls::DEFAULT_HULL_STYLES);
     }
 
     #[test]

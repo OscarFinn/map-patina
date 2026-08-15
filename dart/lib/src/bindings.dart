@@ -210,9 +210,9 @@ typedef _MapSetHullsNative =
       IntPtr boundariesLen,
       Pointer<Uint32> pointCounts,
       Pointer<Float> rings,
-      Pointer<Float> pensM,
+      Pointer<Float> brushesM,
       Pointer<Uint8> aligns,
-      Pointer<Float> draws,
+      Pointer<Float> spreads,
       Pointer<Uint8> fits,
       Pointer<Uint8> styles,
       IntPtr hullCount,
@@ -224,9 +224,9 @@ typedef _MapSetHullsDart =
       int boundariesLen,
       Pointer<Uint32> pointCounts,
       Pointer<Float> rings,
-      Pointer<Float> pensM,
+      Pointer<Float> brushesM,
       Pointer<Uint8> aligns,
-      Pointer<Float> draws,
+      Pointer<Float> spreads,
       Pointer<Uint8> fits,
       Pointer<Uint8> styles,
       int hullCount,
@@ -708,18 +708,18 @@ class FfiMapBindings implements MapBindings {
     final boundariesBuf = malloc<Double>(totalPoints * 2);
     final pointCountsBuf = malloc<Uint32>(hulls.length);
     final ringsBuf = malloc<Float>(hulls.length);
-    final pensMBuf = malloc<Float>(hulls.length);
+    final brushesMBuf = malloc<Float>(hulls.length);
     final alignsBuf = malloc<Uint8>(hulls.length);
-    final drawsBuf = malloc<Float>(hulls.length);
+    final spreadsBuf = malloc<Float>(hulls.length);
     final fitsBuf = malloc<Uint8>(hulls.length);
     final stylesBuf = malloc<Uint8>(hulls.length);
     try {
       final boundariesView = boundariesBuf.asTypedList(totalPoints * 2);
       final pointCountsView = pointCountsBuf.asTypedList(hulls.length);
       final ringsView = ringsBuf.asTypedList(hulls.length);
-      final pensMView = pensMBuf.asTypedList(hulls.length);
+      final brushesMView = brushesMBuf.asTypedList(hulls.length);
       final alignsView = alignsBuf.asTypedList(hulls.length);
-      final drawsView = drawsBuf.asTypedList(hulls.length);
+      final spreadsView = spreadsBuf.asTypedList(hulls.length);
       final fitsView = fitsBuf.asTypedList(hulls.length);
       final stylesView = stylesBuf.asTypedList(hulls.length);
       var offset = 0;
@@ -730,9 +730,9 @@ class FfiMapBindings implements MapBindings {
         offset += ring.length;
         pointCountsView[i] = ring.length ~/ 2;
         ringsView[i] = hull.rings;
-        pensMView[i] = hull.penM;
+        brushesMView[i] = hull.brushM;
         alignsView[i] = hull.align.wire;
-        drawsView[i] = hull.draw;
+        spreadsView[i] = hull.spread;
         fitsView[i] = hull.fit.wire;
         stylesView[i] = hull.style;
       }
@@ -742,9 +742,9 @@ class FfiMapBindings implements MapBindings {
         totalPoints * 2,
         pointCountsBuf,
         ringsBuf,
-        pensMBuf,
+        brushesMBuf,
         alignsBuf,
-        drawsBuf,
+        spreadsBuf,
         fitsBuf,
         stylesBuf,
         hulls.length,
@@ -753,9 +753,9 @@ class FfiMapBindings implements MapBindings {
       malloc.free(boundariesBuf);
       malloc.free(pointCountsBuf);
       malloc.free(ringsBuf);
-      malloc.free(pensMBuf);
+      malloc.free(brushesMBuf);
       malloc.free(alignsBuf);
-      malloc.free(drawsBuf);
+      malloc.free(spreadsBuf);
       malloc.free(fitsBuf);
       malloc.free(stylesBuf);
     }
