@@ -7,6 +7,11 @@ var<immediate> transform: mat4x4f;
 // Piece kinds, mirroring hull_fill.rs's own constants.
 const PIECE_POLY: u32 = 0u;
 
+// Outline element kinds, mirroring hull_fill.rs's own constants.
+const ELEM_SEG: u32 = 0u;
+
+const TAU: f32 = 6.283185307179586;
+
 // One point of a moved polygon: anchor-relative position plus the radius the
 // brush strokes it at. Flat scalars, matching `FillPoint`'s `#[repr(C)]`.
 struct FillPoint {
@@ -31,13 +36,31 @@ struct FillPiece {
     by: f32,
 }
 
+// One stretch of a hull's assembled outline: `ELEM_SEG` runs straight
+// `a`-`b`; otherwise sweeps `start`-`end` radians (CCW) around centre
+// `ax`/`ay` at `radius` (`bx`/`by` unused). Flat scalars match
+// `FillElement`'s `#[repr(C)]` layout.
+struct FillElement {
+    kind: u32,
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    radius: f32,
+    start: f32,
+    end: f32,
+}
+
 // Per-hull metadata: `piece_offset`/`piece_count` index this hull's run of
-// `pieces`; `bbox_min`/`bbox_max` (anchor-relative, covers every piece's
-// stroke) place the instanced quad; `strip_depth`/`rings_q`/`style` bake
-// the per-hull curve/wire values. Flat scalars match `FillRecord`'s layout.
+// `pieces`; `outline_offset`/`outline_count` its run of `elements`;
+// `bbox_min`/`bbox_max` (anchor-relative, covers every piece's stroke) place
+// the instanced quad; `strip_depth`/`rings_q`/`style` bake the per-hull
+// curve/wire values. Flat scalars match `FillRecord`'s layout.
 struct FillRecord {
     piece_offset: u32,
     piece_count: u32,
+    outline_offset: u32,
+    outline_count: u32,
     strip_depth: f32,
     rings_q: f32,
     style: f32,
@@ -50,6 +73,7 @@ struct FillRecord {
 @group(0) @binding(0) var<storage, read> points: array<FillPoint>;
 @group(0) @binding(1) var<storage, read> pieces: array<FillPiece>;
 @group(0) @binding(2) var<storage, read> records: array<FillRecord>;
+@group(0) @binding(3) var<storage, read> elements: array<FillElement>;
 
 struct VsOut {
     @builtin(position) pos: vec4f,
@@ -85,30 +109,16 @@ fn segment_distance(p: vec2f, a: vec2f, b: vec2f) -> f32 {
     return distance(p, a + ab * t);
 }
 
-// How deep `p` sits inside the moved polygon at `points[offset..offset+count]`
-// — nearest-edge distance plus the stroke radius interpolated to that edge's
-// nearest point; negative outside the run (per-edge capsules own the ink
-// there). Even-odd crossings decide inside, so the run may be non-convex.
-fn poly_depth(p: vec2f, offset: u32, count: u32) -> f32 {
-    var best = 3.4e38;
-    var radius = 0.0;
+// Whether `p` sits inside the moved polygon at `points[offset..offset+count]`
+// — coverage only, even-odd crossings, so the run may be non-convex. The
+// stroked edges around it own the ink outside its own raw boundary.
+fn poly_covered(p: vec2f, offset: u32, count: u32) -> bool {
     var inside = false;
     for (var i: u32 = 0u; i < count; i = i + 1u) {
         let pa = points[offset + i];
         let pb = points[offset + (i + 1u) % count];
         let a = vec2f(pa.x, pa.y);
         let b = vec2f(pb.x, pb.y);
-        let ab = b - a;
-        let len_sq = dot(ab, ab);
-        var t = 0.0;
-        if len_sq > 0.0 {
-            t = clamp(dot(p - a, ab) / len_sq, 0.0, 1.0);
-        }
-        let dist = distance(p, a + ab * t);
-        if dist < best {
-            best = dist;
-            radius = mix(pa.r, pb.r, t);
-        }
         if (a.y > p.y) != (b.y > p.y) {
             let x = a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x);
             if x > p.x {
@@ -116,10 +126,7 @@ fn poly_depth(p: vec2f, offset: u32, count: u32) -> f32 {
             }
         }
     }
-    if inside {
-        return best + radius;
-    }
-    return -best;
+    return inside;
 }
 
 // How deep `p` sits inside the uneven capsule `a`-`b` with end radii
@@ -155,35 +162,69 @@ fn capsule_depth(p: vec2f, a: vec2f, b: vec2f, ra: f32, rb: f32) -> f32 {
     return ra - (reach * lean + abs(perp) * spread);
 }
 
+// Unsigned distance from `p` to the arc `start`-`end` radians (CCW) of
+// `centre`/`radius`: on-ring distance within the sweep, or to the nearer
+// endpoint outside it.
+fn arc_distance(p: vec2f, centre: vec2f, radius: f32, start: f32, end: f32) -> f32 {
+    let from_centre = p - centre;
+    let angle = atan2(from_centre.y, from_centre.x);
+    var rel = (angle - start) % TAU;
+    if rel < 0.0 {
+        rel = rel + TAU;
+    }
+    if rel <= end - start {
+        return abs(length(from_centre) - radius);
+    }
+    let a = centre + vec2f(cos(start), sin(start)) * radius;
+    let b = centre + vec2f(cos(end), sin(end)) * radius;
+    return min(distance(p, a), distance(p, b));
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4f {
     let record = records[in.hull_index];
 
-    // The hull is the union of its pieces, so its depth at `p` is the deepest
-    // any one piece reads there; at or below 0 no piece covers `p` at all.
-    var depth = -3.4e38;
+    // The hull is the union of its pieces, used for coverage only: is `p`
+    // ink at all. Depth comes from the outline below, not from these.
+    var covered = false;
     for (var i: u32 = 0u; i < record.piece_count; i = i + 1u) {
         let piece = pieces[record.piece_offset + i];
-        var piece_depth: f32;
         if piece.kind == PIECE_POLY {
-            piece_depth = poly_depth(in.world_pos, piece.offset, piece.count);
+            covered = poly_covered(in.world_pos, piece.offset, piece.count);
         } else {
-            piece_depth = capsule_depth(
+            covered = capsule_depth(
                 in.world_pos,
                 vec2f(piece.ax, piece.ay),
                 vec2f(piece.bx, piece.by),
                 piece.ra,
                 piece.rb,
-            );
+            ) > 0.0;
         }
-        depth = max(depth, piece_depth);
+        if covered {
+            break;
+        }
     }
-    if depth <= 0.0 {
+    if !covered {
         discard;
+    }
+
+    // Depth is distance to the hull's assembled outline — a true distance
+    // field of the final shape, so it can never disagree with its neighbours
+    // at a piece seam the way per-piece depth did.
+    var dist = 3.4e38;
+    for (var i: u32 = 0u; i < record.outline_count; i = i + 1u) {
+        let element = elements[record.outline_offset + i];
+        var element_dist: f32;
+        if element.kind == ELEM_SEG {
+            element_dist = segment_distance(in.world_pos, vec2f(element.ax, element.ay), vec2f(element.bx, element.by));
+        } else {
+            element_dist = arc_distance(in.world_pos, vec2f(element.ax, element.ay), element.radius, element.start, element.end);
+        }
+        dist = min(dist, element_dist);
     }
 
     // G = depth gradient (0 at boundary -> 1 at strip depth); B = quantised
     // ring count; A = style index. R untouched here (pipeline write mask).
-    let d = clamp(depth / max(record.strip_depth, 1e-9), 0.0, 1.0);
+    let d = clamp(dist / max(record.strip_depth, 1e-9), 0.0, 1.0);
     return vec4f(0.0, d, record.rings_q, record.style);
 }

@@ -1,6 +1,8 @@
 //! Hull fill: each hull's trace path resolved to flat GPU stroke pieces,
 //! plus the pass that fills them per pixel as the deepest piece.
 
+use std::f64::consts::TAU;
+
 use bytemuck::Zeroable;
 use glam::DVec2;
 use wgpu::util::DeviceExt;
@@ -9,7 +11,7 @@ use wgpu::{
     RenderPipeline, RenderPipelineDescriptor, ShaderModuleDescriptor, ShaderSource, VertexState,
 };
 
-use super::hull_outline::{Piece, stroke_pieces, trace_and_brush};
+use super::hull_outline::{OutlineElement, Piece, outline, stroke_pieces, trace_and_brush};
 use super::hull_path::trace_path;
 use super::hulls::{Hull, bake_rings_q};
 use super::strength_field::STRENGTH_FORMAT;
@@ -17,6 +19,10 @@ use super::strength_field::STRENGTH_FORMAT;
 /// Piece kinds, mirroring `hull_fill.wgsl`'s own constants.
 const PIECE_POLY: u32 = 0;
 const PIECE_CAPSULE: u32 = 1;
+
+/// Outline element kinds, mirroring `hull_fill.wgsl`'s own constants.
+const ELEM_SEG: u32 = 0;
+const ELEM_ARC: u32 = 1;
 
 /// One point of a moved polygon as the shader reads it: anchor-relative
 /// position plus the radius the brush strokes it at. Flat scalars, matching
@@ -47,8 +53,26 @@ struct FillPiece {
     by: f32,
 }
 
+/// One stretch of a hull's assembled outline: `ELEM_SEG` runs straight
+/// `a`-`b`; `ELEM_ARC` sweeps `start`-`end` radians (CCW) around `centre` at
+/// `radius` (`ax`/`ay` hold the centre, `bx`/`by` unused). Flat scalars,
+/// matching `hull_fill.wgsl`'s `FillElement` layout.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+struct FillElement {
+    kind: u32,
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    radius: f32,
+    start: f32,
+    end: f32,
+}
+
 /// Per-hull fill record: `piece_offset`/`piece_count` index this hull's run
-/// in the piece buffer; `bbox_min`/`bbox_max` (anchor-relative) place the
+/// in the piece buffer; `outline_offset`/`outline_count` its run in the
+/// outline element buffer; `bbox_min`/`bbox_max` (anchor-relative) place the
 /// instanced quad; `strip_depth`/`rings_q`/`style` bake the curve/wire
 /// values the fragment reads. Flat scalars, same reason as `FillPiece`.
 #[repr(C)]
@@ -56,6 +80,8 @@ struct FillPiece {
 struct FillRecord {
     piece_offset: u32,
     piece_count: u32,
+    outline_offset: u32,
+    outline_count: u32,
     strip_depth: f32,
     rings_q: f32,
     style: f32,
@@ -66,8 +92,8 @@ struct FillRecord {
 }
 
 /// One hull set's GPU-resident fill resources: the flat anchor-relative
-/// point buffer, the piece buffer and one `FillRecord` per hull, bound as
-/// `bind_group_layout` expects.
+/// point buffer, the piece buffer, the outline element buffer and one
+/// `FillRecord` per hull, bound as `bind_group_layout` expects.
 pub(super) struct HullFillSet {
     // Held only so the wgpu resources outlive `bind_group`'s use each frame —
     // never read directly (`render::mod`'s offscreen-target texture/view
@@ -76,6 +102,8 @@ pub(super) struct HullFillSet {
     point_buffer: Buffer,
     #[allow(dead_code)]
     piece_buffer: Buffer,
+    #[allow(dead_code)]
+    element_buffer: Buffer,
     #[allow(dead_code)]
     record_buffer: Buffer,
     pub bind_group: wgpu::BindGroup,
@@ -86,6 +114,7 @@ pub(super) struct HullFillSet {
 /// moved polygon's interior — nearest-edge distance plus the stroke radius
 /// interpolated to that edge's nearest point; negative outside the run.
 /// Even-odd crossings decide inside, so the run may be non-convex.
+#[cfg(test)]
 fn poly_depth(p: DVec2, run: &[FillPoint]) -> f64 {
     let n = run.len();
     let at = |i: usize| DVec2::new(run[i].x as f64, run[i].y as f64);
@@ -123,16 +152,115 @@ fn grow(min: &mut DVec2, max: &mut DVec2, p: DVec2, r: f64) {
     *max = max.max(p + DVec2::splat(r));
 }
 
-/// Pure CPU-side fill build: per-hull trace path, fit-resolved stroke pieces (`hull_outline::stroke_pieces`, shared
-/// with the outline walk), and the flat point/piece/record arrays `build_fill_set` uploads verbatim.
+/// `elements` (world coordinates, from `hull_outline::OutlineLoop`) as
+/// anchor-relative `FillElement`s — one hull's run in the outline buffer.
+fn flatten_outline(elements: &[OutlineElement], anchor: DVec2) -> Vec<FillElement> {
+    elements
+        .iter()
+        .map(|e| match *e {
+            OutlineElement::Seg { a, b } => FillElement {
+                kind: ELEM_SEG,
+                ax: (a[0] - anchor.x) as f32,
+                ay: (a[1] - anchor.y) as f32,
+                bx: (b[0] - anchor.x) as f32,
+                by: (b[1] - anchor.y) as f32,
+                radius: 0.0,
+                start: 0.0,
+                end: 0.0,
+            },
+            OutlineElement::Arc {
+                centre,
+                radius,
+                start,
+                end,
+            } => FillElement {
+                kind: ELEM_ARC,
+                ax: (centre[0] - anchor.x) as f32,
+                ay: (centre[1] - anchor.y) as f32,
+                bx: 0.0,
+                by: 0.0,
+                radius: radius as f32,
+                start: start as f32,
+                end: end as f32,
+            },
+        })
+        .collect()
+}
+
+/// Unsigned distance from `p` to segment `a`-`b`; to `a` for a degenerate one.
+/// CPU mirror of `hull_fill.wgsl`'s `segment_distance`.
+fn segment_distance(p: DVec2, a: DVec2, b: DVec2) -> f64 {
+    let ab = b - a;
+    let len_sq = ab.dot(ab);
+    let t = if len_sq > 0.0 {
+        ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    p.distance(a + ab * t)
+}
+
+/// Unsigned distance from `p` to the arc `start`-`end` radians (CCW) of
+/// `centre`/`radius`: on-ring distance to the sweep, or to the nearer
+/// endpoint outside it.
+fn arc_distance(p: DVec2, centre: DVec2, radius: f64, start: f64, end: f64) -> f64 {
+    let from_centre = p - centre;
+    let angle = from_centre.y.atan2(from_centre.x);
+    if (angle - start).rem_euclid(TAU) <= end - start {
+        (from_centre.length() - radius).abs()
+    } else {
+        let a = centre + DVec2::new(start.cos(), start.sin()) * radius;
+        let b = centre + DVec2::new(end.cos(), end.sin()) * radius;
+        p.distance(a).min(p.distance(b))
+    }
+}
+
+/// Unsigned distance from `p` to one outline element.
+fn element_distance(p: DVec2, element: &FillElement) -> f64 {
+    if element.kind == ELEM_SEG {
+        segment_distance(
+            p,
+            DVec2::new(element.ax as f64, element.ay as f64),
+            DVec2::new(element.bx as f64, element.by as f64),
+        )
+    } else {
+        arc_distance(
+            p,
+            DVec2::new(element.ax as f64, element.ay as f64),
+            element.radius as f64,
+            element.start as f64,
+            element.end as f64,
+        )
+    }
+}
+
+/// Distance from `p` to a hull's assembled outline — the nearest element.
+/// The fill's depth measure: 0 on the outline itself.
+fn outline_distance(p: DVec2, elements: &[FillElement]) -> f64 {
+    elements
+        .iter()
+        .map(|e| element_distance(p, e))
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Pure CPU-side fill build: per-hull trace path, fit-resolved stroke pieces
+/// (`hull_outline::stroke_pieces`) for coverage and the same path's assembled
+/// outline (`hull_outline::outline`) for depth — one `Stroke::build`
+/// resolution feeding both, so they cannot disagree. Returns the flat
+/// point/piece/element/record arrays `build_fill_set` uploads verbatim.
 /// `anchor` matches the hull pass's own so both fills place identically.
-/// Strip depth is the deepest ink the pieces reach — what the fragment's gradient saturates against.
 fn build_records(
     hulls: &[Hull],
     anchor: DVec2,
-) -> (Vec<FillPoint>, Vec<FillPiece>, Vec<FillRecord>) {
+) -> (
+    Vec<FillPoint>,
+    Vec<FillPiece>,
+    Vec<FillElement>,
+    Vec<FillRecord>,
+) {
     let mut points: Vec<FillPoint> = Vec::new();
     let mut pieces: Vec<FillPiece> = Vec::new();
+    let mut elements: Vec<FillElement> = Vec::new();
     let mut records: Vec<FillRecord> = Vec::with_capacity(hulls.len());
     let local = |p: DVec2, r: f64| FillPoint {
         x: (p.x - anchor.x) as f32,
@@ -147,7 +275,6 @@ fn build_records(
         let piece_offset = pieces.len() as u32;
         let mut min = DVec2::splat(f64::INFINITY);
         let mut max = DVec2::splat(f64::NEG_INFINITY);
-        let mut strip_depth = 0.0f64;
 
         for piece in stroke_pieces(&path, brush, hull.fit) {
             match piece {
@@ -157,11 +284,6 @@ fn build_records(
                         points.push(local(p, r));
                         grow(&mut min, &mut max, p, r);
                     }
-                    let run = &points[offset as usize..];
-                    let centre = run.iter().fold(DVec2::ZERO, |acc, q| {
-                        acc + DVec2::new(q.x as f64, q.y as f64)
-                    }) / run.len() as f64;
-                    strip_depth = strip_depth.max(poly_depth(centre, run));
                     pieces.push(FillPiece {
                         kind: PIECE_POLY,
                         offset,
@@ -189,7 +311,6 @@ fn build_records(
                     });
                     grow(&mut min, &mut max, a, ra);
                     grow(&mut min, &mut max, b, rb);
-                    strip_depth = strip_depth.max(ra.max(rb));
                 }
             }
         }
@@ -202,9 +323,36 @@ fn build_records(
         }
         let (bbox_min, bbox_max) = (local(min, 0.0), local(max, 0.0));
 
+        // Same path, brush and fit as the pieces above — the outline can
+        // never disagree with the ink it bounds.
+        let outline_offset = elements.len() as u32;
+        elements.extend(flatten_outline(
+            &outline(&path, brush, hull.fit).elements,
+            anchor,
+        ));
+        let outline_count = elements.len() as u32 - outline_offset;
+        let hull_elements = &elements[outline_offset as usize..elements.len()];
+
+        // Lower bound on the ink's deepest point: outline distance sampled at
+        // the moved polygon's own points and their centroid. Never the true
+        // inradius, so the gradient can saturate a touch early. Samples must
+        // be anchor-relative — the elements already are.
+        let strip_depth = if path.is_empty() {
+            0.0
+        } else {
+            let at = |p: [f64; 2]| DVec2::new(p[0] - anchor.x, p[1] - anchor.y);
+            let sum = path.iter().fold(DVec2::ZERO, |acc, p| acc + at(p.pos));
+            let centroid = sum / path.len() as f64;
+            path.iter()
+                .map(|p| outline_distance(at(p.pos), hull_elements))
+                .fold(outline_distance(centroid, hull_elements), f64::max)
+        };
+
         records.push(FillRecord {
             piece_offset,
             piece_count: pieces.len() as u32 - piece_offset,
+            outline_offset,
+            outline_count,
             strip_depth: strip_depth as f32,
             rings_q: bake_rings_q(hull.rings),
             style: hull.style as f32 / 255.0,
@@ -215,13 +363,14 @@ fn build_records(
         });
     }
 
-    (points, pieces, records)
+    (points, pieces, elements, records)
 }
 
-/// Bind group layout for the fill pass's three storage buffers: point list
-/// and piece list (fragment-only, for the per-piece depth loop) and the
-/// per-hull record list (vertex needs it for bbox placement, fragment for
-/// the rest). All read-only.
+/// Bind group layout for the fill pass's four storage buffers: point list
+/// and piece list (fragment-only, for the per-piece coverage loop), the
+/// outline element list (fragment-only, for the depth loop) and the per-hull
+/// record list (vertex needs it for bbox placement, fragment for the rest).
+/// All read-only.
 pub(super) fn bind_group_layout(device: &Device) -> wgpu::BindGroupLayout {
     let read_only_storage = wgpu::BindingType::Buffer {
         ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -240,6 +389,7 @@ pub(super) fn bind_group_layout(device: &Device) -> wgpu::BindGroupLayout {
             entry(0, wgpu::ShaderStages::FRAGMENT),
             entry(1, wgpu::ShaderStages::FRAGMENT),
             entry(2, wgpu::ShaderStages::VERTEX_FRAGMENT),
+            entry(3, wgpu::ShaderStages::FRAGMENT),
         ],
     })
 }
@@ -256,15 +406,18 @@ pub(super) fn build_fill_set(
     if hulls.is_empty() {
         return None;
     }
-    let (mut points, mut pieces, records) = build_records(hulls, anchor);
-    // A set of nothing but capsules has no polygon points, and a set of empty
-    // rings no pieces — neither can be a zero-sized buffer, so pad with one
-    // element the records never index.
+    let (mut points, mut pieces, mut elements, records) = build_records(hulls, anchor);
+    // A set of nothing but capsules has no polygon points, a set of empty
+    // rings no pieces or outline elements — none can be a zero-sized buffer,
+    // so pad with one element the records never index.
     if points.is_empty() {
         points.push(FillPoint::zeroed());
     }
     if pieces.is_empty() {
         pieces.push(FillPiece::zeroed());
+    }
+    if elements.is_empty() {
+        elements.push(FillElement::zeroed());
     }
 
     let point_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -275,6 +428,11 @@ pub(super) fn build_fill_set(
     let piece_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("Hull Fill Piece Storage Buffer"),
         contents: bytemuck::cast_slice(&pieces),
+        usage: BufferUsages::STORAGE,
+    });
+    let element_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Hull Fill Outline Element Storage Buffer"),
+        contents: bytemuck::cast_slice(&elements),
         usage: BufferUsages::STORAGE,
     });
     let record_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -298,12 +456,17 @@ pub(super) fn build_fill_set(
                 binding: 2,
                 resource: record_buffer.as_entire_binding(),
             },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: element_buffer.as_entire_binding(),
+            },
         ],
     });
 
     Some(HullFillSet {
         point_buffer,
         piece_buffer,
+        element_buffer,
         record_buffer,
         bind_group,
         hull_count: hulls.len() as u32,
@@ -583,7 +746,8 @@ mod tests {
     const STEPS: usize = 96;
     fn ink_survey(hull: &Hull, fit: HullFit, spread: f64) -> (usize, usize, f64) {
         let ring = &hull.ring;
-        let (points, pieces, records) = build_records(&[dialled(hull, fit, spread)], DVec2::ZERO);
+        let (points, pieces, _elements, records) =
+            build_records(&[dialled(hull, fit, spread)], DVec2::ZERO);
         let record = records[0];
         let (min, max) = (
             DVec2::new(record.bbox_min_x as f64, record.bbox_min_y as f64),
@@ -665,17 +829,33 @@ mod tests {
         assert_eq!(std::mem::offset_of!(FillPiece, by), 32);
 
         assert_eq!(
+            size_of::<FillElement>(),
+            32,
+            "kind (4B) + a/b (16B) + radius+start+end (12B)"
+        );
+        assert_eq!(std::mem::offset_of!(FillElement, kind), 0);
+        assert_eq!(std::mem::offset_of!(FillElement, ax), 4);
+        assert_eq!(std::mem::offset_of!(FillElement, ay), 8);
+        assert_eq!(std::mem::offset_of!(FillElement, bx), 12);
+        assert_eq!(std::mem::offset_of!(FillElement, by), 16);
+        assert_eq!(std::mem::offset_of!(FillElement, radius), 20);
+        assert_eq!(std::mem::offset_of!(FillElement, start), 24);
+        assert_eq!(std::mem::offset_of!(FillElement, end), 28);
+
+        assert_eq!(
             size_of::<FillRecord>(),
-            36,
-            "piece_offset+count (8B) + strip_depth+rings_q+style (12B) + bbox (16B)"
+            44,
+            "piece+outline offset/count (16B) + strip_depth+rings_q+style (12B) + bbox (16B)"
         );
         assert_eq!(std::mem::offset_of!(FillRecord, piece_offset), 0);
         assert_eq!(std::mem::offset_of!(FillRecord, piece_count), 4);
-        assert_eq!(std::mem::offset_of!(FillRecord, strip_depth), 8);
-        assert_eq!(std::mem::offset_of!(FillRecord, rings_q), 12);
-        assert_eq!(std::mem::offset_of!(FillRecord, style), 16);
-        assert_eq!(std::mem::offset_of!(FillRecord, bbox_min_x), 20);
-        assert_eq!(std::mem::offset_of!(FillRecord, bbox_max_y), 32);
+        assert_eq!(std::mem::offset_of!(FillRecord, outline_offset), 8);
+        assert_eq!(std::mem::offset_of!(FillRecord, outline_count), 12);
+        assert_eq!(std::mem::offset_of!(FillRecord, strip_depth), 16);
+        assert_eq!(std::mem::offset_of!(FillRecord, rings_q), 20);
+        assert_eq!(std::mem::offset_of!(FillRecord, style), 24);
+        assert_eq!(std::mem::offset_of!(FillRecord, bbox_min_x), 28);
+        assert_eq!(std::mem::offset_of!(FillRecord, bbox_max_y), 40);
     }
 
     #[test]
@@ -687,7 +867,7 @@ mod tests {
         for ring in sweep_rings() {
             for &half in &[2.0, 1.0, 0.5, 6.0] {
                 let hull = hull_with(ring.clone(), half);
-                let (points, pieces, records) =
+                let (points, pieces, _elements, records) =
                     build_records(&[dialled(&hull, HullFit::Consistent, 1.0)], DVec2::ZERO);
                 let what = format!("ring {ring:?} brush {half}");
                 assert!(records[0].piece_count > 0, "{what}: no pieces");
@@ -712,7 +892,8 @@ mod tests {
             for &half in &[1.0, 2.0, 3.0, 7.5] {
                 let fit = HullFit::Adjusting;
                 let hull = hull_with(ring.clone(), half);
-                let (points, pieces, _) = build_records(&[dialled(&hull, fit, 1.0)], DVec2::ZERO);
+                let (points, pieces, _elements, _) =
+                    build_records(&[dialled(&hull, fit, 1.0)], DVec2::ZERO);
                 let path = trace_path(&ring, half);
                 let what = format!("ring {ring:?} brush {half}");
 
@@ -753,7 +934,7 @@ mod tests {
         let path = trace_path(&ring, FITS_TRACE);
         let hull = hull_with(ring, FITS_HALF);
         let fit = HullFit::Adjusting;
-        let (points, _, _) = build_records(&[dialled(&hull, fit, SPREAD)], DVec2::ZERO);
+        let (points, _, _, _) = build_records(&[dialled(&hull, fit, SPREAD)], DVec2::ZERO);
 
         let margin = (SPREAD - 1.0) * FITS_HALF;
         let (mut fat, mut thin) = (0usize, 0usize);
@@ -779,7 +960,7 @@ mod tests {
         // saturating at the centre.
         let ring = square_ring(5.0);
         let bare = hull_with(ring, 0.0);
-        let (points, pieces, records) =
+        let (points, pieces, _elements, records) =
             build_records(&[dialled(&bare, HullFit::Consistent, 1.0)], DVec2::ZERO);
         assert_eq!(pieces.len(), 1, "a brush with no width strokes no capsules");
         assert_eq!(pieces[0].kind, PIECE_POLY);
@@ -806,7 +987,7 @@ mod tests {
                     align: HullAlign::Centre,
                     ..hull_with(ring.clone(), half)
                 };
-                let (points, pieces, records) =
+                let (points, pieces, _elements, records) =
                     build_records(&[dialled(&hull, fit, spread)], DVec2::ZERO);
                 let record = records[0];
                 let what = format!("spread {spread} fit {fit:?}");
@@ -860,7 +1041,8 @@ mod tests {
         ];
 
         for (align, hull, reach) in cases {
-            let (points, pieces, records) = build_records(&[dialled(&hull, fit, 1.0)], DVec2::ZERO);
+            let (points, pieces, _elements, records) =
+                build_records(&[dialled(&hull, fit, 1.0)], DVec2::ZERO);
             let record = records[0];
             for k in 0..6 {
                 let angle = std::f64::consts::TAU * (k as f64 + 0.5) / 6.0;
@@ -884,7 +1066,8 @@ mod tests {
         // either fit.
         for fit in [HullFit::Consistent, HullFit::Adjusting] {
             let hull = hull_with(vec![[2.0, 3.0]], 1.5);
-            let (points, pieces, records) = build_records(&[dialled(&hull, fit, 1.0)], DVec2::ZERO);
+            let (points, pieces, _elements, records) =
+                build_records(&[dialled(&hull, fit, 1.0)], DVec2::ZERO);
             assert_eq!(pieces.len(), 1);
             assert_eq!(pieces[0].kind, PIECE_CAPSULE);
             assert_eq!(records[0].strip_depth, 1.5);
@@ -907,7 +1090,8 @@ mod tests {
                 align: HullAlign::Outside,
                 ..hull_with(ring.clone(), half)
             };
-            let (points, pieces, records) = build_records(&[dialled(&hull, fit, 1.0)], DVec2::ZERO);
+            let (points, pieces, _elements, records) =
+                build_records(&[dialled(&hull, fit, 1.0)], DVec2::ZERO);
             let record = records[0];
             let reach = 2.0 * half;
             let at = |out: f64| hull_depth(DVec2::new(5.0 + out, 0.0), &record, &pieces, &points);
@@ -926,7 +1110,7 @@ mod tests {
                 for &spread in &[1.0, 1.4] {
                     let hull = hull_with(ring.clone(), half);
                     let fit = HullFit::Adjusting;
-                    let (points, pieces, records) =
+                    let (points, pieces, _elements, records) =
                         build_records(&[dialled(&hull, fit, spread)], DVec2::ZERO);
                     let r = records[0];
                     let (min, max) = (
@@ -956,46 +1140,66 @@ mod tests {
     }
 
     #[test]
-    fn the_ink_always_reaches_the_strip_depth_it_is_measured_against() {
-        // `d` has to saturate somewhere, so strip depth may never overshoot the
-        // ink. Each max term is realised at a point of its own piece — the
-        // interior run's centroid, a capsule's end centres — so probing those
-        // bounds the whole shape without a grid.
+    fn every_ring_carries_a_positive_strip_depth() {
         for ring in sweep_rings() {
             for &half in &[1.0, 1.5, 2.0] {
                 for fit in [HullFit::Consistent, HullFit::Adjusting] {
                     let hull = hull_with(ring.clone(), half);
-                    let (points, pieces, records) =
+                    let (_, _, _elements, records) =
                         build_records(&[dialled(&hull, fit, 1.0)], DVec2::ZERO);
-                    let record = records[0];
-                    let strip = record.strip_depth as f64;
-                    assert!(strip > 0.0, "ring {ring:?}: no strip depth");
-
-                    let mut probes: Vec<DVec2> = Vec::new();
-                    for piece in &pieces {
-                        if piece.kind == PIECE_POLY {
-                            let run = &points[piece.offset as usize..][..piece.count as usize];
-                            let sum = run.iter().fold(DVec2::ZERO, |acc, q| {
-                                acc + DVec2::new(q.x as f64, q.y as f64)
-                            });
-                            probes.push(sum / run.len() as f64);
-                        } else {
-                            probes.push(DVec2::new(piece.ax as f64, piece.ay as f64));
-                            probes.push(DVec2::new(piece.bx as f64, piece.by as f64));
-                        }
-                    }
-                    let deepest = probes
-                        .iter()
-                        .map(|&p| hull_depth(p, &record, &pieces, &points))
-                        .fold(f64::NEG_INFINITY, f64::max);
                     assert!(
-                        deepest >= strip - 1e-6,
-                        "ring {ring:?} brush {half}: ink reaches \
-                         {deepest}, strip {strip}"
+                        records[0].strip_depth > 0.0,
+                        "ring {ring:?} brush {half} fit {fit:?}: no strip depth"
                     );
                 }
             }
         }
+    }
+
+    #[test]
+    fn strip_depth_is_translation_invariant() {
+        // The same shape far from the origin, anchored at itself as in
+        // production, must bake the same strip depth: every baked quantity is
+        // anchor-relative, so a world offset can never reach one. Guards the
+        // frame mismatch where strip-depth samples were measured in world
+        // coordinates against anchor-relative elements — invisible at the
+        // origin (anchor ~ 0), orders of magnitude off anywhere real.
+        let offset = [1000.0, 700.0];
+        for ring in sweep_rings() {
+            for fit in [HullFit::Consistent, HullFit::Adjusting] {
+                let hull = dialled(&hull_with(ring.clone(), 2.0), fit, 1.0);
+                let moved_ring: Vec<[f64; 2]> = ring
+                    .iter()
+                    .map(|p| [p[0] + offset[0], p[1] + offset[1]])
+                    .collect();
+                let moved = Hull {
+                    ring: moved_ring,
+                    ..hull.clone()
+                };
+                let (_, _, _, records) = build_records(&[hull], centroid_of(&ring));
+                let (_, _, _, moved_records) =
+                    build_records(&[moved], centroid_of_offset(&ring, offset));
+                let (home, away) = (records[0].strip_depth, moved_records[0].strip_depth);
+                assert!(
+                    (home - away).abs() <= 1e-5 * home.max(away),
+                    "ring {ring:?} fit {fit:?}: strip depth {home} at the origin, \
+                     {away} translated"
+                );
+            }
+        }
+    }
+
+    /// Ring centroid, the anchor `set_hulls` builds relative to.
+    fn centroid_of(ring: &[[f64; 2]]) -> DVec2 {
+        let sum = ring
+            .iter()
+            .fold(DVec2::ZERO, |acc, &[x, y]| acc + DVec2::new(x, y));
+        sum / ring.len() as f64
+    }
+
+    /// `centroid_of` for a ring translated by `offset`.
+    fn centroid_of_offset(ring: &[[f64; 2]], offset: [f64; 2]) -> DVec2 {
+        centroid_of(ring) + DVec2::new(offset[0], offset[1])
     }
 
     #[test]
@@ -1007,7 +1211,7 @@ mod tests {
         .iter()
         .map(|h| dialled(h, HullFit::Consistent, 1.0))
         .collect();
-        let (_, pieces, records) = build_records(&hulls, DVec2::ZERO);
+        let (_, pieces, _elements, records) = build_records(&hulls, DVec2::ZERO);
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].piece_offset, 0);
         assert_eq!(
@@ -1041,7 +1245,7 @@ mod tests {
             dialled(&base, HullFit::Consistent, 1.0),
             dialled(&base, HullFit::Adjusting, 1.0),
         ];
-        let (_, pieces, records) = build_records(&hulls, DVec2::ZERO);
+        let (_, pieces, _elements, records) = build_records(&hulls, DVec2::ZERO);
 
         let fitted = (half * (std::f64::consts::PI / 3.0).sin()) as f32;
         assert!(fitted < half as f32, "the fits must be distinguishable");
@@ -1064,7 +1268,7 @@ mod tests {
             dialled(&base, HullFit::Adjusting, 1.0),
             dialled(&base, HullFit::Adjusting, spread),
         ];
-        let (_, pieces, records) = build_records(&hulls, DVec2::ZERO);
+        let (_, pieces, _elements, records) = build_records(&hulls, DVec2::ZERO);
 
         let fitted = half * (std::f64::consts::PI / 3.0).sin();
         let margin = (spread - 1.0) * half;
@@ -1112,7 +1316,7 @@ mod tests {
 
         let fit = HullFit::Adjusting;
         let hull = hull_with(ring.clone(), FITS_HALF);
-        let (points, pieces, records) =
+        let (points, pieces, _elements, records) =
             build_records(&[dialled(&hull, fit, FITS_DRAW)], DVec2::ZERO);
         let record = records[0];
 
@@ -1160,7 +1364,7 @@ mod tests {
 
         let fit = HullFit::Adjusting;
         let hull = hull_with(ring.clone(), FITS_HALF);
-        let (points, pieces, records) =
+        let (points, pieces, _elements, records) =
             build_records(&[dialled(&hull, fit, FITS_DRAW)], DVec2::ZERO);
         let record = records[0];
         assert_eq!(
@@ -1192,7 +1396,7 @@ mod tests {
         let ring = kite_ring(8.0, 100.0, 15.0);
         let fit = HullFit::Adjusting;
         let hull = hull_with(ring.clone(), FITS_HALF);
-        let (points, pieces, records) =
+        let (points, pieces, _elements, records) =
             build_records(&[dialled(&hull, fit, FITS_DRAW)], DVec2::ZERO);
         assert!(records[0].piece_count > 0, "the sliver built no pieces");
         assert!(records[0].strip_depth > 0.0, "the sliver has no depth");
@@ -1221,7 +1425,7 @@ mod tests {
         // this fit accepts.
         let ring = regular_ring(6, 80.0);
         let hull = hull_with(ring.clone(), FITS_HALF);
-        let (points, pieces, records) =
+        let (points, pieces, _elements, records) =
             build_records(&[dialled(&hull, HullFit::Consistent, 1.0)], DVec2::ZERO);
         let record = records[0];
         let overrun = FITS_TRACE * (1.0 - (std::f64::consts::PI / 3.0).sin());
@@ -1266,6 +1470,283 @@ mod tests {
                     assert!(worst <= 1e-9, "{what}: ink sits {worst} outside the ring");
                 }
             }
+        }
+    }
+
+    /// A dense, deterministically wobbly convex ring: `k` points around a
+    /// circle of `radius`, perturbed by a small low-frequency sum of sines —
+    /// the in-app shape class that first exposed the piece-seam bug.
+    fn jittery_ring(k: usize, radius: f64, amplitude: f64) -> Vec<[f64; 2]> {
+        // Convexity of a polar curve needs r^2 + 2r'^2 - r*r'' >= 0; for
+        // r = R(1 + a*sin(n*theta)) the tightest term is ~1 - a*n^2, so each
+        // frequency's amplitude is kept well under 1/n^2.
+        (0..k)
+            .map(|i| {
+                let theta = std::f64::consts::TAU * (i as f64 / k as f64);
+                let wobble = 1.0
+                    + amplitude * (3.0 * theta).sin()
+                    + 0.5 * amplitude * (5.0 * theta + 0.7).sin();
+                let r = radius * wobble;
+                [r * theta.cos(), r * theta.sin()]
+            })
+            .collect()
+    }
+
+    /// `pts` is convex and wound consistently: every turn at a vertex has the
+    /// same sign as its neighbours.
+    fn assert_convex(pts: &[[f64; 2]], what: &str) {
+        let n = pts.len();
+        let turn = |i: usize| -> f64 {
+            let (a, b, c) = (pt(pts[i]), pt(pts[(i + 1) % n]), pt(pts[(i + 2) % n]));
+            (b - a).perp_dot(c - b)
+        };
+        let sign = turn(0).signum();
+        for i in 0..n {
+            assert_eq!(
+                turn(i).signum(),
+                sign,
+                "{what}: vertex {i} turns the wrong way"
+            );
+        }
+    }
+
+    /// The shapes step 5's property tests sweep over: a sharp kite, a
+    /// hexagon nothing pinches, and the dense jittery ring.
+    fn nasty_shapes() -> Vec<(&'static str, Vec<[f64; 2]>)> {
+        vec![
+            ("kite", kite_ring(20.0, 10.0, 2.0)),
+            ("hexagon", regular_ring(6, 80.0)),
+            ("jittery64", jittery_ring(64, 50.0, 0.02)),
+        ]
+    }
+
+    #[test]
+    fn the_jittery_ring_fixture_is_actually_convex() {
+        assert_convex(&jittery_ring(64, 50.0, 0.02), "jittery64");
+    }
+
+    /// `outline_distance` is 1-Lipschitz (it's a true distance field), so no
+    /// two adjacent covered grid samples may disagree by more than the
+    /// spacing between them — a seam would fail this instantly.
+    #[test]
+    fn depth_is_continuous_across_every_covered_sample() {
+        const STEPS: usize = 80;
+        const TOL: f64 = 1e-3; // f32 round-trip slack on top of the spacing bound.
+
+        for (name, ring) in nasty_shapes() {
+            for fit in [HullFit::Consistent, HullFit::Adjusting] {
+                let hull = dialled(&hull_with(ring.clone(), 10.0), fit, 1.0);
+                let (points, pieces, elements, records) = build_records(&[hull], DVec2::ZERO);
+                let record = records[0];
+                let hull_elements =
+                    &elements[record.outline_offset as usize..][..record.outline_count as usize];
+                let (min, max) = (
+                    DVec2::new(record.bbox_min_x as f64, record.bbox_min_y as f64),
+                    DVec2::new(record.bbox_max_x as f64, record.bbox_max_y as f64),
+                );
+                let step = DVec2::new(
+                    (max.x - min.x) / STEPS as f64,
+                    (max.y - min.y) / STEPS as f64,
+                );
+                let what = format!("{name} {fit:?}");
+
+                let sample = |row: usize, col: usize| -> Option<f64> {
+                    let p = DVec2::new(
+                        min.x + step.x * (col as f64 + 0.5),
+                        min.y + step.y * (row as f64 + 0.5),
+                    );
+                    (hull_depth(p, &record, &pieces, &points) > 0.0)
+                        .then(|| outline_distance(p, hull_elements))
+                };
+
+                for row in 0..STEPS {
+                    for col in 0..STEPS {
+                        let Some(d0) = sample(row, col) else {
+                            continue;
+                        };
+                        if col + 1 < STEPS
+                            && let Some(d1) = sample(row, col + 1)
+                        {
+                            assert!(
+                                (d0 - d1).abs() <= step.x + TOL,
+                                "{what}: jump at row {row} col {col}->{}: {d0} vs {d1}",
+                                col + 1
+                            );
+                        }
+                        if row + 1 < STEPS
+                            && let Some(d1) = sample(row + 1, col)
+                        {
+                            assert!(
+                                (d0 - d1).abs() <= step.y + TOL,
+                                "{what}: jump at col {col} row {row}->{}: {d0} vs {d1}",
+                                row + 1
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A handful of points sampled on an outline element, for the border
+    /// test below: both ends, plus mid-sweep points for an arc.
+    fn sample_element(e: &OutlineElement) -> Vec<DVec2> {
+        match *e {
+            OutlineElement::Seg { a, b } => vec![pt(a), pt(b), (pt(a) + pt(b)) * 0.5],
+            OutlineElement::Arc {
+                centre,
+                radius,
+                start,
+                end,
+            } => (0..=4)
+                .map(|k| {
+                    let angle = start + (end - start) * (k as f64 / 4.0);
+                    pt(centre) + DVec2::new(angle.cos(), angle.sin()) * radius
+                })
+                .collect(),
+        }
+    }
+
+    /// Depth is 0 wherever it's sampled directly on the outline that defines
+    /// it — the fill's own border.
+    #[test]
+    fn depth_is_zero_on_the_outline_itself() {
+        const TOL: f64 = 1e-4; // f32 round-trip slack.
+
+        for (name, ring) in nasty_shapes() {
+            for fit in [HullFit::Consistent, HullFit::Adjusting] {
+                let hull = dialled(&hull_with(ring.clone(), 10.0), fit, 1.0);
+                let (trace, brush) = trace_and_brush(&hull);
+                let path = trace_path(&hull.ring, trace);
+                let loop_ = outline(&path, brush, hull.fit);
+                let elements = flatten_outline(&loop_.elements, DVec2::ZERO);
+
+                for element in &loop_.elements {
+                    for p in sample_element(element) {
+                        let d = outline_distance(p, &elements);
+                        assert!(
+                            d < TOL,
+                            "{name} {fit:?}: {p:?} reads {d} off its own outline"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// K = 1: a circle hull's depth is a pure function of distance from its
+    /// own centre, so every iso-depth level set is an exact circle.
+    #[test]
+    fn a_point_hulls_iso_depth_rings_are_exact_circles() {
+        let centre = DVec2::new(3.0, -2.0);
+        let hull = hull_with(vec![[centre.x, centre.y]], 12.0);
+        for fit in [HullFit::Consistent, HullFit::Adjusting] {
+            let (_, _, elements, records) = build_records(&[dialled(&hull, fit, 1.0)], DVec2::ZERO);
+            let record = &records[0];
+            let hull_elements =
+                &elements[record.outline_offset as usize..][..record.outline_count as usize];
+
+            for &radius in &[2.0, 6.0, 12.0, 15.0, 30.0] {
+                let depths: Vec<f64> = (0..16)
+                    .map(|k| {
+                        let angle = std::f64::consts::TAU * k as f64 / 16.0;
+                        let p = centre + DVec2::new(angle.cos(), angle.sin()) * radius;
+                        outline_distance(p, hull_elements)
+                    })
+                    .collect();
+                let (lo, hi) = depths
+                    .iter()
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &d| {
+                        (lo.min(d), hi.max(d))
+                    });
+                assert!(
+                    hi - lo < 1e-4,
+                    "fit {fit:?} radius {radius}: depth varies {lo}..{hi} around the ring"
+                );
+            }
+        }
+    }
+}
+
+// `outline_distance` against shapes with a known closed-form answer: a
+// circle (single-point hull), a capsule (two-point hull), and a square
+// (zero-brush ring, so the outline is the moved polygon itself).
+#[cfg(test)]
+mod outline_distance_tests {
+    use super::*;
+    use crate::render::hull_outline::{Brush, HullFit, outline};
+
+    const TOL: f64 = 1e-9;
+
+    #[test]
+    fn a_circles_distance_is_the_gap_to_its_radius() {
+        let path = trace_path(&[[2.0, 3.0]], 0.0);
+        let loop_ = outline(&path, Brush::new(4.0, 1.0, 0.0), HullFit::Consistent);
+        let elements = flatten_outline(&loop_.elements, DVec2::ZERO);
+
+        let centre = DVec2::new(2.0, 3.0);
+        for &(offset, want) in &[(0.0, 4.0), (1.0, 3.0), (4.0, 0.0), (6.0, 2.0)] {
+            let p = centre + DVec2::new(offset, 0.0);
+            let got = outline_distance(p, &elements);
+            assert!(
+                (got - want).abs() < TOL,
+                "offset {offset}: got {got}, want {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_capsules_distance_is_exact_on_its_sides_and_caps() {
+        // Two-point path, brush 2, level fit: a stadium shape 10 long. Every
+        // probe below is orientation-independent (on the axis of symmetry or
+        // symmetric top/bottom), so the tangent line's winding can't matter.
+        let path = trace_path(&[[0.0, 0.0], [10.0, 0.0]], 0.0);
+        let loop_ = outline(&path, Brush::new(2.0, 1.0, 0.0), HullFit::Consistent);
+        let elements = flatten_outline(&loop_.elements, DVec2::ZERO);
+
+        for &(x, y, want) in &[
+            (5.0, 2.0, 0.0),  // on the top side
+            (5.0, -2.0, 0.0), // on the bottom side
+            (5.0, 0.0, 2.0),  // centreline, equidistant from both sides
+            (5.0, 10.0, 8.0), // straight above the middle
+            (15.0, 0.0, 3.0), // beyond the right cap, on its axis
+            (-5.0, 0.0, 3.0), // beyond the left cap, on its axis
+            (0.0, 0.0, 2.0),  // left cap's own centre
+            (10.0, 0.0, 2.0), // right cap's own centre
+        ] {
+            let got = outline_distance(DVec2::new(x, y), &elements);
+            assert!(
+                (got - want).abs() < TOL,
+                "({x},{y}): got {got}, want {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zero_brush_squares_distance_is_the_gap_to_its_moved_edge() {
+        // 10x10 square, trace 2, brush 0: the moved polygon is itself the
+        // outline, an axis-aligned square of half-side w = 5 - sqrt(2).
+        // f32-cast anchor-relative coordinates, so slack is f32 round-trip,
+        // not this module's own f64 tolerance.
+        const F32_TOL: f64 = 1e-6;
+        let ring = vec![[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]];
+        let path = trace_path(&ring, 2.0);
+        let loop_ = outline(&path, Brush::new(0.0, 1.0, 0.0), HullFit::Consistent);
+        let elements = flatten_outline(&loop_.elements, DVec2::ZERO);
+
+        let w = 5.0 - std::f64::consts::SQRT_2;
+        for &(x, y, want) in &[
+            (w, 0.0, 0.0),                                // on the right edge
+            (0.0, 0.0, w),                                // centre: w from every edge
+            (w + 3.0, 0.0, 3.0),                          // straight out from the right edge
+            (w, w, 0.0),                                  // corner, on both adjacent edges
+            (w + 1.0, w + 1.0, std::f64::consts::SQRT_2), // past the corner
+        ] {
+            let got = outline_distance(DVec2::new(x, y), &elements);
+            assert!(
+                (got - want).abs() < F32_TOL,
+                "({x},{y}): got {got}, want {want}"
+            );
         }
     }
 }
@@ -1474,7 +1955,7 @@ mod offscreen_tests {
     #[test]
     fn fill_coverage_matches_the_pieces_at_every_sampled_point() {
         let hulls = scene();
-        let (points, pieces, records) = build_records(&hulls, DVec2::ZERO);
+        let (points, pieces, _elements, records) = build_records(&hulls, DVec2::ZERO);
         let (data, bytes_per_row) = pollster::block_on(render_fill_offscreen(&hulls));
 
         // Boundary band: a pixel's own world size either side of 0 depth,
@@ -1512,11 +1993,11 @@ mod offscreen_tests {
     }
 
     #[test]
-    fn the_gradient_matches_the_pieces_depth_where_it_is_read() {
-        // Coverage aside, the value written is what the ramp reads: depth over
-        // the hull's own strip depth, clamped.
+    fn the_gradient_matches_the_outline_distance_where_it_is_read() {
+        // Coverage aside, the value written is what the ramp reads: distance
+        // to the hull's own assembled outline over its strip depth, clamped.
         let hulls = scene();
-        let (points, pieces, records) = build_records(&hulls, DVec2::ZERO);
+        let (points, pieces, elements, records) = build_records(&hulls, DVec2::ZERO);
         let (data, bytes_per_row) = pollster::block_on(render_fill_offscreen(&hulls));
 
         // 8-bit quantisation (+/- 1 step) plus f32 rounding slack.
@@ -1526,16 +2007,23 @@ mod offscreen_tests {
         for row in (0..SIZE).step_by(8) {
             for col in (0..SIZE).step_by(8) {
                 let p = test_world_point(col, row);
+                // Coverage decides which hull (if any) unambiguously owns this
+                // pixel; the outline distance sampled against that hull's own
+                // run is what the gradient must match.
                 let hits: Vec<(f64, f32)> = records
                     .iter()
-                    .map(|record| (hull_depth(p, record, &pieces, &points), record.strip_depth))
-                    .filter(|hit| hit.0 > band)
+                    .filter(|record| hull_depth(p, record, &pieces, &points) > band)
+                    .map(|record| {
+                        let start = record.outline_offset as usize;
+                        let elems = &elements[start..start + record.outline_count as usize];
+                        (outline_distance(p, elems), record.strip_depth)
+                    })
                     .collect();
                 // One writer only: hulls overdraw each other in list order,
                 // so a shared texel carries the last one's value, not the
                 // deepest.
-                let [(depth, strip)] = hits[..] else { continue };
-                let expected = (depth / strip as f64).clamp(0.0, 1.0);
+                let [(dist, strip)] = hits[..] else { continue };
+                let expected = (dist / strip as f64).clamp(0.0, 1.0);
                 let got = read_texel(&data, bytes_per_row, col, row)[1] as f64 / 255.0;
                 assert!(
                     (got - expected).abs() < TOLERANCE,
