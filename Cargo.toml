@@ -57,3 +57,18 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
 # Version pinned to what mvt-reader itself resolves so cargo doesn't need two
 # prost versions.
 prost = "0.13"
+
+# Line tables keep file:line in backtraces; only variable inspection inside
+# dependencies is lost. Worth ~20% of the dev build dir and a shorter link step.
+[profile.dev]
+debug = "line-tables-only"
+
+# Workspace crates keep full debug info — these are the ones stepped through.
+[profile.dev.package.map-core]
+debug = 2
+
+[profile.dev.package.map-ffi]
+debug = 2
+
+[profile.dev.package.map-desktop]
+debug = 2
