@@ -109,6 +109,12 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // TickerProviderStateMixin rather than Single variant
   Ticker? _ticker;
 
+  // Set by every wake path, cleared at each tick's start. A wake landing
+  // mid-tick (e.g. a settle listener writing an eased camera move) arrives
+  // after map_render already reported idle, so the sleep decision must
+  // consult this or it stops the ticker with that work still queued.
+  bool _wakeRequested = false;
+
   // One-shot wake for idle-with-a-pending-tile-retry (see _onTick's idle
   // path); any other wake path cancels it via _startTicker/_stopTicker.
   Timer? _wakeTimer;
@@ -167,6 +173,11 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // active-to-stable edge that fires a settle. Starts true so a fresh or
   // recreated engine fires one settle the first time it comes to rest.
   bool _wasPoseActive = true;
+
+  // Previous tick's map_render status, for onDiagnostics' render_status
+  // transitions -- null before any tick or right after engine recreation,
+  // so the first tick of a fresh engine never counts as a transition.
+  int? _lastStatus;
 
   // Last pose a live engine published, captured in _resetFrameOutputs before
   // it nulls _pose -- so a recreated engine resumes where the dead one was.
@@ -235,6 +246,13 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   /// Debug/diagnostic read for dev tooling; not a change signal.
   bool get isTicking => _ticker != null;
 
+  /// Diagnostics seam into the tick lifecycle -- wake/sleep decisions and
+  /// render status transitions, fired as `(event, fields)`. Null is a no-op:
+  /// every emit site guards on this before building the fields map, so an
+  /// unwired hook costs nothing. Event/field shapes are observability only,
+  /// not an API promise.
+  void Function(String event, Map<String, Object?> fields)? onDiagnostics;
+
   @override
   void initState() {
     super.initState();
@@ -253,6 +271,11 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
         // the delay buffer -- stale projections from the dead engine must
         // never publish against the fresh one's pose.
         _resetFrameOutputs();
+        // The old engine's last status has nothing to do with the new
+        // engine's first tick -- unlike _wasPoseActive/_resetFrameOutputs,
+        // this must NOT also reset on every no-markerPoints tick
+        // (_projectMarkers), so it lives here rather than there.
+        _lastStatus = null;
         final args = (call.arguments as Map).cast<String, Object?>();
         final enginePtr = args['enginePtr']! as int;
         _enginePtr = enginePtr;
@@ -295,12 +318,14 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
         final hullStyles = _lastSetHullStyles;
         if (hullStyles != null) _writeHullStyles(hullStyles);
         _startTicker();
+        _emitDiagnostics('wake', () => const {'source': 'surface_created'});
       case 'surfaceDestroyed':
         // TEARDOWN CONTRACT: stop the ticker and drop the handle before
         // returning -- Kotlin frees the native engine on this reply.
         _stopTicker();
         _enginePtr = null;
         _resetFrameOutputs();
+        _lastStatus = null;
     }
   }
 
@@ -324,11 +349,30 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     _ticker = createTicker(_onTick)..start();
   }
 
+  /// Every wake path funnels here: starts the ticker when asleep, and
+  /// vetoes the current tick's sleep decision when the map is mid-tick --
+  /// see [_wakeRequested]. [source] names the wake path, for onDiagnostics.
+  void _requestWake(String source) {
+    _wakeRequested = true;
+    if (_ticker == null) {
+      _startTicker();
+      _emitDiagnostics('wake', () => {'source': source});
+    }
+  }
+
   void _stopTicker() {
     _wakeTimer?.cancel();
     _wakeTimer = null;
     _ticker?.dispose();
     _ticker = null;
+  }
+
+  // Guarded so an unwired onDiagnostics never builds a fields map: the
+  // callback is read once, and [fields] only runs inside that non-null
+  // branch.
+  void _emitDiagnostics(String event, Map<String, Object?> Function() fields) {
+    final cb = onDiagnostics;
+    if (cb != null) cb(event, fields());
   }
 
   // A fresh engine (first init or after recreation) knows no tile source.
@@ -348,10 +392,10 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   }
 
   // Null fields keep their current value at the FFI edge (see
-  // MapBindings.mapSetCamera). No engine, no-op -- callers already guard on
-  // _enginePtr where that distinction matters. durationS is required at
-  // every call site -- no default instant/eased choice hides here.
-  void _writeCamera({
+  // MapBindings.mapSetCamera). No engine returns null; callers already
+  // guard on _enginePtr where that distinction matters. durationS is
+  // required at every call site -- no default instant/eased choice.
+  int? _writeCamera({
     double? lng,
     double? lat,
     double? zoom,
@@ -360,7 +404,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     required double durationS,
   }) {
     final engine = _enginePtr;
-    if (engine == null) return;
+    if (engine == null) return null;
     final status = MapBindings.instance.mapSetCamera(
       engine,
       lng: lng,
@@ -375,13 +419,15 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
         'MapPatina: map_set_camera failed: ${MapBindings.instance.lastError()}',
       );
     }
+    return status;
   }
 
   /// Writes a partial camera pose: null fields keep their current value.
-  /// [ease] null -- instant; otherwise eases over that duration. The app's
-  /// write path for dial streams (null) and programmatic moves (e.g.
-  /// centre-on-user, drill-to-fit, or a genuine eased pan).
-  void setCamera({
+  /// [ease] null is instant, otherwise eases over that duration -- the
+  /// write path for dial streams and programmatic moves (centre-on-user,
+  /// drill-to-fit) alike. Returns the write's [MapStatus], null with no
+  /// live engine.
+  int? setCamera({
     double? lng,
     double? lat,
     double? zoom,
@@ -389,11 +435,11 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     double? pitch,
     required Duration? ease,
   }) {
-    if (_enginePtr == null) return;
+    if (_enginePtr == null) return null;
     final durationS = ease == null
         ? 0.0
         : ease.inMicroseconds / Duration.microsecondsPerSecond;
-    _writeCamera(
+    final status = _writeCamera(
       lng: lng,
       lat: lat,
       zoom: zoom,
@@ -402,7 +448,8 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
       durationS: durationS,
     );
     // A camera write is a wake path like any other -- same guard as touch.
-    if (_ticker == null) _startTicker();
+    _requestWake('camera_write');
+    return status;
   }
 
   // No engine, no-op -- callers already guard on _enginePtr where that
@@ -434,7 +481,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     _writeInsets(insets);
     // An inset change moves the rendered centre -- same wake guard as
     // setCamera; the engine's pose/viewport snapshot keeps ticking through it.
-    if (_ticker == null) _startTicker();
+    _requestWake('insets');
   }
 
   // No engine, no-op -- callers already guard on _enginePtr where that
@@ -460,7 +507,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     _writeStyle(style);
     // A palette write only shows once a frame renders -- same wake guard as
     // setCamera/setInsets.
-    if (_ticker == null) _startTicker();
+    _requestWake('style');
   }
 
   // No engine, no-op -- callers already guard on _enginePtr where that
@@ -490,7 +537,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     _writeBaseColor(color);
     // A palette write only shows once a frame renders -- same wake guard as
     // setStyle/setCamera/setInsets.
-    if (_ticker == null) _startTicker();
+    _requestWake('base_color');
   }
 
   // No engine, no-op -- callers already guard on _enginePtr where that
@@ -514,7 +561,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     _writeTheme(theme);
     // A theme write only shows once a frame renders -- same wake guard as
     // setStyle/setCamera/setInsets.
-    if (_ticker == null) _startTicker();
+    _requestWake('theme');
   }
 
   // No engine, no-op -- callers already guard on _enginePtr where that
@@ -540,7 +587,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     _writePatinaCells(cells);
     // A field write only shows once a frame renders -- same wake guard as
     // setStyle/setCamera/setInsets.
-    if (_ticker == null) _startTicker();
+    _requestWake('patina_cells');
   }
 
   // No engine, no-op -- callers already guard on _enginePtr where that
@@ -565,7 +612,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     _writeHulls(hulls);
     // A hull-set write only shows once a frame renders -- same wake guard
     // as setStyle/setCamera/setInsets.
-    if (_ticker == null) _startTicker();
+    _requestWake('hulls');
   }
 
   // No engine, no-op -- callers already guard on _enginePtr where that
@@ -593,7 +640,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     _writeHullStyles(styles);
     // A style-table write only shows once a frame renders -- same wake
     // guard as setStyle/setCamera/setInsets.
-    if (_ticker == null) _startTicker();
+    _requestWake('hull_styles');
   }
 
   /// Unprojects [screenXy] (flat logical-px `[x0, y0, x1, y1, ...]`, same
@@ -728,13 +775,21 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
       _wasPoseActive = status == 1;
       // 1 = pose active, 2 = pose stable, tiles loading -- keep ticking.
       if (status != 0) return;
+      // The pose/settle publishes above run app listeners that may write
+      // the camera; the idle status predates those writes, so a wake
+      // requested during this tick vetoes its sleep (see _wakeRequested).
+      if (_wakeRequested) {
+        _emitDiagnostics('sleep_veto', () => const {});
+        return;
+      }
       _stopTicker();
+      _emitDiagnostics('sleep', () => const {});
       // Idle. If tile retries are still backed off, wake when the earliest
       // one is due; the fire-time guard makes a stale timer a no-op.
       final wakeMs = MapBindings.instance.mapNextWakeMs(engine);
       if (wakeMs >= 0) {
         _wakeTimer = Timer(Duration(milliseconds: wakeMs), () {
-          if (_enginePtr != null && _ticker == null) _startTicker();
+          if (_enginePtr != null) _requestWake('retry_timer');
         });
       }
       return;
@@ -748,6 +803,18 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     if (_recreatePending) return; // second consecutive failure: stop for good
     _recreatePending = true;
     unawaited(_channel.invokeMethod('recreateEngine'));
+  }
+
+  /// True when [a] and [b] carry the same five pose fields. [MapPose] has
+  /// no value equality by design (see its doc comment), so the per-tick
+  /// publish compares fields explicitly instead.
+  bool _poseEquals(MapPose a, MapPose? b) {
+    if (b == null) return false;
+    return a.lng == b.lng &&
+        a.lat == b.lat &&
+        a.zoom == b.zoom &&
+        a.bearing == b.bearing &&
+        a.pitch == b.pitch;
   }
 
   // Marker timing is per-platform, baked in (frame-sync-research.md's locked
@@ -873,9 +940,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
 
   void _onPointerDown(PointerDownEvent event) {
     // A touch on an idle, engine-live map must wake the ticker back up.
-    if (_enginePtr != null && _ticker == null) {
-      _startTicker();
-    }
+    if (_enginePtr != null) _requestWake('touch_down');
     _sendTouch(TouchPhase.down, event);
 
     if (_gesturePointerId == null) {
@@ -912,9 +977,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   void _onPointerMove(PointerMoveEvent event) {
     // Not just down: idle can set in under a resting finger (pose stable,
     // tiles settled), and the next move must resume rendering.
-    if (_enginePtr != null && _ticker == null) {
-      _startTicker();
-    }
+    if (_enginePtr != null) _requestWake('touch_move');
     _sendTouch(TouchPhase.move, event);
 
     final downPosition = _gestureDownPosition;
@@ -979,9 +1042,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     );
     // A stopped ticker restarts via engineCreated, a touch, the retry wake
     // timer, or this resize path.
-    if (_enginePtr != null && _ticker == null) {
-      _startTicker();
-    }
+    if (_enginePtr != null) _requestWake('resize');
   }
 
   @override

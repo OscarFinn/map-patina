@@ -538,4 +538,221 @@ void main() {
       },
     );
   });
+
+  group('sleep decision vs mid-tick wake', () {
+    testWidgets(
+      'an eased camera write from a settle listener keeps the ticker '
+      'alive, and the map still sleeps once the wake is consumed',
+      (tester) async {
+        // Active then idle: the idle tick is the one that both fires the
+        // settle edge and decides sleep -- the exact tick the wake must
+        // survive.
+        final bindings = _ScriptedRenderBindings([1, 0]);
+        final key = GlobalKey<MapPatinaState>();
+        // markerPoints matters: the no-markers tick path resets the settle
+        // edge's arming flag every tick (_resetFrameOutputs), which would
+        // re-fire the settle -- and this listener -- on every idle tick.
+        await pumpMapPatina(
+          tester,
+          MapPatina(
+            key: key,
+            cacheDir: 'cache',
+            apiKey: 'key',
+            markerPoints: Float64List.fromList([1, 1]),
+          ),
+          bindings: bindings,
+        );
+
+        key.currentState!.settledPose.addListener(() {
+          key.currentState!.setCamera(
+            lng: 2,
+            ease: const Duration(milliseconds: 300),
+          );
+        });
+
+        await tester.pump(); // idle tick: settle edge fires the listener
+        expect(
+          key.currentState!.isTicking,
+          isTrue,
+          reason: 'the settle listener queued an eased move on the engine; '
+              'sleeping now would leave it armed with nothing to play it',
+        );
+
+        final rendersBeforeReplay = bindings.calls
+            .where((c) => c.method == 'mapRender')
+            .length;
+        await tester.pump(); // the surviving ticker plays the queued move
+        expect(
+          bindings.calls.where((c) => c.method == 'mapRender').length,
+          rendersBeforeReplay + 1,
+        );
+        // That tick reported idle with no new wake request, so the normal
+        // sleep still happens -- the veto is per-tick, not a latch.
+        expect(key.currentState!.isTicking, isFalse);
+      },
+    );
+  });
+
+  group('pose publish guard', () {
+    testWidgets(
+      'ticking with an unchanged pose publishes it once; further ticks '
+      'fire no pose notifications',
+      (tester) async {
+        final bindings = _ScriptedRenderBindings([1, 1, 0]);
+        final key = GlobalKey<MapPatinaState>();
+        var notifications = 0;
+
+        // markerPoints matters: the no-markers tick path resets frame
+        // outputs (and nulls _pose) every tick -- see the sleep-decision
+        // group's tests.
+        await pumpMapPatina(
+          tester,
+          MapPatina(
+            key: key,
+            cacheDir: 'cache',
+            apiKey: 'key',
+            markerPoints: Float64List.fromList([1, 1]),
+          ),
+          bindings: bindings,
+          attachEngine: false,
+        );
+
+        await sendLifecycle(tester, 'engineCreated', const {
+          'enginePtr': 1,
+          'textureId': 0,
+        });
+        key.currentState!.pose.addListener(() => notifications++);
+
+        await tester.pump(); // status 1: null -> canned pose, first publish
+        expect(notifications, 1);
+
+        await tester.pump(); // status 1 again, same canned pose
+        await tester.pump(); // status 0: idle, sleeps
+        expect(
+          notifications,
+          1,
+          reason: 'unchanged pose numbers must not re-fire the pose '
+              'listener',
+        );
+      },
+    );
+
+    testWidgets(
+      'changing the canned pose mid-run fires a notification carrying the '
+      'new values',
+      (tester) async {
+        final bindings = _ScriptedRenderBindings([1, 0, 1, 0]);
+        final key = GlobalKey<MapPatinaState>();
+
+        await pumpMapPatina(
+          tester,
+          MapPatina(
+            key: key,
+            cacheDir: 'cache',
+            apiKey: 'key',
+            markerPoints: Float64List.fromList([1, 1]),
+          ),
+          bindings: bindings,
+          attachEngine: false,
+        );
+
+        await sendLifecycle(tester, 'engineCreated', const {
+          'enginePtr': 1,
+          'textureId': 0,
+        });
+        await tester.pump(); // status 1: first publish
+        await tester.pump(); // status 0: idle, sleeps
+
+        final seen = <MapPose?>[];
+        key.currentState!.pose.addListener(
+          () => seen.add(key.currentState!.pose.value),
+        );
+
+        bindings.cannedPose = const MapPose(
+          lng: 5,
+          lat: 6,
+          zoom: 15,
+          bearing: 1,
+          pitch: 2,
+        );
+        key.currentState!.setCamera(lng: 5, ease: null); // wakes the ticker
+        await tester.pump(); // status 1: reads the changed pose
+        await tester.pump(); // status 0: idle, sleeps
+
+        expect(seen, hasLength(1));
+        final pose = seen.single!;
+        expect(pose.lng, 5);
+        expect(pose.lat, 6);
+        expect(pose.zoom, 15);
+        expect(pose.bearing, 1);
+        expect(pose.pitch, 2);
+      },
+    );
+  });
+
+  group('onDiagnostics', () {
+    testWidgets(
+      'reports wake/render_status/sleep for engine creation through an '
+      'active tick into idle, then a wake from a camera write',
+      (tester) async {
+        final bindings = _ScriptedRenderBindings([1, 0]);
+        final key = GlobalKey<MapPatinaState>();
+        final events = <Map<String, Object?>>[];
+
+        // markerPoints matters: the no-markers tick path resets frame
+        // outputs every tick (_resetFrameOutputs via _projectMarkers), which
+        // would also mask the active->idle render_status transition.
+        await pumpMapPatina(
+          tester,
+          MapPatina(
+            key: key,
+            cacheDir: 'cache',
+            apiKey: 'key',
+            markerPoints: Float64List.fromList([1, 1]),
+          ),
+          bindings: bindings,
+          attachEngine: false,
+        );
+        key.currentState!.onDiagnostics = (event, fields) =>
+            events.add({'event': event, ...fields});
+
+        await sendLifecycle(tester, 'engineCreated', const {
+          'enginePtr': 1,
+          'textureId': 0,
+        });
+        await tester.pump(); // active tick: status 1
+        await tester.pump(); // idle tick: status 0 -> sleeps
+
+        expect(events, [
+          {'event': 'wake', 'source': 'surface_created'},
+          {'event': 'render_status', 'from': 1, 'to': 0},
+          {'event': 'sleep'},
+        ]);
+
+        events.clear();
+        key.currentState!.setCamera(lng: 1, ease: null);
+
+        expect(events, [
+          {'event': 'wake', 'source': 'camera_write'},
+        ]);
+      },
+    );
+  });
+}
+
+// Answers mapRender with the scripted statuses in order, then idle --
+// RecordingMapBindings always answers ok (idle), which can never produce
+// the active-then-stable settle edge these tests drive.
+class _ScriptedRenderBindings extends RecordingMapBindings {
+  _ScriptedRenderBindings(this.statuses);
+
+  final List<int> statuses;
+  int _rendered = 0;
+
+  @override
+  int mapRender(int engine) {
+    super.mapRender(engine);
+    final i = _rendered++;
+    return i < statuses.length ? statuses[i] : 0;
+  }
 }
