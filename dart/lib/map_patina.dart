@@ -2,6 +2,7 @@
 library;
 
 export 'src/bindings.dart';
+export 'src/fit.dart';
 export 'src/hulls.dart';
 export 'src/map_view.dart';
 export 'src/patina.dart';

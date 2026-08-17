@@ -4,6 +4,7 @@ use glam::DVec2;
 
 use map_core::camera::{Insets, Pose, Viewport, lng_lat_to_world, world_to_lng_lat};
 use map_core::ease::EaseTargets;
+use map_core::fit::{FitCard, FitError, FitRequest, camera_to_fit};
 
 use crate::MapEngine;
 use crate::error::{self, MapStatus};
@@ -279,6 +280,197 @@ pub unsafe extern "C" fn map_set_insets(
     })
 }
 
+/// Doubles per card in `map_camera_to_fit`'s packed array.
+const FIT_CARD_STRIDE: usize = 4;
+
+/// Resolves a `map_camera_to_fit` inset argument set against `current`: all
+/// four NaN keeps the current insets, none NaN takes the given ones, a mix is
+/// an error. All-or-nothing rather than per-field because a half-stated
+/// layout reads as a caller bug, not an intent.
+fn fit_insets(
+    current: Insets,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    left: f64,
+) -> Result<Insets, String> {
+    let nans = [top, right, bottom, left]
+        .iter()
+        .filter(|v| v.is_nan())
+        .count();
+    if nans == 4 {
+        return Ok(current);
+    }
+    if nans != 0 {
+        return Err("map_camera_to_fit: insets must be all-or-none NaN".to_string());
+    }
+    for (name, v) in [
+        ("inset_top", top),
+        ("inset_right", right),
+        ("inset_bottom", bottom),
+        ("inset_left", left),
+    ] {
+        if !v.is_finite() || v < 0.0 {
+            return Err(format!("map_camera_to_fit: bad {name}"));
+        }
+    }
+    Ok(Insets {
+        top,
+        right,
+        bottom,
+        left,
+    })
+}
+
+/// Maps a `FitError` onto its status and message. Every one is a caller
+/// mistake about geometry, so they share `InvalidArgument` and separate on
+/// the message rather than growing the status table.
+fn fit_failure(error: FitError) -> i32 {
+    let msg = match error {
+        FitError::DegenerateBounds => "map_camera_to_fit: bounds have no span",
+        FitError::NoSolveArea => "map_camera_to_fit: insets and padding leave no area",
+        FitError::CardsExceedSolveArea => "map_camera_to_fit: a card is larger than the area",
+        FitError::InvalidArgument => "map_camera_to_fit: non-finite or negative argument",
+        FitError::PitchUnsupported => "map_camera_to_fit: pitch must be 0",
+    };
+    MapStatus::InvalidArgument.fail(msg)
+}
+
+/// Solves the pose that frames a ground box together with a set of
+/// fixed-size screen boxes anchored to ground positions, writing
+/// `[lng, lat, zoom]` into `out`.
+///
+/// A pure query: nothing about the engine's own camera changes. The caller
+/// decides whether to apply the result, and over what duration.
+///
+/// `cards` is `4*card_count` contiguous f64s, flat quads:
+/// `[lng, lat, width_px, height_px, ...]`. Each box's **bottom-middle** sits
+/// at its `lng, lat`, which is how a marker card floats above its anchor. A
+/// null pointer with `card_count == 0` fits the ground box alone.
+///
+/// `pad_px` is uniform breathing room and must be finite and non-negative; it
+/// shrinks the area solved against without moving the rendered centre, unlike
+/// insets. Anything the content itself needs goes in a card box, not here.
+/// Insets are all-NaN to keep the camera's current ones, or all given.
+/// `bearing_deg`/`pitch_deg` are NaN to keep current, matching
+/// `map_set_camera`'s convention. Only a resolved pitch of 0 is supported.
+///
+/// Zoom clamps to the camera's own limits and still returns Ok: at the top of
+/// the range the view is merely wider than needed, and only at the bottom can
+/// the content genuinely not fit.
+///
+/// # Safety
+/// `engine` must be null or a pointer previously returned by an init fn and
+/// not yet passed to `map_destroy`. `cards` must be null or readable for
+/// `4*card_count` f64s. `out` must be non-null and writable for 3 f64s.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn map_camera_to_fit(
+    engine: *mut MapEngine,
+    min_lng: f64,
+    min_lat: f64,
+    max_lng: f64,
+    max_lat: f64,
+    cards: *const f64,
+    card_count: usize,
+    pad_px: f64,
+    inset_top: f64,
+    inset_right: f64,
+    inset_bottom: f64,
+    inset_left: f64,
+    bearing_deg: f64,
+    pitch_deg: f64,
+    out: *mut f64,
+) -> i32 {
+    error::ffi_guard(|| {
+        let Some(e) = (unsafe { engine.as_ref() }) else {
+            return MapStatus::NullPointer.fail("map_camera_to_fit: null engine pointer");
+        };
+        if out.is_null() {
+            return MapStatus::InvalidArgument.fail("map_camera_to_fit: null out pointer");
+        }
+        if cards.is_null() && card_count != 0 {
+            return MapStatus::InvalidArgument.fail("map_camera_to_fit: null cards pointer");
+        }
+
+        for (name, v) in [("min_lng", min_lng), ("max_lng", max_lng)] {
+            if !(-LNG_MAX_DEG..=LNG_MAX_DEG).contains(&v) {
+                return MapStatus::InvalidArgument
+                    .fail(&format!("map_camera_to_fit: {name} out of range"));
+            }
+        }
+        for (name, v) in [("min_lat", min_lat), ("max_lat", max_lat)] {
+            if !(-LAT_MAX_DEG..=LAT_MAX_DEG).contains(&v) {
+                return MapStatus::InvalidArgument
+                    .fail(&format!("map_camera_to_fit: {name} out of range"));
+            }
+        }
+
+        let current = e.camera.pose();
+        let insets = match fit_insets(
+            e.camera.viewport().insets,
+            inset_top,
+            inset_right,
+            inset_bottom,
+            inset_left,
+        ) {
+            Ok(insets) => insets,
+            Err(msg) => return MapStatus::InvalidArgument.fail(&msg),
+        };
+
+        let card_slice = if card_count == 0 {
+            &[][..]
+        } else {
+            // Safety: the caller contract in `# Safety` guarantees
+            // `4*card_count` contiguous, valid f64s behind `cards`.
+            unsafe { std::slice::from_raw_parts(cards, card_count * FIT_CARD_STRIDE) }
+        };
+        let fit_cards: Vec<FitCard> = card_slice
+            .chunks_exact(FIT_CARD_STRIDE)
+            .map(|c| FitCard {
+                lng: c[0],
+                lat: c[1],
+                width: c[2],
+                height: c[3],
+            })
+            .collect();
+
+        let request = FitRequest {
+            min_lng,
+            min_lat,
+            max_lng,
+            max_lat,
+            padding: pad_px,
+            insets,
+            bearing: if bearing_deg.is_nan() {
+                current.bearing
+            } else {
+                bearing_deg.to_radians()
+            },
+            pitch: if pitch_deg.is_nan() {
+                current.pitch
+            } else {
+                pitch_deg.to_radians()
+            },
+        };
+
+        let pose = match camera_to_fit(&e.camera, &request, &fit_cards) {
+            Ok(pose) => pose,
+            Err(error) => return fit_failure(error),
+        };
+
+        let (lng, lat) = world_to_lng_lat(pose.centre);
+        // Safety: the caller contract in `# Safety` guarantees 3 contiguous,
+        // writable f64s behind `out`.
+        let out_slice = unsafe { std::slice::from_raw_parts_mut(out, 3) };
+        out_slice[0] = lng;
+        out_slice[1] = lat;
+        out_slice[2] = pose.zoom;
+
+        MapStatus::Ok as i32
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::CStr;
@@ -315,6 +507,102 @@ mod tests {
         unsafe {
             let msg = CStr::from_ptr(error::map_last_error());
             assert_eq!(msg.to_str().unwrap(), "map_set_insets: null engine pointer");
+        }
+    }
+
+    #[test]
+    fn camera_to_fit_null_engine_fails() {
+        let mut out = [0.0_f64; 3];
+        let status = unsafe {
+            map_camera_to_fit(
+                std::ptr::null_mut(),
+                -1.0,
+                -1.0,
+                1.0,
+                1.0,
+                std::ptr::null(),
+                0,
+                0.0,
+                f64::NAN,
+                f64::NAN,
+                f64::NAN,
+                f64::NAN,
+                f64::NAN,
+                f64::NAN,
+                out.as_mut_ptr(),
+            )
+        };
+        assert_eq!(status, error::MapStatus::NullPointer as i32);
+        unsafe {
+            let msg = CStr::from_ptr(error::map_last_error());
+            assert_eq!(
+                msg.to_str().unwrap(),
+                "map_camera_to_fit: null engine pointer"
+            );
+        }
+    }
+
+    #[test]
+    fn fit_insets_all_nan_keeps_current() {
+        let current = Insets {
+            top: 1.0,
+            right: 2.0,
+            bottom: 3.0,
+            left: 4.0,
+        };
+        let resolved = fit_insets(current, f64::NAN, f64::NAN, f64::NAN, f64::NAN).unwrap();
+        assert_eq!(resolved, current);
+    }
+
+    #[test]
+    fn fit_insets_none_nan_takes_the_given_set() {
+        let resolved = fit_insets(Insets::default(), 10.0, 20.0, 30.0, 40.0).unwrap();
+        assert_eq!(
+            resolved,
+            Insets {
+                top: 10.0,
+                right: 20.0,
+                bottom: 30.0,
+                left: 40.0,
+            }
+        );
+    }
+
+    #[test]
+    fn fit_insets_partial_nan_is_rejected() {
+        let err = fit_insets(Insets::default(), 10.0, f64::NAN, 30.0, 40.0).unwrap_err();
+        assert_eq!(err, "map_camera_to_fit: insets must be all-or-none NaN");
+    }
+
+    #[test]
+    fn fit_insets_negative_is_rejected() {
+        let err = fit_insets(Insets::default(), 10.0, -1.0, 30.0, 40.0).unwrap_err();
+        assert_eq!(err, "map_camera_to_fit: bad inset_right");
+    }
+
+    #[test]
+    fn fit_insets_infinite_is_rejected() {
+        let err = fit_insets(Insets::default(), f64::INFINITY, 1.0, 1.0, 1.0).unwrap_err();
+        assert_eq!(err, "map_camera_to_fit: bad inset_top");
+    }
+
+    #[test]
+    fn fit_failure_maps_every_error_to_invalid_argument() {
+        for error in [
+            FitError::DegenerateBounds,
+            FitError::NoSolveArea,
+            FitError::CardsExceedSolveArea,
+            FitError::InvalidArgument,
+            FitError::PitchUnsupported,
+        ] {
+            assert_eq!(fit_failure(error), error::MapStatus::InvalidArgument as i32);
+            unsafe {
+                let msg = CStr::from_ptr(error::map_last_error());
+                assert!(
+                    msg.to_str().unwrap().starts_with("map_camera_to_fit: "),
+                    "{error:?} produced {msg:?}"
+                );
+            }
         }
     }
 

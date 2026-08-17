@@ -17,6 +17,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'bindings.dart';
+import 'fit.dart';
 import 'hulls.dart';
 import 'patina.dart';
 import 'style.dart';
@@ -630,19 +631,95 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     }
   }
 
+  /// Solves the pose that frames [bounds] plus [cards], applying nothing --
+  /// the caller decides whether to write it and over what duration. Null
+  /// with no live engine or a rejected request. [padding] is uniform
+  /// breathing room in px; [insets]/[bearing]/[pitch] default to the
+  /// engine's current values when null, except pitch, which only accepts 0
+  /// -- a caller mid-flatten must pass it explicitly, not rely on the
+  /// in-flight value being read.
+  ({double lng, double lat, double zoom})? cameraToFit({
+    required FitBounds bounds,
+    List<FitCardBox> cards = const [],
+    double padding = 0,
+    EdgeInsets? insets,
+    double? bearing,
+    double? pitch,
+  }) {
+    final engine = _enginePtr;
+    if (engine == null) return null;
+
+    final cardBuf = cards.isEmpty ? nullptr : malloc<Double>(cards.length * 4);
+    final outBuf = malloc<Double>(3);
+    try {
+      if (cards.isNotEmpty) {
+        final flat = cardBuf.asTypedList(cards.length * 4);
+        for (var i = 0; i < cards.length; i++) {
+          final card = cards[i];
+          flat[i * 4] = card.lng;
+          flat[i * 4 + 1] = card.lat;
+          flat[i * 4 + 2] = card.width;
+          flat[i * 4 + 3] = card.height;
+        }
+      }
+      final status = MapBindings.instance.mapCameraToFit(
+        engine,
+        bounds.minLng,
+        bounds.minLat,
+        bounds.maxLng,
+        bounds.maxLat,
+        cardBuf,
+        cards.length,
+        padding,
+        insets?.top ?? double.nan,
+        insets?.right ?? double.nan,
+        insets?.bottom ?? double.nan,
+        insets?.left ?? double.nan,
+        bearing ?? double.nan,
+        pitch ?? double.nan,
+        outBuf,
+      );
+      if (status != MapStatus.ok) {
+        debugPrint(
+          'MapPatina: map_camera_to_fit failed: '
+          '${MapBindings.instance.lastError()}',
+        );
+        return null;
+      }
+      final out = outBuf.asTypedList(3);
+      return (lng: out[0], lat: out[1], zoom: out[2]);
+    } finally {
+      if (cards.isNotEmpty) malloc.free(cardBuf);
+      malloc.free(outBuf);
+    }
+  }
+
   void _onTick(Duration elapsed) {
     final engine = _enginePtr;
     if (engine == null) return;
+    _wakeRequested = false;
     final status = MapBindings.instance.mapRender(engine);
     if (status >= 0) {
       _recreatePending = false;
+      final lastStatus = _lastStatus;
+      if (lastStatus != null && lastStatus != status) {
+        _emitDiagnostics(
+          'render_status',
+          () => {'from': lastStatus, 'to': status},
+        );
+      }
+      _lastStatus = status;
       // Same synchronous tick, immediately after map_render -- the
       // frame-sync lock: render and projection see the exact same pose,
       // since Dart's single-threaded callback ordering guarantees no
       // map_touch call can land in between.
       _projectMarkers(engine);
       final pose = _poseBuffer.read(engine);
-      if (pose != null) _pose.value = pose;
+      // A wake with nothing to move (e.g. a hull push) still re-reads an
+      // unchanged pose, so this guards on the numbers, not identity, to
+      // avoid firing pose listeners with no movement. The settled channel
+      // below is exempt -- each settle must fire even at identical numbers.
+      if (pose != null && !_poseEquals(pose, _pose.value)) _pose.value = pose;
       // Settle edge: active (1) last tick, pose-stable (2 or 0) this tick.
       // No re-fire on 2 -> 0 -- tiles finishing is not a settle.
       if (_wasPoseActive && status != 1 && pose != null) {

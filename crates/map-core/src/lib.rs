@@ -2,6 +2,7 @@
 
 pub mod camera;
 pub mod ease;
+pub mod fit;
 pub mod inertia;
 pub mod input;
 pub mod oklab;

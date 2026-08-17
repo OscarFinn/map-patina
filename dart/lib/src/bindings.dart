@@ -108,6 +108,45 @@ typedef _MapProjectPointsDart =
       Pointer<Double> out,
     );
 
+// `card_count` is `usize` on the Rust side, like map_unproject_points' own
+// count -- IntPtr is dart:ffi's usize mirror.
+typedef _MapCameraToFitNative =
+    Int32 Function(
+      Pointer<Void> engine,
+      Double minLng,
+      Double minLat,
+      Double maxLng,
+      Double maxLat,
+      Pointer<Double> cards,
+      IntPtr cardCount,
+      Double padPx,
+      Double insetTop,
+      Double insetRight,
+      Double insetBottom,
+      Double insetLeft,
+      Double bearingDeg,
+      Double pitchDeg,
+      Pointer<Double> out,
+    );
+typedef _MapCameraToFitDart =
+    int Function(
+      Pointer<Void> engine,
+      double minLng,
+      double minLat,
+      double maxLng,
+      double maxLat,
+      Pointer<Double> cards,
+      int cardCount,
+      double padPx,
+      double insetTop,
+      double insetRight,
+      double insetBottom,
+      double insetLeft,
+      double bearingDeg,
+      double pitchDeg,
+      Pointer<Double> out,
+    );
+
 // `count` is `usize` on the Rust side (map_unproject_points), unlike
 // map_project_points' `i32` -- IntPtr is dart:ffi's usize mirror, matching
 // the same convention map_set_hulls' hull_count already uses.
@@ -428,6 +467,33 @@ abstract class MapBindings {
     Pointer<Double> out,
   );
 
+  /// Solves the pose framing a ground box plus [cardCount] fixed-size screen
+  /// boxes, writing `[lng, lat, zoom]` into [out]. Pure query -- the engine's
+  /// own camera is untouched. See [MapPatinaState.cameraToFit] for the
+  /// buffer-owning wrapper.
+  ///
+  /// [cards] is `4*cardCount` doubles, flat quads
+  /// `[lng, lat, widthPx, heightPx, ...]`, each box's bottom-middle on its
+  /// own position. Insets are all-NaN to keep the camera's current ones;
+  /// bearing/pitch are NaN to keep current. Only pitch 0 is supported.
+  int mapCameraToFit(
+    int engine,
+    double minLng,
+    double minLat,
+    double maxLng,
+    double maxLat,
+    Pointer<Double> cards,
+    int cardCount,
+    double padPx,
+    double insetTop,
+    double insetRight,
+    double insetBottom,
+    double insetLeft,
+    double bearingDeg,
+    double pitchDeg,
+    Pointer<Double> out,
+  );
+
   /// Toggles per-frame `PATINA_PERF` instrumentation for [engine].
   int mapSetPerfLogging(int engine, bool enabled);
 
@@ -507,6 +573,9 @@ class FfiMapBindings implements MapBindings {
             'map_unproject_points',
           )
           .asFunction(),
+      _mapCameraToFit = lib
+          .lookup<NativeFunction<_MapCameraToFitNative>>('map_camera_to_fit')
+          .asFunction(),
       _mapSetPerfLogging = lib
           .lookup<NativeFunction<_MapSetPerfLoggingNative>>(
             'map_set_perf_logging',
@@ -551,6 +620,7 @@ class FfiMapBindings implements MapBindings {
   final _MapTouchDart _mapTouch;
   final _MapProjectPointsDart _mapProjectPoints;
   final _MapUnprojectPointsDart _mapUnprojectPoints;
+  final _MapCameraToFitDart _mapCameraToFit;
   final _MapSetPerfLoggingDart _mapSetPerfLogging;
   final _MapSetPerfLogPathDart _mapSetPerfLogPath;
 
@@ -846,6 +916,41 @@ class FfiMapBindings implements MapBindings {
     Pointer<Void>.fromAddress(engine),
     screenXy,
     count,
+    out,
+  );
+
+  @override
+  int mapCameraToFit(
+    int engine,
+    double minLng,
+    double minLat,
+    double maxLng,
+    double maxLat,
+    Pointer<Double> cards,
+    int cardCount,
+    double padPx,
+    double insetTop,
+    double insetRight,
+    double insetBottom,
+    double insetLeft,
+    double bearingDeg,
+    double pitchDeg,
+    Pointer<Double> out,
+  ) => _mapCameraToFit(
+    Pointer<Void>.fromAddress(engine),
+    minLng,
+    minLat,
+    maxLng,
+    maxLat,
+    cards,
+    cardCount,
+    padPx,
+    insetTop,
+    insetRight,
+    insetBottom,
+    insetLeft,
+    bearingDeg,
+    pitchDeg,
     out,
   );
 

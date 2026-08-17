@@ -80,6 +80,7 @@ class RecordingMapBindings implements MapBindings {
     ),
     this.cannedProjection = const [0.0, 0.0],
     this.cannedUnprojection = const [0.0, 0.0],
+    this.cannedFit = const (lng: 0.0, lat: 0.0, zoom: 16.0),
     this.cannedNextWakeMs = -1,
     this.cannedLastError = '',
   });
@@ -98,6 +99,10 @@ class RecordingMapBindings implements MapBindings {
   /// Flat lng/lat pairs [mapUnprojectPoints] cycles through, same rule as
   /// [cannedProjection].
   List<double> cannedUnprojection;
+
+  /// Pose [mapCameraToFit] writes on every call -- fixed, never solved from
+  /// the bounds or cards it was handed.
+  ({double lng, double lat, double zoom}) cannedFit;
 
   /// Value [mapNextWakeMs] returns on every call.
   int cannedNextWakeMs;
@@ -292,6 +297,43 @@ class RecordingMapBindings implements MapBindings {
       'screenXy': screenXy.asTypedList(count * 2).toList(),
     });
     _writeFlatPairs(out, count, cannedUnprojection);
+    return MapStatus.ok;
+  }
+
+  @override
+  int mapCameraToFit(
+    int engine,
+    double minLng,
+    double minLat,
+    double maxLng,
+    double maxLat,
+    Pointer<Double> cards,
+    int cardCount,
+    double padPx,
+    double insetTop,
+    double insetRight,
+    double insetBottom,
+    double insetLeft,
+    double bearingDeg,
+    double pitchDeg,
+    Pointer<Double> out,
+  ) {
+    _record('mapCameraToFit', {
+      'engine': engine,
+      'bounds': [minLng, minLat, maxLng, maxLat],
+      'cardCount': cardCount,
+      'cards': cardCount == 0
+          ? const <double>[]
+          : cards.asTypedList(cardCount * 4).toList(),
+      'padding': padPx,
+      'insets': [insetTop, insetRight, insetBottom, insetLeft],
+      'bearing': bearingDeg,
+      'pitch': pitchDeg,
+    });
+    final buffer = out.asTypedList(3);
+    buffer[0] = cannedFit.lng;
+    buffer[1] = cannedFit.lat;
+    buffer[2] = cannedFit.zoom;
     return MapStatus.ok;
   }
 
