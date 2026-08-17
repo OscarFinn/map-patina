@@ -3,6 +3,7 @@
 //! `inertia`. Clock-free: `dt` is caller-supplied seconds.
 
 use std::f64::consts::{PI, TAU};
+use std::ops::{Add, Mul, Sub};
 
 use glam::DVec2;
 
@@ -18,6 +19,29 @@ fn ease_in_out_cubic(t: f64) -> f64 {
     }
 }
 
+/// Derivative of `ease_in_out_cubic`, `t` in `[0, 1]`.
+fn ease_in_out_cubic_prime(t: f64) -> f64 {
+    if t < 0.5 {
+        12.0 * t * t
+    } else {
+        3.0 * (2.0 - 2.0 * t).powi(2)
+    }
+}
+
+/// Momentum fade for a retargeted track's carried velocity `v0`: `g(0) = 0`,
+/// `g'(0) = 1`, `g(1) = 0`, `g'(1) = 0` -- leaves at exactly `v0`, dies with
+/// zero slope at landing. Decays as `(1-t)^3`, at least as fast as the base
+/// curve's own closing gap, so an ordinary retarget cannot cross its target
+/// -- though momentum large relative to a tiny move still can, undamped.
+fn momentum(t: f64) -> f64 {
+    t * (1.0 - t).powi(3)
+}
+
+/// Derivative of `momentum`.
+fn momentum_prime(t: f64) -> f64 {
+    (1.0 - t).powi(2) * (1.0 - 4.0 * t)
+}
+
 fn lerp(a: f64, b: f64, t: f64) -> f64 {
     a + (b - a) * t
 }
@@ -27,37 +51,59 @@ fn wrap_angle(delta: f64) -> f64 {
     (delta + PI).rem_euclid(TAU) - PI
 }
 
-/// One eased track's state: `from` -> `target` over `duration` seconds.
-/// `Copy` so ticking can read it out of its `Option` slot, advance the copy,
-/// and write it back -- no borrow held on the owning `CameraAnimator` field.
+/// One eased track's state: `from` -> `target` over `duration` seconds,
+/// carrying `v0` -- the velocity the track it replaced was moving at, zero
+/// for a fresh move. `Copy` so ticking can read it out of its `Option` slot,
+/// advance the copy, and write it back -- no borrow held on the owning
+/// `CameraAnimator` field.
 #[derive(Clone, Copy)]
 struct Track<T: Copy> {
     from: T,
     target: T,
     elapsed: f64,
     duration: f64,
+    v0: T,
 }
 
 impl<T: Copy> Track<T> {
-    fn new(from: T, target: T, duration: f64) -> Self {
+    fn new(from: T, target: T, duration: f64, v0: T) -> Self {
         Track {
             from,
             target,
             elapsed: 0.0,
             duration,
+            v0,
         }
     }
 
-    /// Advances by `dt`; returns this tick's eased progress in `[0, 1]` and
-    /// whether the track just landed. Non-positive duration lands on the
-    /// first call.
+    /// Advances by `dt`; returns this tick's raw normalized progress
+    /// (`elapsed / duration`, clamped to `1.0`) and whether the track just
+    /// landed. Non-positive duration lands on the first call.
     fn advance(&mut self, dt: f64) -> (f64, bool) {
         self.elapsed += dt;
         if self.duration <= 0.0 || self.elapsed >= self.duration {
             (1.0, true)
         } else {
-            (ease_in_out_cubic(self.elapsed / self.duration), false)
+            (self.elapsed / self.duration, false)
         }
+    }
+}
+
+impl<T> Track<T>
+where
+    T: Copy + Default + Add<Output = T> + Sub<Output = T> + Mul<f64, Output = T>,
+{
+    /// Analytic velocity at the track's current elapsed time: the base
+    /// curve's own slope plus the carried momentum term's, so a track that
+    /// already carries momentum folds it into the result. Zero for a
+    /// non-positive duration, which has no rate to carry forward.
+    fn velocity(&self) -> T {
+        if self.duration <= 0.0 {
+            return T::default();
+        }
+        let t = (self.elapsed / self.duration).min(1.0);
+        (self.target - self.from) * (ease_in_out_cubic_prime(t) / self.duration)
+            + self.v0 * momentum_prime(t)
     }
 }
 
@@ -92,9 +138,11 @@ impl CameraAnimator {
     }
 
     /// Starts (or retargets) every fed track, from `camera`'s live value to
-    /// its clamped target, over `duration_s`. A track already animating is
-    /// replaced: it restarts from the camera's current value, not its old
-    /// `from` -- no velocity blend, an accepted retarget discontinuity.
+    /// its clamped target, over `duration_s`. A track already animating
+    /// restarts from the camera's current value but carries that track's
+    /// velocity forward as the new track's `v0` (see `Track::velocity`), so
+    /// the new curve leaves at the rate the outgoing one was moving rather
+    /// than snapping to rest. A fresh track starts at `v0` zero.
     ///
     /// Targets are clamped through `Camera::set_pose`'s own zoom/pitch rules
     /// on a scratch copy, so mid-flight values never leave range. Bearing
@@ -114,21 +162,26 @@ impl CameraAnimator {
         let clamped = probe.pose();
 
         if targets.centre.is_some() {
-            self.centre = Some(Track::new(current.centre, clamped.centre, duration_s));
+            let v0 = self.centre.map_or(DVec2::ZERO, |track| track.velocity());
+            self.centre = Some(Track::new(current.centre, clamped.centre, duration_s, v0));
         }
         if targets.zoom.is_some() {
-            self.zoom = Some(Track::new(current.zoom, clamped.zoom, duration_s));
+            let v0 = self.zoom.map_or(0.0, |track| track.velocity());
+            self.zoom = Some(Track::new(current.zoom, clamped.zoom, duration_s, v0));
         }
         if targets.bearing.is_some() {
             let delta = wrap_angle(clamped.bearing - current.bearing);
+            let v0 = self.bearing.map_or(0.0, |track| track.velocity());
             self.bearing = Some(Track::new(
                 current.bearing,
                 current.bearing + delta,
                 duration_s,
+                v0,
             ));
         }
         if targets.pitch.is_some() {
-            self.pitch = Some(Track::new(current.pitch, clamped.pitch, duration_s));
+            let v0 = self.pitch.map_or(0.0, |track| track.velocity());
+            self.pitch = Some(Track::new(current.pitch, clamped.pitch, duration_s, v0));
         }
     }
 
@@ -146,7 +199,8 @@ impl CameraAnimator {
             pose.centre = if landed {
                 track.target
             } else {
-                track.from.lerp(track.target, t)
+                track.from.lerp(track.target, ease_in_out_cubic(t))
+                    + track.v0 * (track.duration * momentum(t))
             };
             self.centre = if landed { None } else { Some(track) };
             active |= !landed;
@@ -157,7 +211,8 @@ impl CameraAnimator {
             pose.zoom = if landed {
                 track.target
             } else {
-                lerp(track.from, track.target, t)
+                lerp(track.from, track.target, ease_in_out_cubic(t))
+                    + track.v0 * (track.duration * momentum(t))
             };
             self.zoom = if landed { None } else { Some(track) };
             active |= !landed;
@@ -168,7 +223,8 @@ impl CameraAnimator {
             pose.bearing = if landed {
                 track.target
             } else {
-                lerp(track.from, track.target, t)
+                lerp(track.from, track.target, ease_in_out_cubic(t))
+                    + track.v0 * (track.duration * momentum(t))
             };
             self.bearing = if landed { None } else { Some(track) };
             active |= !landed;
@@ -179,7 +235,8 @@ impl CameraAnimator {
             pose.pitch = if landed {
                 track.target
             } else {
-                lerp(track.from, track.target, t)
+                lerp(track.from, track.target, ease_in_out_cubic(t))
+                    + track.v0 * (track.duration * momentum(t))
             };
             self.pitch = if landed { None } else { Some(track) };
             active |= !landed;
@@ -552,5 +609,312 @@ mod tests {
             cross.abs() < 1e-12,
             "centre left the straight line: cross={cross}"
         );
+    }
+
+    #[test]
+    fn fresh_move_samples_match_the_plain_ease_formula_exactly() {
+        let mut cam = camera();
+        let mut animator = CameraAnimator::new();
+        let start = cam.pose().centre;
+        let target = start + DVec2::new(0.08, -0.05);
+        let duration = 1.0;
+        animator.ease(
+            &cam,
+            EaseTargets {
+                centre: Some(target),
+                ..Default::default()
+            },
+            duration,
+        );
+
+        let mut elapsed: f64 = 0.0;
+        for _ in 0..6 {
+            animator.tick(&mut cam, 0.1);
+            elapsed += 0.1;
+            let expected = start.lerp(target, ease_in_out_cubic(elapsed / duration));
+            assert_eq!(
+                cam.pose().centre,
+                expected,
+                "a fresh move (v0 = 0) must match the plain ease formula exactly"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_velocity_retarget_matches_the_plain_ease_formula_exactly() {
+        let mut cam = camera();
+        let mut animator = CameraAnimator::new();
+        let start = cam.pose().centre;
+        animator.ease(
+            &cam,
+            EaseTargets {
+                centre: Some(start + DVec2::new(0.02, 0.03)),
+                ..Default::default()
+            },
+            1.0,
+        );
+        // Retargeted before its first tick: the outgoing track's sampled
+        // velocity at elapsed = 0 is exactly zero, so this track's v0 is
+        // zero too.
+        let target = start + DVec2::new(-0.05, 0.09);
+        let duration = 1.0;
+        animator.ease(
+            &cam,
+            EaseTargets {
+                centre: Some(target),
+                ..Default::default()
+            },
+            duration,
+        );
+
+        let mut elapsed: f64 = 0.0;
+        for _ in 0..6 {
+            animator.tick(&mut cam, 0.1);
+            elapsed += 0.1;
+            let expected = start.lerp(target, ease_in_out_cubic(elapsed / duration));
+            assert_eq!(
+                cam.pose().centre,
+                expected,
+                "a zero-velocity retarget must match the plain ease formula exactly"
+            );
+        }
+    }
+
+    #[test]
+    fn retargeted_track_leaves_at_its_sampled_velocity_and_lands_exactly() {
+        let mut cam = camera();
+        let mut animator = CameraAnimator::new();
+        let start = cam.pose().centre;
+
+        animator.ease(
+            &cam,
+            EaseTargets {
+                centre: Some(start + DVec2::new(0.2, 0.0)),
+                ..Default::default()
+            },
+            1.0,
+        );
+        animator.tick(&mut cam, 0.4);
+
+        let retarget_from = cam.pose().centre;
+        let sampled_v0 = animator.centre.expect("track still live").velocity();
+        let target = retarget_from + DVec2::new(-0.1, 0.15);
+        animator.ease(
+            &cam,
+            EaseTargets {
+                centre: Some(target),
+                ..Default::default()
+            },
+            1.0,
+        );
+        assert_eq!(
+            cam.pose().centre,
+            retarget_from,
+            "retarget must not jump the camera"
+        );
+
+        // Finite-difference the curve's own initial slope against v0.
+        let tiny_dt = 1e-6;
+        animator.tick(&mut cam, tiny_dt);
+        let measured_velocity = (cam.pose().centre - retarget_from) / tiny_dt;
+        assert!(
+            (measured_velocity - sampled_v0).length() < 1e-3,
+            "measured {measured_velocity:?} vs sampled v0 {sampled_v0:?}"
+        );
+
+        while animator.tick(&mut cam, 0.2) {}
+        assert_eq!(
+            cam.pose().centre,
+            target,
+            "the momentum term must vanish at landing"
+        );
+    }
+
+    #[test]
+    fn reversing_direction_keeps_the_perpendicular_axis_exactly_fixed() {
+        let mut cam = camera();
+        let mut animator = CameraAnimator::new();
+        let start = cam.pose().centre;
+
+        animator.ease(
+            &cam,
+            EaseTargets {
+                centre: Some(start + DVec2::new(0.2, 0.0)),
+                ..Default::default()
+            },
+            1.0,
+        );
+        animator.tick(&mut cam, 0.5);
+        assert_ne!(cam.pose().centre.x, start.x);
+
+        // Retarget straight back along the same axis: v0 is purely +x, the
+        // new base motion purely -x -- y must never move.
+        animator.ease(
+            &cam,
+            EaseTargets {
+                centre: Some(start + DVec2::new(-0.2, 0.0)),
+                ..Default::default()
+            },
+            1.0,
+        );
+
+        let mut elapsed: f64 = 0.0;
+        while animator.tick(&mut cam, 0.05) {
+            elapsed += 0.05;
+            assert_eq!(cam.pose().centre.y, start.y, "y moved at elapsed={elapsed}");
+            assert!(elapsed < 5.0, "track never finished");
+        }
+        assert_eq!(cam.pose().centre.y, start.y);
+    }
+
+    #[test]
+    fn retargeting_perpendicular_shows_the_carried_velocity_pulling_off_axis() {
+        let mut cam = camera();
+        let mut animator = CameraAnimator::new();
+        let start = cam.pose().centre;
+
+        animator.ease(
+            &cam,
+            EaseTargets {
+                centre: Some(start + DVec2::new(0.2, 0.0)),
+                ..Default::default()
+            },
+            1.0,
+        );
+        animator.tick(&mut cam, 0.5);
+
+        // Retarget to a point due north: the base path from here is pure y,
+        // but the carried +x velocity must still show up before the
+        // momentum term fades out.
+        let retarget_from = cam.pose().centre;
+        let target = DVec2::new(retarget_from.x, retarget_from.y + 0.1);
+        animator.ease(
+            &cam,
+            EaseTargets {
+                centre: Some(target),
+                ..Default::default()
+            },
+            1.0,
+        );
+
+        let mut saw_x_excursion = false;
+        while animator.tick(&mut cam, 0.05) {
+            if (cam.pose().centre.x - retarget_from.x).abs() > 1e-9 {
+                saw_x_excursion = true;
+            }
+        }
+        assert!(
+            saw_x_excursion,
+            "expected the carried x-velocity to show up mid-move"
+        );
+        assert_eq!(cam.pose().centre, target);
+    }
+
+    #[test]
+    fn retarget_of_a_retarget_carries_the_momentum_terms_own_contribution() {
+        let mut cam = camera();
+        let mut animator = CameraAnimator::new();
+        let start = cam.pose().centre;
+
+        // First move: fresh, so its own carried v0 is zero.
+        animator.ease(
+            &cam,
+            EaseTargets {
+                centre: Some(start + DVec2::new(0.2, 0.0)),
+                ..Default::default()
+            },
+            1.0,
+        );
+        animator.tick(&mut cam, 0.5);
+
+        // Retarget once: this track's v0 is the first track's nonzero
+        // velocity, so it carries a momentum term of its own.
+        let second_from = cam.pose().centre;
+        animator.ease(
+            &cam,
+            EaseTargets {
+                centre: Some(second_from + DVec2::new(0.0, 0.15)),
+                ..Default::default()
+            },
+            1.0,
+        );
+        animator.tick(&mut cam, 0.3);
+
+        let track = animator.centre.expect("track still live");
+        assert_ne!(
+            track.v0,
+            DVec2::ZERO,
+            "second track must carry a nonzero v0 for this test to be meaningful"
+        );
+
+        let t = track.elapsed / track.duration;
+        let base_term = (track.target - track.from) * (ease_in_out_cubic_prime(t) / track.duration);
+        let momentum_term = track.v0 * momentum_prime(t);
+        let expected = base_term + momentum_term;
+
+        assert_eq!(
+            track.velocity(),
+            expected,
+            "sampled velocity must equal base-term + momentum-term"
+        );
+        assert_ne!(
+            momentum_term,
+            DVec2::ZERO,
+            "the fade term's own contribution must be nonzero here"
+        );
+        assert_ne!(
+            track.velocity(),
+            base_term,
+            "omitting the momentum term must change the sampled velocity"
+        );
+    }
+
+    #[test]
+    fn aligned_retarget_with_comparable_momentum_never_exceeds_target() {
+        for scale in [1.0, 2.0] {
+            let mut cam = camera();
+            let mut animator = CameraAnimator::new();
+            let start = cam.pose().zoom;
+            let first_move = 0.5;
+
+            // Build carried velocity partway through a first move.
+            animator.ease(
+                &cam,
+                EaseTargets {
+                    zoom: Some(start + first_move),
+                    ..Default::default()
+                },
+                1.0,
+            );
+            animator.tick(&mut cam, 0.5);
+
+            // Retarget aligned (same direction) by `scale` times the first
+            // move's own length -- momentum comparable to (or double) the
+            // new move's scale.
+            let retarget_from = cam.pose().zoom;
+            let target = retarget_from + scale * first_move;
+            let duration = 1.0;
+            animator.ease(
+                &cam,
+                EaseTargets {
+                    zoom: Some(target),
+                    ..Default::default()
+                },
+                duration,
+            );
+
+            let dt = 0.001;
+            let mut elapsed = 0.0;
+            while elapsed < duration + dt {
+                animator.tick(&mut cam, dt);
+                elapsed += dt;
+                let now = cam.pose().zoom;
+                assert!(
+                    now <= target + 1e-9,
+                    "scale={scale}: overshot target: {now} > {target}"
+                );
+            }
+            assert_eq!(cam.pose().zoom, target, "scale={scale}: must land exactly");
+        }
     }
 }
