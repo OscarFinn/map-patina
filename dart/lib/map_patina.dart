@@ -1,6 +1,7 @@
 /// Public entry point: the map widget and its ffi bindings.
 library;
 
+export 'src/attribution.dart';
 export 'src/bindings.dart';
 export 'src/fit.dart';
 export 'src/hulls.dart';
