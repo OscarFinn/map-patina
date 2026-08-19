@@ -45,6 +45,7 @@ import 'dart:ui' show Color;
 
 import 'bindings.dart';
 import 'hulls.dart';
+import 'location.dart';
 import 'patina.dart';
 import 'style.dart';
 
@@ -80,6 +81,8 @@ class RecordingMapBindings implements MapBindings {
     ),
     this.cannedProjection = const [0.0, 0.0],
     this.cannedUnprojection = const [0.0, 0.0],
+    this.cannedDotVertices = const [0.0, 0.0],
+    this.cannedConeVertices = const [0.0, 0.0],
     this.cannedFit = const (lng: 0.0, lat: 0.0, zoom: 16.0),
     this.cannedNextWakeMs = -1,
     this.cannedLastError = '',
@@ -99,6 +102,14 @@ class RecordingMapBindings implements MapBindings {
   /// Flat lng/lat pairs [mapUnprojectPoints] cycles through, same rule as
   /// [cannedProjection].
   List<double> cannedUnprojection;
+
+  /// Flat x/y pairs [mapGetLocationVertices] cycles through into the dot
+  /// buffer, same rule as [cannedProjection].
+  List<double> cannedDotVertices;
+
+  /// Flat x/y pairs [mapGetLocationVertices] cycles through into the cone
+  /// buffer, same rule as [cannedProjection].
+  List<double> cannedConeVertices;
 
   /// Pose [mapCameraToFit] writes on every call -- fixed, never solved from
   /// the bounds or cards it was handed.
@@ -214,6 +225,48 @@ class RecordingMapBindings implements MapBindings {
   @override
   int mapSetBaseColor(int engine, Color color) {
     _record('mapSetBaseColor', {'engine': engine, 'color': color});
+    return MapStatus.ok;
+  }
+
+  @override
+  int mapSetLocation(
+    int engine, {
+    required double lng,
+    required double lat,
+    required double accuracyM,
+    double? headingDeg,
+  }) {
+    _record('mapSetLocation', {
+      'engine': engine,
+      'lng': lng,
+      'lat': lat,
+      'accuracyM': accuracyM,
+      'headingDeg': headingDeg,
+    });
+    return MapStatus.ok;
+  }
+
+  @override
+  int mapClearLocation(int engine) {
+    _record('mapClearLocation', {'engine': engine});
+    return MapStatus.ok;
+  }
+
+  @override
+  int mapSetLocationVisible(int engine, bool visible) {
+    _record('mapSetLocationVisible', {'engine': engine, 'visible': visible});
+    return MapStatus.ok;
+  }
+
+  @override
+  int mapGetLocationVertices(
+    int engine,
+    Pointer<Double> dotOut,
+    Pointer<Double> coneOut,
+  ) {
+    _record('mapGetLocationVertices', {'engine': engine});
+    _writeFlatPairs(dotOut, kLocationDotVertexCount, cannedDotVertices);
+    _writeFlatPairs(coneOut, kLocationConeVertexCount, cannedConeVertices);
     return MapStatus.ok;
   }
 

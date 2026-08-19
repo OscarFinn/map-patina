@@ -19,6 +19,7 @@ import 'package:flutter/widgets.dart';
 import 'bindings.dart';
 import 'fit.dart';
 import 'hulls.dart';
+import 'location.dart';
 import 'patina.dart';
 import 'style.dart';
 
@@ -166,6 +167,20 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   final ValueNotifier<MarkerProjection?> _projections =
       ValueNotifier<MarkerProjection?>(null);
 
+  // The location puck's own reused-buffer vertex query -- independent of
+  // _markerBuffers/_slotA/_slotB, which stay scoped to widget.markerPoints
+  // (mounting the puck must never perturb the marker overlay's own
+  // identity-token pairing).
+  final LocationVertexBuffers _locationVertexBuffers = LocationVertexBuffers();
+  // Copy-out targets for _locationVertexBuffers' reused native buffers --
+  // fixed length (the vertex counts never change), refilled every tick
+  // rather than reallocated, so _puckVertices always publishes a stable
+  // snapshot rather than a view that the next query() call mutates in place.
+  final Float64List _dotTarget = Float64List(kLocationDotVertexCount * 2);
+  final Float64List _coneTarget = Float64List(kLocationConeVertexCount * 2);
+  final ValueNotifier<LocationPuckVertices?> _puckVertices =
+      ValueNotifier<LocationPuckVertices?>(null);
+
   final ValueNotifier<MapPose?> _pose = ValueNotifier<MapPose?>(null);
   final ValueNotifier<MapPose?> _settledPose = ValueNotifier<MapPose?>(null);
 
@@ -223,11 +238,34 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // app has never called setHullStyles: the default is correct.
   List<HullStyle>? _lastSetHullStyles;
 
+  // Last location fix the app set, reapplied on engineCreated -- a
+  // recreated engine boots with no fix (matching how an unset field is
+  // already correct across every other cached setter here). Null means no
+  // fix is currently set, whether because setLocation was never called or
+  // clearLocation cleared it -- a fresh engine's default is the same
+  // either way, so the two collapse to one representation.
+  ({double lng, double lat, double accuracyM, double? headingDeg})?
+  _lastSetLocation;
+
+  // Last location-visibility flag the app set, reapplied on engineCreated --
+  // a recreated engine boots with the circle off (see set_location_visible's
+  // default), the same "unset field is correct" reasoning as every other
+  // cached setter here. Null means never called.
+  bool? _lastLocationVisible;
+
   /// Previous tick's projected marker points, paired with the exact
   /// [MapPatina.markerPoints] list they were computed from -- see
   /// [MarkerProjection]. Null while there's no previous tick yet (fresh
   /// engine) or [MapPatina.markerPoints] is off.
   ValueListenable<MarkerProjection?> get projections => _projections;
+
+  /// This tick's location-puck vertices -- see [LocationPuckVertices].
+  /// Consumed by the package's own `LocationPuckDot`/`LocationPuckCone`
+  /// widgets, each constructed with a handle to this state; the app itself
+  /// has no reason to read this directly, only [setLocation]/
+  /// [clearLocation]/[setLocationVisible].
+  ValueListenable<LocationPuckVertices?> get locationPuckVertices =>
+      _puckVertices;
 
   /// Current tick's camera pose -- live, no delay buffer (unlike
   /// [projections], which is pixel-locked to the compositor). Null while
@@ -317,6 +355,17 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
         if (hulls != null) _writeHulls(hulls);
         final hullStyles = _lastSetHullStyles;
         if (hullStyles != null) _writeHullStyles(hullStyles);
+        final location = _lastSetLocation;
+        if (location != null) {
+          _writeLocation(
+            lng: location.lng,
+            lat: location.lat,
+            accuracyM: location.accuracyM,
+            headingDeg: location.headingDeg,
+          );
+        }
+        final locationVisible = _lastLocationVisible;
+        if (locationVisible != null) _writeLocationVisible(locationVisible);
         _startTicker();
         _emitDiagnostics('wake', () => const {'source': 'surface_created'});
       case 'surfaceDestroyed':
@@ -340,6 +389,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     _pose.value = null;
     _settledPose.value = null;
     _wasPoseActive = true;
+    _puckVertices.value = null;
   }
 
   void _startTicker() {
@@ -643,6 +693,114 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     _requestWake('hull_styles');
   }
 
+  // No engine, no-op -- callers already guard on _enginePtr where that
+  // distinction matters (matches _writeStyle).
+  void _writeLocation({
+    required double lng,
+    required double lat,
+    required double accuracyM,
+    double? headingDeg,
+  }) {
+    final engine = _enginePtr;
+    if (engine == null) return;
+    final status = MapBindings.instance.mapSetLocation(
+      engine,
+      lng: lng,
+      lat: lat,
+      accuracyM: accuracyM,
+      headingDeg: headingDeg,
+    );
+    if (status != MapStatus.ok) {
+      debugPrint(
+        'MapPatina: map_set_location failed: ${MapBindings.instance.lastError()}',
+      );
+    }
+  }
+
+  /// Sets the map's current location fix: the accuracy circle the engine
+  /// draws (ground-space, subject to [setLocationVisible]), plus the dot/
+  /// cone vertices [locationPuckVertices] publishes for the package's own
+  /// puck widgets. [accuracyM] is the fix's accuracy radius in metres;
+  /// [headingDeg] null means no valid heading. Remembered and reapplied
+  /// across engine recreation -- see [_lastSetLocation].
+  void setLocation({
+    required double lng,
+    required double lat,
+    required double accuracyM,
+    double? headingDeg,
+  }) {
+    _lastSetLocation = (
+      lng: lng,
+      lat: lat,
+      accuracyM: accuracyM,
+      headingDeg: headingDeg,
+    );
+    if (_enginePtr == null) return;
+    _writeLocation(
+      lng: lng,
+      lat: lat,
+      accuracyM: accuracyM,
+      headingDeg: headingDeg,
+    );
+    // A location write only shows once a frame renders -- same wake guard
+    // as setStyle/setCamera/setInsets.
+    _requestWake('location');
+  }
+
+  // No engine, no-op -- callers already guard on _enginePtr where that
+  // distinction matters (matches _writeLocation).
+  void _writeClearLocation() {
+    final engine = _enginePtr;
+    if (engine == null) return;
+    final status = MapBindings.instance.mapClearLocation(engine);
+    if (status != MapStatus.ok) {
+      debugPrint(
+        'MapPatina: map_clear_location failed: '
+        '${MapBindings.instance.lastError()}',
+      );
+    }
+  }
+
+  /// Clears the map's location fix: the accuracy circle stops drawing and
+  /// [locationPuckVertices] publishes an every-point-NaN snapshot from the
+  /// next tick. Remembered (as "no fix") and reapplied across engine
+  /// recreation, same as [setLocation].
+  void clearLocation() {
+    _lastSetLocation = null;
+    if (_enginePtr == null) return;
+    _writeClearLocation();
+    _requestWake('location');
+  }
+
+  // No engine, no-op -- callers already guard on _enginePtr where that
+  // distinction matters (matches _writeLocation).
+  void _writeLocationVisible(bool visible) {
+    final engine = _enginePtr;
+    if (engine == null) return;
+    final status = MapBindings.instance.mapSetLocationVisible(engine, visible);
+    if (status != MapStatus.ok) {
+      debugPrint(
+        'MapPatina: map_set_location_visible failed: '
+        '${MapBindings.instance.lastError()}',
+      );
+    }
+  }
+
+  /// Toggles whether the engine draws the accuracy circle: the
+  /// location-puck dot widget's own lifecycle switch, on while it's mounted
+  /// and off once it isn't -- an app has no reason to call this directly.
+  /// Independent of [setLocation]/[clearLocation]: the circle draws only
+  /// while this is `true` AND a location is set. Remembered and reapplied
+  /// across engine recreation, same as every other cached setter here.
+  void setLocationVisible(bool visible) {
+    _lastLocationVisible = visible;
+    if (_enginePtr == null) return;
+    _writeLocationVisible(visible);
+    // A visibility write only shows once a frame renders -- same wake guard
+    // as setLocation/setStyle/setCamera/setInsets.
+    _requestWake('location_visible');
+  }
+
   /// Unprojects [screenXy] (flat logical-px `[x0, y0, x1, y1, ...]`, same
   /// unit as pointer events) to lng/lat degree pairs at the camera's
   /// current pose, or null with no live engine -- mirrors [setCamera]'s
@@ -761,6 +919,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
       // since Dart's single-threaded callback ordering guarantees no
       // map_touch call can land in between.
       _projectMarkers(engine);
+      _projectLocationVertices(engine);
       final pose = _poseBuffer.read(engine);
       // A wake with nothing to move (e.g. a hull push) still re-reads an
       // unchanged pose, so this guards on the numbers, not identity, to
@@ -862,6 +1021,34 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
           : MarkerProjection(publishPositions, publishSource!);
     }
     _writeToA = !writeToA;
+  }
+
+  /// Queries the engine for this tick's location-puck vertices (all the
+  /// geometry -- dot ring, cone fan -- is the engine's own work; see
+  /// `map_core::puck`) and publishes [locationPuckVertices]. Same
+  /// tick-cadence, reused-buffer route [_projectMarkers] uses for
+  /// [MapPatina.markerPoints], scoped to its own buffer/notifier so
+  /// mounting the puck can never perturb the marker overlay's own
+  /// identity-token pairing; copies out of the reused native buffers before
+  /// publishing so a later tick's query can't mutate an already-published
+  /// snapshot out from under a painter. No delay-buffer ping-pong (unlike
+  /// [_projectMarkers]'s Android/iOS split): the puck is a soft, slow-moving
+  /// placeholder, not pixel-locked to a hit-test. Skips the query entirely
+  /// with no location set -- the engine would only hand back every point
+  /// NaN, so publishing null here directly is the same outcome for less
+  /// per-tick FFI cost.
+  void _projectLocationVertices(int engine) {
+    if (_lastSetLocation == null) {
+      _puckVertices.value = null;
+      return;
+    }
+    _locationVertexBuffers.query(engine);
+    _dotTarget.setAll(0, _locationVertexBuffers.dotPoints);
+    _coneTarget.setAll(0, _locationVertexBuffers.conePoints);
+    _puckVertices.value = LocationPuckVertices(
+      dotPoints: _dotTarget,
+      conePoints: _coneTarget,
+    );
   }
 
   /// Reprojects [MapPatina.markerPoints] outside the tick cadence -- content
@@ -1053,6 +1240,8 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     _channel.setMethodCallHandler(null);
     _markerBuffers.dispose();
     _projections.dispose();
+    _locationVertexBuffers.dispose();
+    _puckVertices.dispose();
     _poseBuffer.dispose();
     _pose.dispose();
     _settledPose.dispose();

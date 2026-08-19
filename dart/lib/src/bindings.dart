@@ -280,6 +280,41 @@ typedef _MapSetHullStylesNative =
 typedef _MapSetHullStylesDart =
     int Function(Pointer<Void> engine, Pointer<Uint8> styles, int styleCount);
 
+typedef _MapSetLocationNative =
+    Int32 Function(
+      Pointer<Void> engine,
+      Double lng,
+      Double lat,
+      Float accuracyM,
+      Float headingDeg,
+    );
+typedef _MapSetLocationDart =
+    int Function(
+      Pointer<Void> engine,
+      double lng,
+      double lat,
+      double accuracyM,
+      double headingDeg,
+    );
+
+typedef _MapSetLocationVisibleNative =
+    Int32 Function(Pointer<Void> engine, Int32 visible);
+typedef _MapSetLocationVisibleDart =
+    int Function(Pointer<Void> engine, int visible);
+
+typedef _MapGetLocationVerticesNative =
+    Int32 Function(
+      Pointer<Void> engine,
+      Pointer<Double> dotOut,
+      Pointer<Double> coneOut,
+    );
+typedef _MapGetLocationVerticesDart =
+    int Function(
+      Pointer<Void> engine,
+      Pointer<Double> dotOut,
+      Pointer<Double> coneOut,
+    );
+
 typedef _MapSetPatinaCellsNative =
     Int32 Function(
       Pointer<Void> engine,
@@ -426,6 +461,32 @@ abstract class MapBindings {
   /// following.
   int mapSetBaseColor(int engine, Color color);
 
+  /// Replaces [engine]'s location fix wholesale -- see
+  /// [MapPatinaState.setLocation]. [headingDeg] null means no valid heading.
+  int mapSetLocation(
+    int engine, {
+    required double lng,
+    required double lat,
+    required double accuracyM,
+    double? headingDeg,
+  });
+
+  /// Clears [engine]'s location fix -- see [MapPatinaState.clearLocation].
+  int mapClearLocation(int engine);
+
+  /// Toggles whether [engine] draws the accuracy circle -- see
+  /// [MapPatinaState.setLocationVisible].
+  int mapSetLocationVisible(int engine, bool visible);
+
+  /// Writes this frame's location-puck vertices, screen-space logical px,
+  /// flat xy pairs: [dotOut] gets [kLocationDotVertexCount] pairs, [coneOut]
+  /// gets [kLocationConeVertexCount] pairs -- see [LocationVertexBuffers].
+  int mapGetLocationVertices(
+    int engine,
+    Pointer<Double> dotOut,
+    Pointer<Double> coneOut,
+  );
+
   /// Replaces [engine]'s patina strength field wholesale -- see
   /// [PatinaCell]. An empty list clears the field.
   int mapSetPatinaCells(int engine, List<PatinaCell> cells);
@@ -538,6 +599,19 @@ class FfiMapBindings implements MapBindings {
       _mapSetBaseColor = lib
           .lookup<NativeFunction<_MapSetBaseColorNative>>('map_set_base_color')
           .asFunction(),
+      _mapSetLocation = lib
+          .lookup<NativeFunction<_MapSetLocationNative>>('map_set_location')
+          .asFunction(),
+      _mapSetLocationVisible = lib
+          .lookup<NativeFunction<_MapSetLocationVisibleNative>>(
+            'map_set_location_visible',
+          )
+          .asFunction(),
+      _mapGetLocationVertices = lib
+          .lookup<NativeFunction<_MapGetLocationVerticesNative>>(
+            'map_get_location_vertices',
+          )
+          .asFunction(),
       _mapSetPatinaCells = lib
           .lookup<NativeFunction<_MapSetPatinaCellsNative>>(
             'map_set_patina_cells',
@@ -611,6 +685,9 @@ class FfiMapBindings implements MapBindings {
   final _MapSetStyleDart _mapSetStyle;
   final _MapSetThemeDart _mapSetTheme;
   final _MapSetBaseColorDart _mapSetBaseColor;
+  final _MapSetLocationDart _mapSetLocation;
+  final _MapSetLocationVisibleDart _mapSetLocationVisible;
+  final _MapGetLocationVerticesDart _mapGetLocationVertices;
   final _MapSetPatinaCellsDart _mapSetPatinaCells;
   final _MapSetHullsDart _mapSetHulls;
   final _MapSetHullStylesDart _mapSetHullStyles;
@@ -705,6 +782,48 @@ class FfiMapBindings implements MapBindings {
     color.r,
     color.g,
     color.b,
+  );
+
+  @override
+  int mapSetLocation(
+    int engine, {
+    required double lng,
+    required double lat,
+    required double accuracyM,
+    double? headingDeg,
+  }) => _mapSetLocation(
+    Pointer<Void>.fromAddress(engine),
+    lng,
+    lat,
+    accuracyM,
+    headingDeg ?? double.nan,
+  );
+
+  @override
+  int mapClearLocation(int engine) => _mapSetLocation(
+    Pointer<Void>.fromAddress(engine),
+    double.nan,
+    double.nan,
+    double.nan,
+    double.nan,
+  );
+
+  @override
+  int mapSetLocationVisible(int engine, bool visible) =>
+      _mapSetLocationVisible(
+        Pointer<Void>.fromAddress(engine),
+        visible ? 1 : 0,
+      );
+
+  @override
+  int mapGetLocationVertices(
+    int engine,
+    Pointer<Double> dotOut,
+    Pointer<Double> coneOut,
+  ) => _mapGetLocationVertices(
+    Pointer<Void>.fromAddress(engine),
+    dotOut,
+    coneOut,
   );
 
   @override

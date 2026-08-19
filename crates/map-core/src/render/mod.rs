@@ -27,6 +27,7 @@
 //! still-loading tile's region falls back to that ancestor's content
 //! instead of a hole.
 
+mod accuracy_circle;
 mod gpu_tile;
 mod hull_debug;
 mod hull_fill;
@@ -66,6 +67,7 @@ use gpu_tile::GpuTile;
 use strength_field::PatinaMesh;
 use tile_cache::TileCache;
 
+pub use accuracy_circle::LocationPuck;
 pub use hull_outline::HullFit;
 pub use hull_ramp::HullStyleEntry;
 pub use hulls::{Hull, HullAlign};
@@ -379,6 +381,24 @@ pub struct Engine {
 
     fill_pipeline: RenderPipeline,
 
+    /// Accuracy-circle pass's static unit-circle geometry (see
+    /// `accuracy_circle::build_mesh`) -- never rebuilt; only the per-frame
+    /// placement immediate varies.
+    accuracy_circle_mesh: accuracy_circle::CircleMesh,
+    accuracy_circle_fill_pipeline: RenderPipeline,
+    accuracy_circle_edge_pipeline: RenderPipeline,
+    /// Current location fix -- the puck vertex query (`puck::dot_vertices`/
+    /// `cone_vertices`) always reflects this regardless of
+    /// `location_visible`; the accuracy-circle pass additionally requires
+    /// `location_visible` before it draws (see `encode_pass`). `None` before
+    /// the first `set_location` call or after a clear.
+    location: Option<LocationPuck>,
+    /// Whether the accuracy-circle pass may draw at all, toggled by
+    /// `set_location_visible` -- the location-puck dot widget's own
+    /// lifecycle switch, set on attach and cleared on detach. Default off:
+    /// a fresh engine draws no circle until something asks for one.
+    location_visible: bool,
+
     /// Patina LUT texture: fixed 256 x `Paint::COUNT`, rewritten wholesale by
     /// `rebake_lut` on every palette/theme change. No resize interplay, unlike
     /// the strength target.
@@ -433,6 +453,10 @@ struct Pipelines {
     band_overlay_pipeline: RenderPipeline,
 
     fill_pipeline: RenderPipeline,
+
+    accuracy_circle_mesh: accuracy_circle::CircleMesh,
+    accuracy_circle_fill_pipeline: RenderPipeline,
+    accuracy_circle_edge_pipeline: RenderPipeline,
 
     lut_texture: Texture,
     lut_bind_group: BindGroup,
@@ -809,6 +833,10 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
         multiview_mask: None,
     });
 
+    let accuracy_circle_mesh = accuracy_circle::build_mesh(device);
+    let accuracy_circle_fill_pipeline = accuracy_circle::build_fill_pipeline(device, color_format);
+    let accuracy_circle_edge_pipeline = accuracy_circle::build_edge_pipeline(device, color_format);
+
     let unit_quad_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("Unit Quad Vertex Buffer"),
         contents: bytemuck::cast_slice(&UNIT_QUAD_VERTICES),
@@ -931,6 +959,10 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
         band_overlay_pipeline,
 
         fill_pipeline,
+
+        accuracy_circle_mesh,
+        accuracy_circle_fill_pipeline,
+        accuracy_circle_edge_pipeline,
 
         lut_texture,
         lut_bind_group,
@@ -1120,6 +1152,12 @@ impl Engine {
 
             fill_pipeline: pipelines.fill_pipeline,
 
+            accuracy_circle_mesh: pipelines.accuracy_circle_mesh,
+            accuracy_circle_fill_pipeline: pipelines.accuracy_circle_fill_pipeline,
+            accuracy_circle_edge_pipeline: pipelines.accuracy_circle_edge_pipeline,
+            location: None,
+            location_visible: false,
+
             lut_texture: pipelines.lut_texture,
             lut_bind_group: pipelines.lut_bind_group,
             palette_srgb_target: pipelines.palette_srgb_target,
@@ -1281,6 +1319,30 @@ impl Engine {
     /// product-API stability guarantee.
     pub fn hulls(&self) -> &[Hull] {
         &self.hulls
+    }
+
+    /// Replaces the engine's location fix wholesale: `None` clears it. The
+    /// accuracy-circle pass and the puck vertex query both take effect from
+    /// the next frame/call; the circle also requires `location_visible` (see
+    /// `set_location_visible`).
+    pub fn set_location(&mut self, location: Option<LocationPuck>) {
+        self.location = location;
+    }
+
+    /// Current location fix, `None` before the first `set_location` call or
+    /// after a clear -- read by the puck vertex query (`puck::dot_vertices`/
+    /// `cone_vertices`), independent of `location_visible`.
+    pub fn location(&self) -> Option<&LocationPuck> {
+        self.location.as_ref()
+    }
+
+    /// Toggles whether the accuracy-circle pass may draw (default off): the
+    /// location-puck dot widget's own lifecycle switch. The circle draws
+    /// only while this is `true` AND a location is set — an unmounted dot
+    /// with `setLocation` still landing leaves the fix warm but nothing
+    /// drawn anywhere.
+    pub fn set_location_visible(&mut self, visible: bool) {
+        self.location_visible = visible;
     }
 
     /// Sets the dev hull debug-outline overlay on/off (default off): three
@@ -1712,6 +1774,32 @@ impl Engine {
                         pass.draw_indexed(0..UNIT_QUAD_INDICES.len() as u32, 0, 0..1);
                     }
                 }
+            }
+
+            // Accuracy circle: topmost real content, after every tile layer
+            // (fills+lines+band overlay) so it never sits under patina/
+            // hulls. Fill then edge, same order the tile passes use for
+            // their own fill-then-line content. Gated on location_visible:
+            // the dot widget's attach/detach switch, independent of the
+            // puck vertex query.
+            if self.location_visible
+                && let Some(location) = &self.location
+            {
+                pass.set_pipeline(&self.accuracy_circle_fill_pipeline);
+                let immediate = accuracy_circle::fill_immediate(camera, location);
+                pass.set_immediates(0, bytemuck::bytes_of(&immediate));
+                pass.set_vertex_buffer(0, self.accuracy_circle_mesh.fill_vertex_buffer.slice(..));
+                pass.set_index_buffer(
+                    self.accuracy_circle_mesh.fill_index_buffer.slice(..),
+                    wgpu::IndexFormat::Uint32,
+                );
+                pass.draw_indexed(0..self.accuracy_circle_mesh.fill_index_count, 0, 0..1);
+
+                pass.set_pipeline(&self.accuracy_circle_edge_pipeline);
+                let immediate = accuracy_circle::edge_immediate(camera, location);
+                pass.set_immediates(0, bytemuck::bytes_of(&immediate));
+                pass.set_vertex_buffer(0, self.accuracy_circle_mesh.edge_vertex_buffer.slice(..));
+                pass.draw(0..self.accuracy_circle_mesh.edge_vertex_count, 0..1);
             }
 
             // Dev hull debug-outline overlay: last, so its line loops sit on

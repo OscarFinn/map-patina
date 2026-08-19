@@ -5,6 +5,7 @@
 mod camera;
 mod error;
 mod hulls;
+mod location;
 mod patina;
 mod perf;
 mod style;
