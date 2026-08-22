@@ -3,10 +3,10 @@
 // package:map_patina/src/bindings.dart's MapBindings.instance is swapped for
 // a RecordingMapBindings before anything touches a real library.
 //
-// Event timeStamps are supplied explicitly (TestGesture defaults every
-// timeStamp to Duration.zero) so tap/long-press duration comparisons are
-// deterministic; tester.pump(duration) separately advances the fake clock
-// the widget's long-press Timer is scheduled against.
+// The only clock the tap/long-press gate reads is the one its long-press
+// Timer is scheduled against, which tester.pump(duration) advances. Event
+// timeStamps are supplied explicitly (TestGesture defaults every timeStamp
+// to Duration.zero) so each episode carries plausible event data.
 library;
 
 import 'dart:typed_data' show Float64List;
@@ -19,8 +19,10 @@ import 'package:map_patina/testing.dart';
 import 'pump_map_patina.dart';
 
 // Mirrors MapPatinaState's private tap/long-press thresholds by hand (same
-// convention as bindings.dart mirroring map-ffi's error codes).
+// convention as bindings.dart mirroring map-ffi's error codes). Every
+// fixture below is derived from these, never from a repeated literal.
 const Duration _longPressDuration = Duration(milliseconds: 500);
+const double _tapTravelPx = 18.0;
 
 void main() {
   group('tap and long-press detection', () {
@@ -41,7 +43,34 @@ void main() {
       expect(tapped, downPosition);
     });
 
-    testWidgets('slow press past the tap duration fires nothing', (
+    testWidgets('a still hold released just before the long press is still a '
+        'tap -- no dead band', (tester) async {
+      Offset? tapped;
+      Offset? longPressed;
+      const downPosition = Offset(50, 50);
+      await pumpMapPatina(
+        tester,
+        MapPatina(
+          cacheDir: 'cache',
+          apiKey: 'key',
+          onTap: (p) => tapped = p,
+          onLongPress: (p) => longPressed = p,
+        ),
+      );
+
+      final held = _longPressDuration - const Duration(milliseconds: 1);
+      final gesture = await tester.createGesture();
+      await gesture.down(downPosition, timeStamp: Duration.zero);
+      await tester.pump();
+      await tester.pump(held);
+      await gesture.up(timeStamp: held);
+      await tester.pump();
+
+      expect(longPressed, isNull, reason: 'released before the timer fires');
+      expect(tapped, downPosition);
+    });
+
+    testWidgets('a drag just past the travel threshold fires nothing', (
       tester,
     ) async {
       Offset? tapped;
@@ -60,46 +89,42 @@ void main() {
       final gesture = await tester.createGesture();
       await gesture.down(downPosition, timeStamp: Duration.zero);
       await tester.pump();
-      // Under the long-press threshold (500ms) so it hasn't fired, but past
-      // the tap threshold (300ms).
-      await tester.pump(const Duration(milliseconds: 350));
-      await gesture.up(timeStamp: const Duration(milliseconds: 350));
+      await gesture.moveTo(
+        downPosition + Offset(_tapTravelPx + 0.5, 0),
+        timeStamp: const Duration(milliseconds: 20),
+      );
+      await tester.pump();
+      // Past the long press too: a cancelled episode fires neither callback.
+      await tester.pump(_longPressDuration + const Duration(milliseconds: 1));
+      await gesture.up(timeStamp: const Duration(milliseconds: 520));
       await tester.pump();
 
       expect(tapped, isNull);
       expect(longPressed, isNull);
     });
 
-    testWidgets('a drag past the travel threshold fires nothing', (
-      tester,
-    ) async {
+    testWidgets('travel of exactly the threshold still taps', (tester) async {
       Offset? tapped;
-      Offset? longPressed;
       const downPosition = Offset(50, 50);
       await pumpMapPatina(
         tester,
-        MapPatina(
-          cacheDir: 'cache',
-          apiKey: 'key',
-          onTap: (p) => tapped = p,
-          onLongPress: (p) => longPressed = p,
-        ),
+        MapPatina(cacheDir: 'cache', apiKey: 'key', onTap: (p) => tapped = p),
       );
 
       final gesture = await tester.createGesture();
       await gesture.down(downPosition, timeStamp: Duration.zero);
       await tester.pump();
-      // Well past the 8px stillness gate.
+      // The gate cancels on travel STRICTLY past the threshold, so the
+      // boundary sample itself is still a tap.
       await gesture.moveTo(
-        downPosition + const Offset(40, 0),
+        downPosition + Offset(_tapTravelPx, 0),
         timeStamp: const Duration(milliseconds: 20),
       );
       await tester.pump();
       await gesture.up(timeStamp: const Duration(milliseconds: 40));
       await tester.pump();
 
-      expect(tapped, isNull);
-      expect(longPressed, isNull);
+      expect(tapped, downPosition);
     });
 
     testWidgets('a second pointer touching down cancels the episode', (

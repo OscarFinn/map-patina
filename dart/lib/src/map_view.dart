@@ -57,12 +57,14 @@ class MapPatina extends StatefulWidget {
   /// [MapPatinaState._writeCamera]'s callers).
   final MapPose? initialPose;
 
-  /// Fires on pointer-up when the episode was single-pointer throughout,
-  /// stayed within [MapPatinaState._tapTravelPx] of the down position, and
-  /// lasted no longer than [MapPatinaState._tapDuration]. `localPosition` is
-  /// the DOWN position -- what the user aimed at. Never fires after
-  /// [onLongPress] has fired for the same episode. Detection only -- every
-  /// pointer event still forwards to `map_touch` unchanged.
+  /// Fires on pointer-up when the episode was single-pointer throughout and
+  /// stayed within [MapPatinaState._tapTravelPx] of the down position. No
+  /// upper time bound of its own: [onLongPress] claims every still episode
+  /// that reaches [MapPatinaState._longPressDuration], so a still episode
+  /// released before that is exactly a tap. `localPosition` is the DOWN
+  /// position -- what the user aimed at. Never fires after [onLongPress] has
+  /// fired for the same episode. Detection only -- every pointer event still
+  /// forwards to `map_touch` unchanged.
   final void Function(Offset localPosition)? onTap;
 
   /// Fires once, at [MapPatinaState._longPressDuration], if the pointer is
@@ -96,10 +98,8 @@ final class MarkerProjection {
 class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // Tap/long-press stillness gate: total pointer travel from the down
   // position, logical px -- past this the episode is a drag, not a tap.
-  static const double _tapTravelPx = 8.0;
-  // Tap upper bound: a pointer-up later than this after down is a slow
-  // press, not a tap.
-  static const Duration _tapDuration = Duration(milliseconds: 300);
+  // Matches Flutter's kTouchSlop.
+  static const double _tapTravelPx = 18.0;
   // Long-press fire delay: held this long, still within [_tapTravelPx],
   // fires onLongPress and swallows the episode's tap.
   static const Duration _longPressDuration = Duration(milliseconds: 500);
@@ -130,7 +130,6 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // _gesturePointerId null means no episode is in flight.
   int? _gesturePointerId;
   Offset? _gestureDownPosition;
-  Duration? _gestureDownTime;
   double _gestureMaxTravel = 0.0;
   bool _gestureCancelled = false;
   bool _gestureLongPressFired = false;
@@ -1134,7 +1133,6 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
       // First pointer of a fresh episode: arm tap/long-press detection.
       _gesturePointerId = event.pointer;
       _gestureDownPosition = event.localPosition;
-      _gestureDownTime = event.timeStamp;
       _gestureMaxTravel = 0.0;
       _gestureCancelled = false;
       _gestureLongPressFired = false;
@@ -1185,18 +1183,10 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     _longPressTimer = null;
     final cancelled = _gestureCancelled;
     final longPressFired = _gestureLongPressFired;
-    final downTime = _gestureDownTime;
     final downPosition = _gestureDownPosition;
     _gesturePointerId = null;
-    if (cancelled ||
-        longPressFired ||
-        downTime == null ||
-        downPosition == null) {
-      return;
-    }
-    if (event.timeStamp - downTime <= _tapDuration) {
-      widget.onTap?.call(downPosition);
-    }
+    if (cancelled || longPressFired || downPosition == null) return;
+    widget.onTap?.call(downPosition);
   }
 
   void _onPointerCancel(PointerCancelEvent event) {
