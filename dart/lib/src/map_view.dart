@@ -110,6 +110,12 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // TickerProviderStateMixin rather than Single variant
   Ticker? _ticker;
 
+  // Observability only (see [onDiagnostics]): how many times
+  // widget.markerPoints has changed identity this widget's lifetime. Stamped
+  // onto each projection publish so a deferred one can be read against how
+  // many further lists arrived between building it and delivering it.
+  int _markerPointsGeneration = 0;
+
   // Set by every wake path, cleared at each tick's start. A wake landing
   // mid-tick (e.g. a settle listener writing an eased camera move) arrives
   // after map_render already reported idle, so the sleep decision must
@@ -282,6 +288,16 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   /// Whether the frame ticker is currently running (false = engine asleep).
   /// Debug/diagnostic read for dev tooling; not a change signal.
   bool get isTicking => _ticker != null;
+
+  /// Opt-in: also report a `projection_publish` event through [onDiagnostics]
+  /// for every route a projections publish can take, including the routes
+  /// that publish nothing pairable (an empty marker list, a tick-suppressed
+  /// content swap, a parity slot with no previous write). Off by default, so
+  /// the lifecycle event stream stays exactly what it was for anything
+  /// already reading it; a host chasing "markers stopped tracking the ground"
+  /// turns it on. Observability only, like [onDiagnostics] itself — the event
+  /// and field shapes are not an API promise.
+  static bool debugEmitProjectionPublishes = false;
 
   /// Diagnostics seam into the tick lifecycle -- wake/sleep decisions and
   /// render status transitions, fired as `(event, fields)`. Null is a no-op:
@@ -987,6 +1003,9 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     final points = widget.markerPoints;
     if (points == null || points.isEmpty) {
       _resetFrameOutputs();
+      // A tick that published null: the engine ran, but there was nothing to
+      // project, so the overlay gets no positions this frame either.
+      _emitProjectionPublish('in_tick_empty', paired: false);
       return;
     }
 
@@ -1010,6 +1029,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
 
     if (Platform.isIOS) {
       _projections.value = MarkerProjection(target, points);
+      _emitProjectionPublish('in_tick', paired: true);
     } else {
       // Publish the OTHER slot -- last tick's write -- paired with THAT
       // slot's own token, never the list just projected above.
@@ -1018,8 +1038,42 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
       _projections.value = publishPositions == null
           ? null
           : MarkerProjection(publishPositions, publishSource!);
+      // The parity route's own reading: a null here is the delay buffer
+      // having nothing from last tick to pair with, which is a publish the
+      // overlay cannot use however fresh the pose behind it is.
+      _emitProjectionPublish(
+        'in_tick_parity',
+        paired: publishPositions != null,
+        stale: publishSource != null && !identical(publishSource, points),
+      );
     }
     _writeToA = !writeToA;
+  }
+
+  // Observability only -- see [onDiagnostics]. Names which of the three
+  // publish routes emitted, whether it carried positions at all, and the
+  // marker-list generation it was built against, so a consumer can tell a
+  // publish the overlay could pair from one it structurally could not.
+  void _emitProjectionPublish(
+    String path, {
+    required bool paired,
+    bool stale = false,
+    int? builtAtGeneration,
+  }) {
+    if (!debugEmitProjectionPublishes) return;
+    _emitDiagnostics(
+      'projection_publish',
+      () => {
+        'path': path,
+        'paired': paired,
+        'stale': stale,
+        'generation': _markerPointsGeneration,
+        if (builtAtGeneration != null) 'builtAtGeneration': builtAtGeneration,
+        if (builtAtGeneration != null)
+          'turnover': _markerPointsGeneration - builtAtGeneration,
+        'ticking': _ticker != null,
+      },
+    );
   }
 
   /// Queries the engine for this tick's location-puck vertices (all the
@@ -1059,11 +1113,16 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     super.didUpdateWidget(oldWidget);
     final points = widget.markerPoints;
     if (identical(points, oldWidget.markerPoints)) return;
+    _markerPointsGeneration++;
     final engine = _enginePtr;
-    if (engine == null) return;
+    if (engine == null) {
+      _emitProjectionPublish('no_engine', paired: false);
+      return;
+    }
 
     if (points == null || points.isEmpty) {
       _publishAfterBuild(null);
+      _emitProjectionPublish('off_tick_cleared', paired: false);
       return;
     }
 
@@ -1074,7 +1133,13 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     // new list up on its own cadence -- a held frame, not a fix (see
     // frame-sync-research.md's off-tick section) -- which is what the
     // identity token is for: the overlay holds rather than mispaints.
-    if (_ticker != null) return;
+    if (_ticker != null) {
+      // Not a publish: the new list is deliberately left for the next tick to
+      // pick up. Counted because a run of these is exactly the overlay
+      // holding its last positions while fresh lists keep arriving.
+      _emitProjectionPublish('suppressed_ticking', paired: false);
+      return;
+    }
 
     // Off-tick: no render has happened since the last tick, so the pose
     // hasn't moved -- projecting now is exact, the same guarantee as the
@@ -1086,7 +1151,15 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
         ? _offTickBuffer!
         : (_offTickBuffer = Float64List(projected.length));
     target.setAll(0, projected);
-    _publishAfterBuild(MarkerProjection(target, points));
+    final builtAt = _markerPointsGeneration;
+    _publishAfterBuild(
+      MarkerProjection(target, points),
+      onDelivered: () => _emitProjectionPublish(
+        'off_tick_deferred',
+        paired: true,
+        builtAtGeneration: builtAt,
+      ),
+    );
   }
 
   // didUpdateWidget runs during the build phase: publishing straight into
@@ -1095,9 +1168,17 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // build" if its element already built this frame. Deferring to a
   // post-frame callback publishes once build/layout/paint are done, when no
   // such phase is in progress -- safe regardless of listener/tree order.
-  void _publishAfterBuild(MarkerProjection? value) {
+  // [onDelivered] fires after the value actually lands, for observability
+  // only -- the gap between building a deferred publish and delivering it is
+  // the window further marker lists can arrive in.
+  void _publishAfterBuild(
+    MarkerProjection? value, {
+    VoidCallback? onDelivered,
+  }) {
     SchedulerBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _projections.value = value;
+      if (!mounted) return;
+      _projections.value = value;
+      onDelivered?.call();
     });
   }
 
