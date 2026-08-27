@@ -326,7 +326,7 @@ impl Inertia {
         }
 
         if let (Some(omega), Some(pivot)) = (self.rotate.velocity, self.rotate_pivot) {
-            camera.rotate_at(pivot.x, pivot.y, omega * dt);
+            camera.rotate_at(pivot.x, pivot.y, -omega * dt);
             let decayed =
                 decay_scalar_toward_floor(omega, Self::ROTATE_TAU, Self::ROTATE_DECEL_FLOOR, dt);
             if decayed.abs() <= Self::ROTATE_STOP_THRESHOLD {
