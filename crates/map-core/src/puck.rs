@@ -238,10 +238,11 @@ mod tests {
         // replaces) would hold its screen angle fixed as bearing changes.
         // Built in world space and projected through the camera like any
         // other ground feature, it instead turns WITH the map by exactly
-        // the bearing delta -- camera.matrix()'s own south-is-+Y and
-        // clip-to-screen Y-down flips compose to a same-sign turn, the same
-        // one every other ground-anchored feature (tiles, markers) gets for
-        // free through this identical pipeline.
+        // the bearing delta, opposite in sign -- compass bearing turns the
+        // camera clockwise, so ground features (this cone included) sweep
+        // counterclockwise on screen, the same turn every other
+        // ground-anchored feature (tiles, markers) gets for free through
+        // this identical pipeline.
         let location = location_at(DVec2::new(0.5, 0.5), Some(90.0)); // heading: due east
         let bearing_delta_deg = 40.0;
 
@@ -254,7 +255,7 @@ mod tests {
         let angle_level = dir_level.y.atan2(dir_level.x);
         let angle_rotated = dir_rotated.y.atan2(dir_rotated.x);
         let screen_rotation_deg = (angle_rotated - angle_level).to_degrees().rem_euclid(360.0);
-        let want_deg = bearing_delta_deg.rem_euclid(360.0);
+        let want_deg = (-bearing_delta_deg).rem_euclid(360.0);
         assert!(
             (screen_rotation_deg - want_deg).abs() < 1e-6,
             "got {screen_rotation_deg} degrees of screen rotation, want {want_deg}"

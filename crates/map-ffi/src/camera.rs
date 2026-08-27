@@ -558,6 +558,35 @@ mod tests {
         }
     }
 
+    /// Pins the pose convention end to end, through the real FFI projection: 0
+    /// = north up, clockwise-positive, so turning to face east (+90) puts
+    /// east at the screen top and north at the screen left.
+    #[test]
+    fn bearing_is_compass_clockwise() {
+        let mut e = crate::test_engine(
+            Pose {
+                centre: DVec2::new(0.5, 0.5), // lng 0, lat 0
+                zoom: 16.0,
+                bearing: 90.0_f64.to_radians(),
+                pitch: 0.0,
+            },
+            Viewport::new(1000.0, 1000.0),
+        );
+
+        // Due east of centre: same latitude, greater longitude.
+        let lng_lat = [0.001_f64, 0.0];
+        let mut screen = [0.0_f64; 2];
+        assert_eq!(
+            unsafe { crate::map_project_points(&mut e, lng_lat.as_ptr(), 1, screen.as_mut_ptr()) },
+            MapStatus::Ok as i32
+        );
+
+        assert!(
+            screen[1] < e.camera.viewport().size.y / 2.0,
+            "east point should land toward the screen top at bearing +90, got {screen:?}"
+        );
+    }
+
     /// A pitched, rotated, inset camera: the pose where an inset-shrunk or
     /// axis-swapped corner list would diverge from the full-viewport one.
     fn view_test_engine() -> MapEngine {

@@ -1203,6 +1203,9 @@ final class MapPose {
   final double lng;
   final double lat;
   final double zoom;
+
+  /// Compass convention: 0 = north up, clockwise-positive (+90 faces east,
+  /// putting east at the screen top and north at the screen left).
   final double bearing;
   final double pitch;
 }

@@ -65,6 +65,8 @@ pub fn world_to_lng_lat(world: DVec2) -> (f64, f64) {
 pub struct Pose {
     pub centre: DVec2,
     pub zoom: f64,
+    /// Compass convention: 0 = north up, clockwise-positive (+90 faces east,
+    /// putting east at the screen top and north at the screen left).
     pub bearing: f64,
     pub pitch: f64,
 }
@@ -186,7 +188,7 @@ impl Camera {
     fn forward_vector(&self) -> DVec3 {
         let down_vector = DVec3::new(0.0, 0.0, -1.0);
         let cam_pitch = DMat3::from_rotation_x(self.pose.pitch);
-        let cam_bearing = DMat3::from_rotation_z(self.pose.bearing);
+        let cam_bearing = DMat3::from_rotation_z(-self.pose.bearing);
         cam_bearing * cam_pitch * down_vector
     }
 
@@ -206,7 +208,10 @@ impl Camera {
         let cam_fov = Self::CAM_FOV_DEG.to_radians();
         let d = self.cam_distance();
         let cam_pitch = DMat4::from_rotation_x(-self.pose.pitch);
-        let cam_bearing = DMat4::from_rotation_z(-self.pose.bearing);
+        // Compass bearing is clockwise-positive; screen-space rotation from a
+        // clockwise (larger) bearing is counterclockwise, which a positive
+        // (un-negated) z-rotation of the world already produces here.
+        let cam_bearing = DMat4::from_rotation_z(self.pose.bearing);
         let cam_z = DMat4::from_translation(dvec3(0.0, 0.0, -d));
         let cam_perspective = perspective(cam_fov, vx / vy, d / 10.0, d * 50.0);
 
@@ -274,9 +279,12 @@ impl Camera {
     }
 
     /// `pub(crate)`: lets pinch apply rotation directly, same reasoning as
-    /// `zoom_by_raw` — its own `drag_to` re-pin handles the anchor.
+    /// `zoom_by_raw` — its own `drag_to` re-pin handles the anchor. `dtheta`
+    /// is a screen-space (Y-down), clockwise-positive angle: subtracting it
+    /// keeps a clockwise two-finger twist turning the rendered map clockwise,
+    /// matching `matrix()`'s compass-bearing sign.
     pub(crate) fn rotate_by(&mut self, dtheta: f64) {
-        self.pose.bearing = (self.pose.bearing + dtheta).rem_euclid(TAU);
+        self.pose.bearing = (self.pose.bearing - dtheta).rem_euclid(TAU);
     }
 
     /// Saturated pan: moves centre so the world point under `drag_anchor` tracks
