@@ -9,6 +9,7 @@
 // to Duration.zero) so each episode carries plausible event data.
 library;
 
+import 'dart:ffi' show Double, Pointer;
 import 'dart:typed_data' show Float64List;
 
 import 'package:flutter/widgets.dart';
@@ -299,8 +300,13 @@ void main() {
           ),
           bindings: bindings,
         );
-        expect(key.currentState!.isTicking, isFalse, reason: 'canned mapRender '
-            'always reports idle, so the first tick stops the ticker');
+        expect(
+          key.currentState!.isTicking,
+          isFalse,
+          reason:
+              'canned mapRender '
+              'always reports idle, so the first tick stops the ticker',
+        );
 
         bindings.calls.clear();
 
@@ -442,70 +448,68 @@ void main() {
       expect(key.currentState!.projections.value, isNull);
     });
 
-    testWidgets(
-      'published projections carry the token of the list they were '
-      'computed from, including the delayed-slot case',
-      (tester) async {
-        final bindings = RecordingMapBindings();
-        final key = GlobalKey<MapPatinaState>();
-        await pumpMapPatina(
-          tester,
-          MapPatina(
-            key: key,
-            cacheDir: 'cache',
-            apiKey: 'key',
-            markerPoints: pointsA,
-          ),
-          bindings: bindings,
-        );
-        // First tick published nothing yet (no previous slot) -- see
-        // MapPatinaState.projections' doc.
-        expect(key.currentState!.projections.value, isNull);
+    testWidgets('published projections carry the token of the list they were '
+        'computed from, including the delayed-slot case', (tester) async {
+      final bindings = RecordingMapBindings();
+      final key = GlobalKey<MapPatinaState>();
+      await pumpMapPatina(
+        tester,
+        MapPatina(
+          key: key,
+          cacheDir: 'cache',
+          apiKey: 'key',
+          markerPoints: pointsA,
+        ),
+        bindings: bindings,
+      );
+      // First tick published nothing yet (no previous slot) -- see
+      // MapPatinaState.projections' doc.
+      expect(key.currentState!.projections.value, isNull);
 
-        // Record every publish from here on, in order -- both the tick's
-        // own publish and (separately, this test host is idle by the time
-        // its build phase runs, so didUpdateWidget's off-tick path also
-        // fires in the same pump) the off-tick one that follows it.
-        final seen = <MarkerProjection?>[];
-        key.currentState!.projections.addListener(
-          () => seen.add(key.currentState!.projections.value),
-        );
+      // Record every publish from here on, in order -- both the tick's
+      // own publish and (separately, this test host is idle by the time
+      // its build phase runs, so didUpdateWidget's off-tick path also
+      // fires in the same pump) the off-tick one that follows it.
+      final seen = <MarkerProjection?>[];
+      key.currentState!.projections.addListener(
+        () => seen.add(key.currentState!.projections.value),
+      );
 
-        // Restart the ticker WITHOUT going through didUpdateWidget's
-        // off-tick path -- a camera write is a plain wake, same as touch.
-        key.currentState!.setCamera(lng: 1, ease: null);
-        expect(key.currentState!.isTicking, isTrue);
+      // Restart the ticker WITHOUT going through didUpdateWidget's
+      // off-tick path -- a camera write is a plain wake, same as touch.
+      key.currentState!.setCamera(lng: 1, ease: null);
+      expect(key.currentState!.isTicking, isTrue);
 
-        // A pumped frame runs its due tick BEFORE build (the Ticker fires
-        // first), so this tick still sees widget.markerPoints == pointsA
-        // and publishes the OTHER slot -- pointsA's own positions, tagged
-        // with pointsA's own token -- even though build (right after, same
-        // pump) is about to swap the widget to pointsB.
-        await tester.pumpWidget(
-          MediaQuery(
-            data: MediaQueryData.fromView(tester.view),
-            child: Directionality(
-              textDirection: TextDirection.ltr,
-              child: MapPatina(
-                key: key,
-                cacheDir: 'cache',
-                apiKey: 'key',
-                markerPoints: pointsB,
-              ),
+      // A pumped frame runs its due tick BEFORE build (the Ticker fires
+      // first), so this tick still sees widget.markerPoints == pointsA
+      // and publishes the OTHER slot -- pointsA's own positions, tagged
+      // with pointsA's own token -- even though build (right after, same
+      // pump) is about to swap the widget to pointsB.
+      await tester.pumpWidget(
+        MediaQuery(
+          data: MediaQueryData.fromView(tester.view),
+          child: Directionality(
+            textDirection: TextDirection.ltr,
+            child: MapPatina(
+              key: key,
+              cacheDir: 'cache',
+              apiKey: 'key',
+              markerPoints: pointsB,
             ),
           ),
-        );
+        ),
+      );
 
-        expect(seen, isNotEmpty);
-        expect(
-          seen.first?.source,
-          same(pointsA),
-          reason: "the tick's own publish must carry the SLOT's token "
-              '(pointsA, computed the tick before), never the list current '
-              'at publish time (pointsB, not projected by this tick at all)',
-        );
-      },
-    );
+      expect(seen, isNotEmpty);
+      expect(
+        seen.first?.source,
+        same(pointsA),
+        reason:
+            "the tick's own publish must carry the SLOT's token "
+            '(pointsA, computed the tick before), never the list current '
+            'at publish time (pointsB, not projected by this tick at all)',
+      );
+    });
 
     testWidgets(
       'a rebuilding listener does not throw when a content swap happens '
@@ -565,57 +569,57 @@ void main() {
   });
 
   group('sleep decision vs mid-tick wake', () {
-    testWidgets(
-      'an eased camera write from a settle listener keeps the ticker '
-      'alive, and the map still sleeps once the wake is consumed',
-      (tester) async {
-        // Active then idle: the idle tick is the one that both fires the
-        // settle edge and decides sleep -- the exact tick the wake must
-        // survive.
-        final bindings = _ScriptedRenderBindings([1, 0]);
-        final key = GlobalKey<MapPatinaState>();
-        // markerPoints matters: the no-markers tick path resets the settle
-        // edge's arming flag every tick (_resetFrameOutputs), which would
-        // re-fire the settle -- and this listener -- on every idle tick.
-        await pumpMapPatina(
-          tester,
-          MapPatina(
-            key: key,
-            cacheDir: 'cache',
-            apiKey: 'key',
-            markerPoints: Float64List.fromList([1, 1]),
-          ),
-          bindings: bindings,
-        );
+    testWidgets('an eased camera write from a settle listener keeps the ticker '
+        'alive, and the map still sleeps once the wake is consumed', (
+      tester,
+    ) async {
+      // Active then idle: the idle tick is the one that both fires the
+      // settle edge and decides sleep -- the exact tick the wake must
+      // survive.
+      final bindings = _ScriptedRenderBindings([1, 0]);
+      final key = GlobalKey<MapPatinaState>();
+      // markerPoints matters: the no-markers tick path resets the settle
+      // edge's arming flag every tick (_resetFrameOutputs), which would
+      // re-fire the settle -- and this listener -- on every idle tick.
+      await pumpMapPatina(
+        tester,
+        MapPatina(
+          key: key,
+          cacheDir: 'cache',
+          apiKey: 'key',
+          markerPoints: Float64List.fromList([1, 1]),
+        ),
+        bindings: bindings,
+      );
 
-        key.currentState!.settledPose.addListener(() {
-          key.currentState!.setCamera(
-            lng: 2,
-            ease: const Duration(milliseconds: 300),
-          );
-        });
-
-        await tester.pump(); // idle tick: settle edge fires the listener
-        expect(
-          key.currentState!.isTicking,
-          isTrue,
-          reason: 'the settle listener queued an eased move on the engine; '
-              'sleeping now would leave it armed with nothing to play it',
+      key.currentState!.settledPose.addListener(() {
+        key.currentState!.setCamera(
+          lng: 2,
+          ease: const Duration(milliseconds: 300),
         );
+      });
 
-        final rendersBeforeReplay = bindings.calls
-            .where((c) => c.method == 'mapRender')
-            .length;
-        await tester.pump(); // the surviving ticker plays the queued move
-        expect(
-          bindings.calls.where((c) => c.method == 'mapRender').length,
-          rendersBeforeReplay + 1,
-        );
-        // That tick reported idle with no new wake request, so the normal
-        // sleep still happens -- the veto is per-tick, not a latch.
-        expect(key.currentState!.isTicking, isFalse);
-      },
-    );
+      await tester.pump(); // idle tick: settle edge fires the listener
+      expect(
+        key.currentState!.isTicking,
+        isTrue,
+        reason:
+            'the settle listener queued an eased move on the engine; '
+            'sleeping now would leave it armed with nothing to play it',
+      );
+
+      final rendersBeforeReplay = bindings.calls
+          .where((c) => c.method == 'mapRender')
+          .length;
+      await tester.pump(); // the surviving ticker plays the queued move
+      expect(
+        bindings.calls.where((c) => c.method == 'mapRender').length,
+        rendersBeforeReplay + 1,
+      );
+      // That tick reported idle with no new wake request, so the normal
+      // sleep still happens -- the veto is per-tick, not a latch.
+      expect(key.currentState!.isTicking, isFalse);
+    });
   });
 
   group('pose publish guard', () {
@@ -656,7 +660,8 @@ void main() {
         expect(
           notifications,
           1,
-          reason: 'unchanged pose numbers must not re-fire the pose '
+          reason:
+              'unchanged pose numbers must not re-fire the pose '
               'listener',
         );
       },
@@ -711,6 +716,203 @@ void main() {
         expect(pose.zoom, 15);
         expect(pose.bearing, 1);
         expect(pose.pitch, 2);
+      },
+    );
+  });
+
+  group('view quad publish', () {
+    testWidgets(
+      'every published view carries the quad from its own camera read',
+      (tester) async {
+        // Four active ticks: enough reads that a pose paired with the wrong
+        // read's quad would land on a different step every time.
+        final bindings = _MovingViewBindings(const [1, 1, 1, 1, 0]);
+        final key = GlobalKey<MapPatinaState>();
+        final seen = <MapView>[];
+
+        await pumpMapPatina(
+          tester,
+          MapPatina(
+            key: key,
+            cacheDir: 'cache',
+            apiKey: 'key',
+            markerPoints: Float64List.fromList([1, 1]),
+          ),
+          bindings: bindings,
+          attachEngine: false,
+        );
+        await sendLifecycle(tester, 'engineCreated', const {
+          'enginePtr': 1,
+          'textureId': 0,
+        });
+        key.currentState!.view.addListener(() {
+          final view = key.currentState!.view.value;
+          if (view != null) seen.add(view);
+        });
+
+        for (var i = 0; i < 5; i++) {
+          await tester.pump();
+        }
+
+        expect(seen, hasLength(greaterThan(1)));
+        for (final view in seen) {
+          expect(
+            _cornersOf(view.quad),
+            _cornersOf(_quadAround(view.pose)),
+            reason:
+                'a quad from a read other than this pose\'s own would '
+                'sit a whole step off',
+          );
+        }
+      },
+    );
+
+    testWidgets(
+      'a tick reads the camera once, and the pose channel reports that '
+      'same read',
+      (tester) async {
+        const activeTicks = 3;
+        final bindings = _MovingViewBindings(
+          List<int>.filled(activeTicks, 1) + const [0],
+        );
+        final key = GlobalKey<MapPatinaState>();
+
+        await pumpMapPatina(
+          tester,
+          MapPatina(
+            key: key,
+            cacheDir: 'cache',
+            apiKey: 'key',
+            markerPoints: Float64List.fromList([1, 1]),
+          ),
+          bindings: bindings,
+          attachEngine: false,
+        );
+        await sendLifecycle(tester, 'engineCreated', const {
+          'enginePtr': 1,
+          'textureId': 0,
+        });
+
+        for (var i = 0; i <= activeTicks; i++) {
+          await tester.pump();
+        }
+
+        expect(
+          bindings.calls.where((c) => c.method == 'mapGetView'),
+          hasLength(activeTicks + 1),
+        );
+        expect(
+          bindings.calls.where((c) => c.method == 'mapGetPose'),
+          isEmpty,
+          reason:
+              'a second camera read per tick is what would let a pose '
+              'and a quad come from different ticks',
+        );
+
+        final state = key.currentState!;
+        expect(state.pose.value, same(state.view.value!.pose));
+      },
+    );
+
+    testWidgets('an unmoved camera publishes the view once', (tester) async {
+      final bindings = _ScriptedRenderBindings([1, 1, 0]);
+      final key = GlobalKey<MapPatinaState>();
+      var notifications = 0;
+
+      await pumpMapPatina(
+        tester,
+        MapPatina(
+          key: key,
+          cacheDir: 'cache',
+          apiKey: 'key',
+          markerPoints: Float64List.fromList([1, 1]),
+        ),
+        bindings: bindings,
+        attachEngine: false,
+      );
+      await sendLifecycle(tester, 'engineCreated', const {
+        'enginePtr': 1,
+        'textureId': 0,
+      });
+      key.currentState!.view.addListener(() => notifications++);
+
+      await tester.pump(); // null -> the canned view, first publish
+      await tester.pump(); // same canned view
+      await tester.pump(); // idle, sleeps
+      expect(notifications, 1);
+    });
+
+    testWidgets('a destroyed surface drops the published view', (tester) async {
+      final bindings = _MovingViewBindings(const [1, 0]);
+      final key = GlobalKey<MapPatinaState>();
+
+      await pumpMapPatina(
+        tester,
+        MapPatina(
+          key: key,
+          cacheDir: 'cache',
+          apiKey: 'key',
+          markerPoints: Float64List.fromList([1, 1]),
+        ),
+        bindings: bindings,
+      );
+      await tester.pump();
+      expect(key.currentState!.view.value, isNotNull);
+
+      await sendLifecycle(tester, 'surfaceDestroyed', const {});
+      expect(key.currentState!.view.value, isNull);
+    });
+  });
+
+  group('settled pose publish', () {
+    testWidgets(
+      'a pose-active period that never moves the camera still fires its '
+      'settle',
+      (tester) async {
+        // Two active->stable edges over a fixed canned camera: the second
+        // settle republishes the very value the first one left in place,
+        // which is the publish a value-equality gate would swallow.
+        final bindings = _ScriptedRenderBindings([1, 0, 1, 0]);
+        final key = GlobalKey<MapPatinaState>();
+        var settles = 0;
+
+        // markerPoints matters: the no-markers tick path resets the settle
+        // edge's arming flag every tick, which would re-fire the settle on
+        // every idle tick and mask the drop.
+        await pumpMapPatina(
+          tester,
+          MapPatina(
+            key: key,
+            cacheDir: 'cache',
+            apiKey: 'key',
+            markerPoints: Float64List.fromList([1, 1]),
+          ),
+          bindings: bindings,
+          attachEngine: false,
+        );
+        await sendLifecycle(tester, 'engineCreated', const {
+          'enginePtr': 1,
+          'textureId': 0,
+        });
+        key.currentState!.settledPose.addListener(() => settles++);
+
+        await tester.pump(); // status 1: pose active
+        await tester.pump(); // status 0: first settle, then sleeps
+        expect(settles, 1);
+
+        // Wakes the ticker without moving the fake's camera -- the eased
+        // write that lands on the pose it started from.
+        key.currentState!.setCamera(lng: 1, ease: null);
+        await tester.pump(); // status 1: pose active again
+        await tester.pump(); // status 0: the settle that must still fire
+
+        expect(
+          settles,
+          2,
+          reason:
+              'the app hangs placement/compose un-gates off every settle '
+              'notification, so a swallowed one leaves them armed',
+        );
       },
     );
   });
@@ -779,5 +981,64 @@ class _ScriptedRenderBindings extends RecordingMapBindings {
     super.mapRender(engine);
     final i = _rendered++;
     return i < statuses.length ? statuses[i] : 0;
+  }
+}
+
+// Degrees the scripted camera walks between one map_get_view read and the
+// next -- far enough that a quad paired with the wrong read is unmistakable.
+const double _viewStepDeg = 1.0;
+// Half-width of the scripted quad about its own read's pose centre, degrees.
+const double _quadHalfSpanDeg = 0.25;
+
+// The scripted quad for [pose]: north-up and centred on it, the shape the
+// engine's own corners take at bearing 0.
+MapViewQuad _quadAround(MapPose pose) => MapViewQuad(
+  topLeftLng: pose.lng - _quadHalfSpanDeg,
+  topLeftLat: pose.lat + _quadHalfSpanDeg,
+  topRightLng: pose.lng + _quadHalfSpanDeg,
+  topRightLat: pose.lat + _quadHalfSpanDeg,
+  bottomLeftLng: pose.lng - _quadHalfSpanDeg,
+  bottomLeftLat: pose.lat - _quadHalfSpanDeg,
+  bottomRightLng: pose.lng + _quadHalfSpanDeg,
+  bottomRightLat: pose.lat - _quadHalfSpanDeg,
+);
+
+// Flat lng/lat pairs in map_get_view's own corner order -- one comparable
+// value per quad, sized off the shared corner count.
+List<double> _cornersOf(MapViewQuad quad) {
+  final corners = [
+    quad.topLeftLng,
+    quad.topLeftLat,
+    quad.topRightLng,
+    quad.topRightLat,
+    quad.bottomLeftLng,
+    quad.bottomLeftLat,
+    quad.bottomRightLng,
+    quad.bottomRightLat,
+  ];
+  expect(corners, hasLength(kMapViewQuadCorners * 2));
+  return corners;
+}
+
+// Moves the camera one step on every map_get_view read, keeping the quad
+// centred on that read's own pose. A second camera read inside one tick
+// would therefore hand the two channels values a whole step apart.
+class _MovingViewBindings extends _ScriptedRenderBindings {
+  _MovingViewBindings(super.statuses);
+
+  int _reads = 0;
+
+  @override
+  int mapGetView(int engine, Pointer<Double> out) {
+    final step = ++_reads * _viewStepDeg;
+    cannedPose = MapPose(
+      lng: step,
+      lat: step,
+      zoom: 14.5 + step,
+      bearing: 0,
+      pitch: 0,
+    );
+    cannedViewQuad = _quadAround(cannedPose);
+    return super.mapGetView(engine, out);
   }
 }

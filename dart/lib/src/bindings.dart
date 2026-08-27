@@ -173,6 +173,11 @@ typedef _MapGetPoseNative =
 typedef _MapGetPoseDart =
     int Function(Pointer<Void> engine, Pointer<Double> out);
 
+typedef _MapGetViewNative =
+    Int32 Function(Pointer<Void> engine, Pointer<Double> out);
+typedef _MapGetViewDart =
+    int Function(Pointer<Void> engine, Pointer<Double> out);
+
 typedef _MapSetCameraNative =
     Int32 Function(
       Pointer<Void> engine,
@@ -425,6 +430,12 @@ abstract class MapBindings {
   /// into [out]. See [MapPoseBuffer] for the reused-buffer wrapper.
   int mapGetPose(int engine, Pointer<Double> out);
 
+  /// Writes the current pose and the viewport's ground quad into [out]
+  /// ([kMapViewSlots] doubles) -- one read, so the two can never describe
+  /// different camera states. See [MapViewBuffer] for the reused-buffer
+  /// wrapper and [MapViewQuad] for the corner layout.
+  int mapGetView(int engine, Pointer<Double> out);
+
   /// Overlays a partial pose write onto [engine]'s camera. Null fields keep
   /// their current value -- NaN only at this edge, app code never types the
   /// sentinel. Degrees for lng/lat/bearing/pitch, matching [mapGetPose].
@@ -584,6 +595,9 @@ class FfiMapBindings implements MapBindings {
       _mapGetPose = lib
           .lookup<NativeFunction<_MapGetPoseNative>>('map_get_pose')
           .asFunction(),
+      _mapGetView = lib
+          .lookup<NativeFunction<_MapGetViewNative>>('map_get_view')
+          .asFunction(),
       _mapSetCamera = lib
           .lookup<NativeFunction<_MapSetCameraNative>>('map_set_camera')
           .asFunction(),
@@ -680,6 +694,7 @@ class FfiMapBindings implements MapBindings {
   final _MapResizeDart _mapResize;
   final _MapNextWakeMsDart _mapNextWakeMs;
   final _MapGetPoseDart _mapGetPose;
+  final _MapGetViewDart _mapGetView;
   final _MapSetCameraDart _mapSetCamera;
   final _MapSetInsetsDart _mapSetInsets;
   final _MapSetStyleDart _mapSetStyle;
@@ -715,6 +730,10 @@ class FfiMapBindings implements MapBindings {
   @override
   int mapGetPose(int engine, Pointer<Double> out) =>
       _mapGetPose(Pointer<Void>.fromAddress(engine), out);
+
+  @override
+  int mapGetView(int engine, Pointer<Double> out) =>
+      _mapGetView(Pointer<Void>.fromAddress(engine), out);
 
   @override
   int mapSetCamera(
@@ -809,11 +828,10 @@ class FfiMapBindings implements MapBindings {
   );
 
   @override
-  int mapSetLocationVisible(int engine, bool visible) =>
-      _mapSetLocationVisible(
-        Pointer<Void>.fromAddress(engine),
-        visible ? 1 : 0,
-      );
+  int mapSetLocationVisible(int engine, bool visible) => _mapSetLocationVisible(
+    Pointer<Void>.fromAddress(engine),
+    visible ? 1 : 0,
+  );
 
   @override
   int mapGetLocationVertices(
@@ -1161,6 +1179,17 @@ class MarkerProjectionBuffers {
   }
 }
 
+/// Slots a pose occupies in an out buffer -- mirror of map-ffi's own
+/// `POSE_SLOTS`, kept in sync by hand like [MapStatus]'s codes.
+const int kMapPoseSlots = 5;
+
+/// Ground corners `map_get_view` reports -- mirror of map-ffi's
+/// `VIEW_QUAD_CORNERS` length. See [MapViewQuad] for which corners.
+const int kMapViewQuadCorners = 4;
+
+/// Slots `map_get_view` writes: a pose, then one lng/lat pair per corner.
+const int kMapViewSlots = kMapPoseSlots + kMapViewQuadCorners * 2;
+
 /// Camera pose snapshot: lng/lat/bearing/pitch in degrees, zoom as-is.
 final class MapPose {
   const MapPose({
@@ -1178,23 +1207,22 @@ final class MapPose {
   final double pitch;
 }
 
-/// The one place that knows `map_get_pose`'s 5-slot buffer layout --
-/// everywhere else reads [MapPose] by name.
-MapPose _poseFromBuffer(Pointer<Double> buf) {
-  final slots = buf.asTypedList(5);
-  return MapPose(
-    lng: slots[0],
-    lat: slots[1],
-    zoom: slots[2],
-    bearing: slots[3],
-    pitch: slots[4],
-  );
-}
+/// The one place that knows the [kMapPoseSlots] buffer layout `map_get_pose`
+/// and `map_get_view` share -- everywhere else reads [MapPose] by name.
+/// Indexed straight off the pointer: a typed-data view would allocate on
+/// every tick's read.
+MapPose _poseFromBuffer(Pointer<Double> buf) => MapPose(
+  lng: buf[0],
+  lat: buf[1],
+  zoom: buf[2],
+  bearing: buf[3],
+  pitch: buf[4],
+);
 
 /// Reusable native buffer for `map_get_pose`: allocated once, freed in
 /// [dispose] -- a per-tick read allocates nothing.
 class MapPoseBuffer {
-  final Pointer<Double> _buf = malloc<Double>(5);
+  final Pointer<Double> _buf = malloc<Double>(kMapPoseSlots);
 
   /// Reads `engine`'s current pose into the native buffer, returning it as a
   /// [MapPose], or null on failure (see [MapBindings.lastError]).
@@ -1202,6 +1230,102 @@ class MapPoseBuffer {
     final status = MapBindings.instance.mapGetPose(engine, _buf);
     if (status != MapStatus.ok) return null;
     return _poseFromBuffer(_buf);
+  }
+
+  /// Releases the native buffer. Call once, when the owner is torn down.
+  void dispose() => malloc.free(_buf);
+}
+
+/// The ground the full viewport covers, as its four screen corners
+/// unprojected to lng/lat degrees: (0,0), (w,0), (0,h), (w,h). Content
+/// insets are not applied -- this is the whole texture's footprint, so it
+/// matches a [MapBindings.mapUnprojectPoints] call on those same corners.
+/// Named by screen position, not compass direction: bearing rotates which
+/// way each corner faces.
+final class MapViewQuad {
+  const MapViewQuad({
+    required this.topLeftLng,
+    required this.topLeftLat,
+    required this.topRightLng,
+    required this.topRightLat,
+    required this.bottomLeftLng,
+    required this.bottomLeftLat,
+    required this.bottomRightLng,
+    required this.bottomRightLat,
+  });
+
+  final double topLeftLng;
+  final double topLeftLat;
+  final double topRightLng;
+  final double topRightLat;
+  final double bottomLeftLng;
+  final double bottomLeftLat;
+  final double bottomRightLng;
+  final double bottomRightLat;
+}
+
+/// One `map_get_view` read: [pose] and [quad] taken from the same engine
+/// call, so a consumer holding this can never pair a quad with a pose the
+/// camera has since moved off.
+final class MapView {
+  const MapView(this.pose, this.quad);
+
+  final MapPose pose;
+  final MapViewQuad quad;
+}
+
+/// The one place that knows `map_get_view`'s corner layout -- the pose fills
+/// the first [kMapPoseSlots], the quad's corners follow in screen order.
+MapView _viewFromBuffer(Pointer<Double> buf) => MapView(
+  _poseFromBuffer(buf),
+  MapViewQuad(
+    topLeftLng: buf[kMapPoseSlots],
+    topLeftLat: buf[kMapPoseSlots + 1],
+    topRightLng: buf[kMapPoseSlots + 2],
+    topRightLat: buf[kMapPoseSlots + 3],
+    bottomLeftLng: buf[kMapPoseSlots + 4],
+    bottomLeftLat: buf[kMapPoseSlots + 5],
+    bottomRightLng: buf[kMapPoseSlots + 6],
+    bottomRightLat: buf[kMapPoseSlots + 7],
+  ),
+);
+
+/// True when any slot in [buf] differs from [view]'s own value. Compared
+/// field by field off the pointer so an unmoved camera costs no allocation.
+bool _viewDiffersFromBuffer(Pointer<Double> buf, MapView view) {
+  final pose = view.pose;
+  final quad = view.quad;
+  return buf[0] != pose.lng ||
+      buf[1] != pose.lat ||
+      buf[2] != pose.zoom ||
+      buf[3] != pose.bearing ||
+      buf[4] != pose.pitch ||
+      buf[kMapPoseSlots] != quad.topLeftLng ||
+      buf[kMapPoseSlots + 1] != quad.topLeftLat ||
+      buf[kMapPoseSlots + 2] != quad.topRightLng ||
+      buf[kMapPoseSlots + 3] != quad.topRightLat ||
+      buf[kMapPoseSlots + 4] != quad.bottomLeftLng ||
+      buf[kMapPoseSlots + 5] != quad.bottomLeftLat ||
+      buf[kMapPoseSlots + 6] != quad.bottomRightLng ||
+      buf[kMapPoseSlots + 7] != quad.bottomRightLat;
+}
+
+/// Reusable native buffer for `map_get_view`: allocated once, freed in
+/// [dispose].
+class MapViewBuffer {
+  final Pointer<Double> _buf = malloc<Double>(kMapViewSlots);
+
+  /// Reads `engine`'s pose and view quad. Returns [previous] itself when the
+  /// camera hasn't moved -- so `identical(result, previous)` is the publish
+  /// gate, and an unmoved tick builds no [MapView] at all. Null means the
+  /// read failed (see [MapBindings.lastError]).
+  MapView? read(int engine, MapView? previous) {
+    final status = MapBindings.instance.mapGetView(engine, _buf);
+    if (status != MapStatus.ok) return null;
+    if (previous != null && !_viewDiffersFromBuffer(_buf, previous)) {
+      return previous;
+    }
+    return _viewFromBuffer(_buf);
   }
 
   /// Releases the native buffer. Call once, when the owner is torn down.

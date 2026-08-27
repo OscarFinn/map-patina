@@ -14,6 +14,17 @@ const LNG_MAX_DEG: f64 = 180.0;
 /// Latitude validation bound (deg): Web Mercator's own limit.
 const LAT_MAX_DEG: f64 = 85.05113;
 
+/// Slots a pose occupies in an out buffer: `[lng, lat, zoom, bearing, pitch]`.
+const POSE_SLOTS: usize = 5;
+
+/// Screen corners `map_get_view` unprojects, as viewport-size fractions, in
+/// the order it writes them. Fractions of the FULL viewport — content insets
+/// shrink where the pose centre lands, never what the texture covers.
+const VIEW_QUAD_CORNERS: [(f64, f64); 4] = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
+
+/// Slots `map_get_view` writes: a pose, then one lng/lat pair per corner.
+const VIEW_SLOTS: usize = POSE_SLOTS + VIEW_QUAD_CORNERS.len() * 2;
+
 /// A validated `map_set_camera` call, resolved to per-field targets: `None`
 /// means that field wasn't fed (fed = a non-NaN arg). Centre converts
 /// through `lng_lat_to_world`; bearing/pitch degrees -> radians. Zoom/bearing
@@ -115,12 +126,58 @@ pub unsafe extern "C" fn map_get_pose(engine: *mut MapEngine, out: *mut f64) -> 
 
         // Safety: the caller contract in `# Safety` guarantees 5 contiguous,
         // writable f64s behind `out`.
-        let out_slice = unsafe { std::slice::from_raw_parts_mut(out, 5) };
+        let out_slice = unsafe { std::slice::from_raw_parts_mut(out, POSE_SLOTS) };
         out_slice[0] = lng;
         out_slice[1] = lat;
         out_slice[2] = pose.zoom;
         out_slice[3] = pose.bearing.to_degrees();
         out_slice[4] = pose.pitch.to_degrees();
+
+        MapStatus::Ok as i32
+    })
+}
+
+/// Writes the current pose followed by the ground quad the viewport covers,
+/// as 13 doubles: `map_get_pose`'s five scalars, then four lng/lat corner
+/// pairs in screen order — (0,0), (w,0), (0,h), (w,h). One read, so a caller
+/// can never pair a quad with a pose the camera has since moved off. Corners
+/// unproject through `Camera::screen_to_world_capped`, the same call
+/// `map_unproject_points` makes, so both answer identically for these four
+/// screen points.
+///
+/// # Safety
+/// `engine` must be null or a pointer previously returned by an init fn and
+/// not yet passed to `map_destroy`. `out` must be non-null and writable for
+/// 13 f64s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn map_get_view(engine: *mut MapEngine, out: *mut f64) -> i32 {
+    error::ffi_guard(|| {
+        let Some(e) = (unsafe { engine.as_ref() }) else {
+            return MapStatus::NullPointer.fail("map_get_view: null engine pointer");
+        };
+        if out.is_null() {
+            return MapStatus::InvalidArgument.fail("map_get_view: null out pointer");
+        }
+
+        let pose = e.camera.pose();
+        let (lng, lat) = world_to_lng_lat(pose.centre);
+        let size = e.camera.viewport().size;
+
+        // Safety: the caller contract in `# Safety` guarantees `VIEW_SLOTS`
+        // contiguous, writable f64s behind `out`.
+        let out_slice = unsafe { std::slice::from_raw_parts_mut(out, VIEW_SLOTS) };
+        out_slice[0] = lng;
+        out_slice[1] = lat;
+        out_slice[2] = pose.zoom;
+        out_slice[3] = pose.bearing.to_degrees();
+        out_slice[4] = pose.pitch.to_degrees();
+
+        for (i, (fx, fy)) in VIEW_QUAD_CORNERS.into_iter().enumerate() {
+            let corner = e.camera.screen_to_world_capped(fx * size.x, fy * size.y);
+            let (corner_lng, corner_lat) = world_to_lng_lat(corner);
+            out_slice[POSE_SLOTS + i * 2] = corner_lng;
+            out_slice[POSE_SLOTS + i * 2 + 1] = corner_lat;
+        }
 
         MapStatus::Ok as i32
     })
@@ -488,6 +545,82 @@ mod tests {
             let msg = CStr::from_ptr(error::map_last_error());
             assert_eq!(msg.to_str().unwrap(), "map_get_pose: null engine pointer");
         }
+    }
+
+    #[test]
+    fn get_view_null_engine_fails() {
+        let mut out = [0.0_f64; VIEW_SLOTS];
+        let status = unsafe { map_get_view(std::ptr::null_mut(), out.as_mut_ptr()) };
+        assert_eq!(status, error::MapStatus::NullPointer as i32);
+        unsafe {
+            let msg = CStr::from_ptr(error::map_last_error());
+            assert_eq!(msg.to_str().unwrap(), "map_get_view: null engine pointer");
+        }
+    }
+
+    /// A pitched, rotated, inset camera: the pose where an inset-shrunk or
+    /// axis-swapped corner list would diverge from the full-viewport one.
+    fn view_test_engine() -> MapEngine {
+        let mut e = crate::test_engine(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom: 16.0,
+                bearing: 37.0_f64.to_radians(),
+                pitch: 55.0_f64.to_radians(),
+            },
+            Viewport::new(400.0, 800.0),
+        );
+        let status = unsafe { map_set_insets(&mut e, 120.0, 20.0, 260.0, 40.0) };
+        assert_eq!(status, MapStatus::Ok as i32);
+        e
+    }
+
+    /// The app captures its settle-time quad by unprojecting these same four
+    /// screen points, and the two readings must not drift apart.
+    #[test]
+    fn get_view_quad_equals_unprojecting_the_viewport_corners() {
+        let mut e = view_test_engine();
+        let size = e.camera.viewport().size;
+        let corners = [0.0, 0.0, size.x, 0.0, 0.0, size.y, size.x, size.y];
+
+        let mut view = [0.0_f64; VIEW_SLOTS];
+        assert_eq!(
+            unsafe { map_get_view(&mut e, view.as_mut_ptr()) },
+            MapStatus::Ok as i32
+        );
+
+        let mut unprojected = [0.0_f64; VIEW_QUAD_CORNERS.len() * 2];
+        assert_eq!(
+            unsafe {
+                crate::map_unproject_points(
+                    &mut e,
+                    corners.as_ptr(),
+                    VIEW_QUAD_CORNERS.len(),
+                    unprojected.as_mut_ptr(),
+                )
+            },
+            MapStatus::Ok as i32
+        );
+
+        assert_eq!(&view[POSE_SLOTS..], &unprojected);
+    }
+
+    #[test]
+    fn get_view_reports_the_same_pose_as_get_pose() {
+        let mut e = view_test_engine();
+
+        let mut pose = [0.0_f64; POSE_SLOTS];
+        assert_eq!(
+            unsafe { map_get_pose(&mut e, pose.as_mut_ptr()) },
+            MapStatus::Ok as i32
+        );
+        let mut view = [0.0_f64; VIEW_SLOTS];
+        assert_eq!(
+            unsafe { map_get_view(&mut e, view.as_mut_ptr()) },
+            MapStatus::Ok as i32
+        );
+
+        assert_eq!(&view[..POSE_SLOTS], &pose);
     }
 
     #[test]

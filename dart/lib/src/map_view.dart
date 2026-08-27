@@ -150,7 +150,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   bool _recreatePending = false;
 
   final MarkerProjectionBuffers _markerBuffers = MarkerProjectionBuffers();
-  final MapPoseBuffer _poseBuffer = MapPoseBuffer();
+  final MapViewBuffer _viewBuffer = MapViewBuffer();
 
   // Two-slot delay buffer: ping-ponged each tick so the notifier can publish
   // the PREVIOUS tick's write without allocating a new list once both slots
@@ -188,6 +188,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
 
   final ValueNotifier<MapPose?> _pose = ValueNotifier<MapPose?>(null);
   final ValueNotifier<MapPose?> _settledPose = ValueNotifier<MapPose?>(null);
+  final ValueNotifier<MapView?> _view = ValueNotifier<MapView?>(null);
 
   // Previous tick's pose-activity (map_render status == 1), for the
   // active-to-stable edge that fires a settle. Starts true so a fresh or
@@ -277,6 +278,13 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   /// there's no engine.
   ValueListenable<MapPose?> get pose => _pose;
 
+  /// Current tick's pose together with the ground [MapViewQuad] the viewport
+  /// covers, from one engine read -- selection input, so it publishes live on
+  /// both platforms like [pose] rather than through [projections]' delay
+  /// buffer. Fires only when the camera or viewport actually moved. Null
+  /// while there's no engine.
+  ValueListenable<MapView?> get view => _view;
+
   /// Pose at the most recent settle -- the camera coming to rest, from a
   /// gesture ending, a fling decaying, or a programmatic write landing.
   /// Tiles may still be loading when a settle fires; this is pose
@@ -324,6 +332,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
         // the delay buffer -- stale projections from the dead engine must
         // never publish against the fresh one's pose.
         _resetFrameOutputs();
+        _clearView();
         // The old engine's last status has nothing to do with the new
         // engine's first tick -- unlike _wasPoseActive/_resetFrameOutputs,
         // this must NOT also reset on every no-markerPoints tick
@@ -389,9 +398,15 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
         _stopTicker();
         _enginePtr = null;
         _resetFrameOutputs();
+        _clearView();
         _lastStatus = null;
     }
   }
+
+  // Engine-lifetime reset for the view channel, deliberately apart from
+  // [_resetFrameOutputs]: that one also runs per tick whenever there are no
+  // markers to project, and a live engine's view must survive those.
+  void _clearView() => _view.value = null;
 
   void _resetFrameOutputs() {
     if (_pose.value != null) _restorePose = _pose.value;
@@ -935,16 +950,23 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
       // map_touch call can land in between.
       _projectMarkers(engine);
       _projectLocationVertices(engine);
-      final pose = _poseBuffer.read(engine);
-      // A wake with nothing to move (e.g. a hull push) still re-reads an
-      // unchanged pose, so this guards on the numbers, not identity, to
-      // avoid firing pose listeners with no movement. The settled channel
-      // below is exempt -- each settle must fire even at identical numbers.
-      if (pose != null && !_poseEquals(pose, _pose.value)) _pose.value = pose;
-      // Settle edge: active (1) last tick, pose-stable (2 or 0) this tick.
-      // No re-fire on 2 -> 0 -- tiles finishing is not a settle.
-      if (_wasPoseActive && status != 1 && pose != null) {
-        _settledPose.value = pose;
+      // One read feeds all three camera channels, so the quad a consumer
+      // reads alongside a pose is always that pose's own tick. Published
+      // ahead of them: a pose listener that also reads [view] then sees this
+      // tick's, never the last one's.
+      final view = _viewBuffer.read(engine, _view.value);
+      if (view != null) {
+        // A wake with nothing to move (e.g. a hull push) still re-reads an
+        // unchanged camera; the buffer hands back the previous value
+        // untouched then, so listeners don't fire with no movement. The
+        // settled channel below is exempt -- each settle must fire even at
+        // identical numbers.
+        if (!identical(view, _view.value)) _view.value = view;
+        final pose = view.pose;
+        if (!_poseEquals(pose, _pose.value)) _pose.value = pose;
+        // Settle edge: active (1) last tick, pose-stable (2 or 0) this tick.
+        // No re-fire on 2 -> 0 -- tiles finishing is not a settle.
+        if (_wasPoseActive && status != 1) _publishSettle(pose);
       }
       _wasPoseActive = status == 1;
       // 1 = pose active, 2 = pose stable, tiles loading -- keep ticking.
@@ -974,9 +996,26 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     _stopTicker();
     _enginePtr = null;
     _resetFrameOutputs(); // the engine is poisoned -- nothing more to publish
+    _clearView();
     if (_recreatePending) return; // second consecutive failure: stop for good
     _recreatePending = true;
     unawaited(_channel.invokeMethod('recreateEngine'));
+  }
+
+  // Every settle notifies, even one whose camera never moved: an unmoved
+  // tick reuses the previous [MapPose] instance, and [ValueNotifier] would
+  // read that as an unchanged value and swallow the publish. Republishing
+  // the same numbers in a fresh instance is what makes the edge observable.
+  void _publishSettle(MapPose pose) {
+    _settledPose.value = identical(pose, _settledPose.value)
+        ? MapPose(
+            lng: pose.lng,
+            lat: pose.lat,
+            zoom: pose.zoom,
+            bearing: pose.bearing,
+            pitch: pose.pitch,
+          )
+        : pose;
   }
 
   /// True when [a] and [b] carry the same five pose fields. [MapPose] has
@@ -1313,9 +1352,10 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     _projections.dispose();
     _locationVertexBuffers.dispose();
     _puckVertices.dispose();
-    _poseBuffer.dispose();
+    _viewBuffer.dispose();
     _pose.dispose();
     _settledPose.dispose();
+    _view.dispose();
     super.dispose();
   }
 

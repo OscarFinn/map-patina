@@ -554,6 +554,28 @@ pub unsafe extern "C" fn map_unproject_points(
     })
 }
 
+/// A real (offscreen) `MapEngine` at `pose`/`viewport`, host-buildable since
+/// neither the Android nor iOS cfg-gated fields exist on this test target —
+/// lets entry points be exercised end to end rather than only through their
+/// pure helpers. Never pass one to `map_destroy`: it isn't heap-allocated.
+#[cfg(test)]
+pub(crate) fn test_engine(pose: Pose, viewport: Viewport) -> MapEngine {
+    MapEngine {
+        engine: pollster::block_on(Engine::new_offscreen(64, 64)),
+        camera: Camera::new(pose, viewport),
+        inertia: Inertia::new(),
+        animator: CameraAnimator::new(),
+        touch: TouchController::new(),
+        last_tick: None,
+        clock_zero: Instant::now(),
+        dpr: 1.0,
+        perf_logging: false,
+        last_render_at: None,
+        last_pose: None,
+        last_pose_change: Instant::now(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::CStr;

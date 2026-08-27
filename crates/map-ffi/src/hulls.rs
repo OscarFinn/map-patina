@@ -453,14 +453,8 @@ mod tests {
 
     use super::*;
 
-    /// A real (offscreen) `MapEngine`, host-buildable since neither the
-    /// Android nor iOS cfg-gated fields exist on this test target — lets
-    /// `map_set_hulls` be exercised end to end instead of only through the
-    /// pure `validate_hulls` helper. Never pass this to `map_destroy` — it
-    /// isn't heap-allocated.
     fn test_engine() -> MapEngine {
-        let engine = pollster::block_on(map_core::render::Engine::new_offscreen(64, 64));
-        let camera = map_core::camera::Camera::new(
+        crate::test_engine(
             map_core::camera::Pose {
                 centre: glam::DVec2::new(0.5, 0.5),
                 zoom: 10.0,
@@ -468,21 +462,7 @@ mod tests {
                 pitch: 0.0,
             },
             map_core::camera::Viewport::new(400.0, 800.0),
-        );
-        MapEngine {
-            engine,
-            camera,
-            inertia: map_core::inertia::Inertia::new(),
-            animator: map_core::ease::CameraAnimator::new(),
-            touch: map_core::input::TouchController::new(),
-            last_tick: None,
-            clock_zero: std::time::Instant::now(),
-            dpr: 1.0,
-            perf_logging: false,
-            last_render_at: None,
-            last_pose: None,
-            last_pose_change: std::time::Instant::now(),
-        }
+        )
     }
 
     #[test]

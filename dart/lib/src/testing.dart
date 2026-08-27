@@ -63,9 +63,9 @@ final class RecordedCall {
 
 /// Test double for [MapBindings]. POLICY (Oscar-approved -- keep it this
 /// way): this is a DUMB RECORDER, nothing more. Every method logs its call
-/// into [calls], returns [MapStatus.ok], and -- for the buffer-writing trio
-/// ([mapGetPose], [mapProjectPoints], [mapUnprojectPoints]) -- serves a
-/// fixed canned buffer. It never simulates engine behaviour: no
+/// into [calls], returns [MapStatus.ok], and -- for the buffer-writing set
+/// ([mapGetPose], [mapGetView], [mapProjectPoints], [mapUnprojectPoints]) --
+/// serves a fixed canned buffer. It never simulates engine behaviour: no
 /// state-dependent poses, no camera math, no gesture logic. A test that
 /// needs behaviour drives `MapPatina`'s real callback surface (gestures,
 /// setters) and asserts on [calls] or the widget's own public state -- never
@@ -79,6 +79,16 @@ class RecordingMapBindings implements MapBindings {
       bearing: 0,
       pitch: 0,
     ),
+    this.cannedViewQuad = const MapViewQuad(
+      topLeftLng: 0,
+      topLeftLat: 0,
+      topRightLng: 0,
+      topRightLat: 0,
+      bottomLeftLng: 0,
+      bottomLeftLat: 0,
+      bottomRightLng: 0,
+      bottomRightLat: 0,
+    ),
     this.cannedProjection = const [0.0, 0.0],
     this.cannedUnprojection = const [0.0, 0.0],
     this.cannedDotVertices = const [0.0, 0.0],
@@ -91,9 +101,13 @@ class RecordingMapBindings implements MapBindings {
   /// Every call this fake has seen, in order.
   final List<RecordedCall> calls = [];
 
-  /// Pose [mapGetPose] writes on every call -- fixed, never derived from
-  /// prior calls.
+  /// Pose [mapGetPose] and [mapGetView] write on every call -- fixed, never
+  /// derived from prior calls.
   MapPose cannedPose;
+
+  /// Ground quad [mapGetView] writes after the pose -- fixed, never solved
+  /// from [cannedPose] or the viewport.
+  MapViewQuad cannedViewQuad;
 
   /// Flat x/y pairs [mapProjectPoints] cycles through into the caller's
   /// buffer -- repeats if the requested count exceeds its length.
@@ -158,15 +172,35 @@ class RecordingMapBindings implements MapBindings {
     return cannedNextWakeMs;
   }
 
+  void _writeCannedPose(Pointer<Double> out) {
+    final slots = out.asTypedList(kMapPoseSlots);
+    slots[0] = cannedPose.lng;
+    slots[1] = cannedPose.lat;
+    slots[2] = cannedPose.zoom;
+    slots[3] = cannedPose.bearing;
+    slots[4] = cannedPose.pitch;
+  }
+
   @override
   int mapGetPose(int engine, Pointer<Double> out) {
     _record('mapGetPose', {'engine': engine});
-    final view = out.asTypedList(5);
-    view[0] = cannedPose.lng;
-    view[1] = cannedPose.lat;
-    view[2] = cannedPose.zoom;
-    view[3] = cannedPose.bearing;
-    view[4] = cannedPose.pitch;
+    _writeCannedPose(out);
+    return MapStatus.ok;
+  }
+
+  @override
+  int mapGetView(int engine, Pointer<Double> out) {
+    _record('mapGetView', {'engine': engine});
+    _writeCannedPose(out);
+    final slots = out.asTypedList(kMapViewSlots);
+    slots[kMapPoseSlots] = cannedViewQuad.topLeftLng;
+    slots[kMapPoseSlots + 1] = cannedViewQuad.topLeftLat;
+    slots[kMapPoseSlots + 2] = cannedViewQuad.topRightLng;
+    slots[kMapPoseSlots + 3] = cannedViewQuad.topRightLat;
+    slots[kMapPoseSlots + 4] = cannedViewQuad.bottomLeftLng;
+    slots[kMapPoseSlots + 5] = cannedViewQuad.bottomLeftLat;
+    slots[kMapPoseSlots + 6] = cannedViewQuad.bottomRightLng;
+    slots[kMapPoseSlots + 7] = cannedViewQuad.bottomRightLat;
     return MapStatus.ok;
   }
 
