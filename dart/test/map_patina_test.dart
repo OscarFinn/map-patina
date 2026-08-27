@@ -350,6 +350,10 @@ void main() {
         ),
         bindings: bindings,
       );
+      // The first tick computed pointsA's positions and published the empty
+      // parity slot, so the sleep flush owes it a delivery -- drained here so
+      // the rebuild below is the only thing this test measures.
+      await tester.pump();
 
       bindings.calls.clear();
 
@@ -566,6 +570,157 @@ void main() {
         expect(seen?.source, same(pointsB));
       },
     );
+  });
+
+  group('sleep flush', () {
+    final pointsA = Float64List.fromList([1, 1]);
+    final pointsB = Float64List.fromList([2, 2, 3, 3]);
+
+    // Two active ticks then idle: the new list lands between the first and
+    // the second, so the idle tick is the one that computes its positions --
+    // and publishes the delay slot the tick before it wrote.
+    List<int> strandScript() => [1, 1, 0];
+
+    testWidgets('a list still unpublished when the engine sleeps is flushed '
+        'on the frame after', (tester) async {
+      MapPatinaState.debugEmitProjectionPublishes = true;
+      addTearDown(() => MapPatinaState.debugEmitProjectionPublishes = false);
+
+      final bindings = _ScriptedRenderBindings(strandScript());
+      final key = GlobalKey<MapPatinaState>();
+      final publishes = <Map<String, Object?>>[];
+
+      await pumpMapPatina(
+        tester,
+        MapPatina(
+          key: key,
+          cacheDir: 'cache',
+          apiKey: 'key',
+          markerPoints: pointsA,
+        ),
+        bindings: bindings,
+        attachEngine: false,
+      );
+      key.currentState!.onDiagnostics = (event, fields) {
+        if (event == 'projection_publish') publishes.add(fields);
+      };
+      await sendLifecycle(tester, 'engineCreated', const {
+        'enginePtr': 1,
+        'textureId': 0,
+      });
+
+      await tester.pump(); // first active tick
+      // A rebuild's own frame runs its tick before build, so this list is
+      // deferred to the cadence -- the suppressed_ticking half of the trail.
+      await tester.pumpWidget(_mapTree(tester, key, pointsB));
+      await tester.pump(); // idle tick: computes pointsB, publishes pointsA
+
+      expect(key.currentState!.isTicking, isFalse);
+      expect(
+        key.currentState!.projections.value!.source,
+        same(pointsA),
+        reason:
+            'the strand: pointsB computed into a slot, pointsA published, '
+            'and no further tick to deliver pointsB',
+      );
+
+      final rendersAtSleep = bindings.calls
+          .where((c) => c.method == 'mapRender')
+          .length;
+      final projectsAtSleep = bindings.calls
+          .where((c) => c.method == 'mapProjectPoints')
+          .length;
+
+      await tester.pump(); // the flush's own scheduled frame
+
+      expect(key.currentState!.projections.value!.source, same(pointsB));
+      expect(
+        publishes.map((p) => p['path']),
+        containsAllInOrder(const [
+          'suppressed_ticking',
+          'in_tick_parity',
+          'sleep_flush',
+        ]),
+      );
+      expect(publishes.last['paired'], isTrue);
+      expect(
+        publishes.last['builtAtGeneration'],
+        publishes.last['generation'],
+        reason: 'the flush delivers the list current at the sleep decision',
+      );
+      expect(
+        bindings.calls.where((c) => c.method == 'mapRender').length,
+        rendersAtSleep,
+        reason: 'the flush is a publish against the resting pose, not a wake',
+      );
+      final projects = bindings.calls
+          .where((c) => c.method == 'mapProjectPoints')
+          .toList();
+      expect(projects, hasLength(projectsAtSleep + 1));
+      expect(projects.last.args['count'], pointsB.length ~/ 2);
+      expect(key.currentState!.isTicking, isFalse);
+    });
+
+    testWidgets('a wake landing before the flush fires hands delivery back to '
+        'the cadence', (tester) async {
+      MapPatinaState.debugEmitProjectionPublishes = true;
+      addTearDown(() => MapPatinaState.debugEmitProjectionPublishes = false);
+
+      // One more active tick than the strand script: the woken cadence needs
+      // a tick of its own to deliver what the flush stood down from.
+      final bindings = _ScriptedRenderBindings(strandScript() + const [1]);
+      final key = GlobalKey<MapPatinaState>();
+      final publishes = <Map<String, Object?>>[];
+
+      await pumpMapPatina(
+        tester,
+        MapPatina(
+          key: key,
+          cacheDir: 'cache',
+          apiKey: 'key',
+          markerPoints: pointsA,
+        ),
+        bindings: bindings,
+        attachEngine: false,
+      );
+      key.currentState!.onDiagnostics = (event, fields) {
+        if (event == 'projection_publish') publishes.add(fields);
+      };
+      await sendLifecycle(tester, 'engineCreated', const {
+        'enginePtr': 1,
+        'textureId': 0,
+      });
+
+      await tester.pump();
+      await tester.pumpWidget(_mapTree(tester, key, pointsB));
+      await tester.pump(); // idle tick: sleeps with pointsB pending
+
+      // A wake from inside the frame the flush's own callback runs in -- the
+      // restarted ticker's first tick lands the frame after, so only the
+      // flush's own check can stop it publishing.
+      WidgetsBinding.instance.scheduleFrameCallback(
+        (_) => key.currentState!.setCamera(lng: 1, ease: null),
+      );
+      await tester.pump();
+
+      expect(key.currentState!.isTicking, isTrue);
+      expect(
+        key.currentState!.projections.value!.source,
+        same(pointsA),
+        reason: 'the flush stood down and the woken tick has not run yet',
+      );
+
+      await tester.pump(); // the woken cadence's tick delivers pointsB
+      expect(key.currentState!.projections.value!.source, same(pointsB));
+
+      await tester.pump(); // idle again, with nothing left owed
+      expect(key.currentState!.isTicking, isFalse);
+      expect(
+        publishes.where((p) => p['path'] == 'sleep_flush'),
+        isEmpty,
+        reason: 'a flush publish here would be a second delivery of pointsB',
+      );
+    });
   });
 
   group('sleep decision vs mid-tick wake', () {
@@ -966,6 +1121,25 @@ void main() {
     );
   });
 }
+
+// The tree shape pumpMapPatina builds, for tests that rebuild with a new
+// marker list after the initial pump.
+Widget _mapTree(
+  WidgetTester tester,
+  GlobalKey<MapPatinaState> key,
+  Float64List? points,
+) => MediaQuery(
+  data: MediaQueryData.fromView(tester.view),
+  child: Directionality(
+    textDirection: TextDirection.ltr,
+    child: MapPatina(
+      key: key,
+      cacheDir: 'cache',
+      apiKey: 'key',
+      markerPoints: points,
+    ),
+  ),
+);
 
 // Answers mapRender with the scripted statuses in order, then idle --
 // RecordingMapBindings always answers ok (idle), which can never produce

@@ -169,6 +169,12 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // touching the tick cadence's _slotA/_slotB ping-pong.
   Float64List? _offTickBuffer;
 
+  // Identity token of the last projection actually published, null when that
+  // publish carried nothing. The one piece of state that tells a delivered
+  // marker list from one a tick computed and no tick ever published -- see
+  // [_unpublishedMarkers].
+  Float64List? _publishedSource;
+
   final ValueNotifier<MarkerProjection?> _projections =
       ValueNotifier<MarkerProjection?>(null);
 
@@ -410,7 +416,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
 
   void _resetFrameOutputs() {
     if (_pose.value != null) _restorePose = _pose.value;
-    _projections.value = null;
+    _publish(null);
     _slotA = null;
     _slotB = null;
     _slotASource = null;
@@ -980,6 +986,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
       }
       _stopTicker();
       _emitDiagnostics('sleep', () => const {});
+      _armSleepFlush();
       // Idle. If tile retries are still backed off, wake when the earliest
       // one is due; the fire-time guard makes a stale timer a no-op.
       final wakeMs = MapBindings.instance.mapNextWakeMs(engine);
@@ -1067,16 +1074,18 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     target.setAll(0, projected); // copy out before the buffer's next overwrite
 
     if (Platform.isIOS) {
-      _projections.value = MarkerProjection(target, points);
+      _publish(MarkerProjection(target, points));
       _emitProjectionPublish('in_tick', paired: true);
     } else {
       // Publish the OTHER slot -- last tick's write -- paired with THAT
       // slot's own token, never the list just projected above.
       final publishPositions = writeToA ? _slotB : _slotA;
       final publishSource = writeToA ? _slotBSource : _slotASource;
-      _projections.value = publishPositions == null
-          ? null
-          : MarkerProjection(publishPositions, publishSource!);
+      _publish(
+        publishPositions == null
+            ? null
+            : MarkerProjection(publishPositions, publishSource!),
+      );
       // The parity route's own reading: a null here is the delay buffer
       // having nothing from last tick to pair with, which is a publish the
       // overlay cannot use however fresh the pose behind it is.
@@ -1113,6 +1122,24 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
         'ticking': _ticker != null,
       },
     );
+  }
+
+  // The single write point for [projections]: every route publishes through
+  // here so [_publishedSource] stays exact, which is what makes an
+  // undelivered marker list identifiable at all.
+  void _publish(MarkerProjection? value) {
+    _projections.value = value;
+    _publishedSource = value?.source;
+  }
+
+  // The current marker list if nothing has ever published it, else null. A
+  // list computed into a delay slot but published by no route is exactly the
+  // one the sleep flush owes -- both when the pairing slot was empty and
+  // when the tick published an older list's positions instead.
+  Float64List? get _unpublishedMarkers {
+    final points = widget.markerPoints;
+    if (points == null || points.isEmpty) return null;
+    return identical(points, _publishedSource) ? null : points;
   }
 
   /// Queries the engine for this tick's location-puck vertices (all the
@@ -1180,24 +1207,59 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
       return;
     }
 
-    // Off-tick: no render has happened since the last tick, so the pose
-    // hasn't moved -- projecting now is exact, the same guarantee as the
-    // in-tick call, and the just-computed positions are the correct
-    // publish immediately (no delay slot to pair with, nothing pending).
+    final builtAt = _markerPointsGeneration;
+    _publishAfterBuild(
+      _projectAtRest(engine, points),
+      onDelivered: () => _emitProjectionPublish(
+        'off_tick_deferred',
+        paired: true,
+        builtAtGeneration: builtAt,
+      ),
+    );
+  }
+
+  // Off-tick projection: no render has happened since the last tick, so the
+  // pose hasn't moved -- projecting now is exact, the same guarantee as the
+  // in-tick call, and the result is the correct publish immediately (no
+  // delay slot to pair with, nothing pending). Own buffer, never the slots.
+  MarkerProjection _projectAtRest(int engine, Float64List points) {
     _markerBuffers.project(engine, points);
     final projected = _markerBuffers.output();
     final target = (_offTickBuffer?.length == projected.length)
         ? _offTickBuffer!
         : (_offTickBuffer = Float64List(projected.length));
     target.setAll(0, projected);
+    return MarkerProjection(target, points);
+  }
+
+  // A list that arrives mid-cadence is left to the tick that follows it; when
+  // that tick is the last one, its positions are computed and never
+  // published. Delivery waits one scheduled frame -- the compositor pass that
+  // dequeues the final render -- so it pairs with the image left on screen.
+  void _armSleepFlush() {
+    final points = _unpublishedMarkers;
+    if (points == null) return;
     final builtAt = _markerPointsGeneration;
-    _publishAfterBuild(
-      MarkerProjection(target, points),
-      onDelivered: () => _emitProjectionPublish(
-        'off_tick_deferred',
-        paired: true,
-        builtAtGeneration: builtAt,
-      ),
+    SchedulerBinding.instance.scheduleFrameCallback((_) {
+      SchedulerBinding.instance.addPostFrameCallback(
+        (_) => _deliverSleepFlush(points, builtAt),
+      );
+    });
+  }
+
+  // Publishes straight out: the post-frame phase is past build/layout/paint
+  // already, the same window [_publishAfterBuild] defers into.
+  void _deliverSleepFlush(Float64List armed, int builtAt) {
+    final engine = _enginePtr;
+    if (!mounted || engine == null) return;
+    // A resumed cadence owns delivery again, and a newer list has its own
+    // idle-path publish -- either way this flush is no longer the route.
+    if (_ticker != null || !identical(armed, _unpublishedMarkers)) return;
+    _publish(_projectAtRest(engine, armed));
+    _emitProjectionPublish(
+      'sleep_flush',
+      paired: true,
+      builtAtGeneration: builtAt,
     );
   }
 
@@ -1216,7 +1278,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   }) {
     SchedulerBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      _projections.value = value;
+      _publish(value);
       onDelivered?.call();
     });
   }
