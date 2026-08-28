@@ -183,12 +183,14 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // (mounting the puck must never perturb the marker overlay's own
   // identity-token pairing).
   final LocationVertexBuffers _locationVertexBuffers = LocationVertexBuffers();
-  // Copy-out targets for _locationVertexBuffers' reused native buffers --
-  // fixed length (the vertex counts never change), refilled every tick
-  // rather than reallocated, so _puckVertices always publishes a stable
-  // snapshot rather than a view that the next query() call mutates in place.
-  final Float64List _dotTarget = Float64List(kLocationDotVertexCount * 2);
-  final Float64List _coneTarget = Float64List(kLocationConeVertexCount * 2);
+  // The puck's two-slot delay buffer: each tick fills one pair while the
+  // other holds last tick's vertices (see _projectLocationVertices). Copies,
+  // not views -- every query refills the native buffers behind them.
+  Float64List? _puckDotA;
+  Float64List? _puckConeA;
+  Float64List? _puckDotB;
+  Float64List? _puckConeB;
+  bool _puckWriteToA = true;
   final ValueNotifier<LocationPuckVertices?> _puckVertices =
       ValueNotifier<LocationPuckVertices?>(null);
 
@@ -339,6 +341,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
         // never publish against the fresh one's pose.
         _resetFrameOutputs();
         _clearView();
+        _clearPuckSlots();
         // The old engine's last status has nothing to do with the new
         // engine's first tick -- unlike _wasPoseActive/_resetFrameOutputs,
         // this must NOT also reset on every no-markerPoints tick
@@ -405,6 +408,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
         _enginePtr = null;
         _resetFrameOutputs();
         _clearView();
+        _clearPuckSlots();
         _lastStatus = null;
     }
   }
@@ -955,7 +959,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
       // since Dart's single-threaded callback ordering guarantees no
       // map_touch call can land in between.
       _projectMarkers(engine);
-      _projectLocationVertices(engine);
+      _projectLocationVertices(engine, status);
       // One read feeds all three camera channels, so the quad a consumer
       // reads alongside a pose is always that pose's own tick. Published
       // ahead of them: a pose listener that also reads [view] then sees this
@@ -1004,6 +1008,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     _enginePtr = null;
     _resetFrameOutputs(); // the engine is poisoned -- nothing more to publish
     _clearView();
+    _clearPuckSlots();
     if (_recreatePending) return; // second consecutive failure: stop for good
     _recreatePending = true;
     unawaited(_channel.invokeMethod('recreateEngine'));
@@ -1142,32 +1147,54 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     return identical(points, _publishedSource) ? null : points;
   }
 
-  /// Queries the engine for this tick's location-puck vertices (all the
-  /// geometry -- dot ring, cone fan -- is the engine's own work; see
-  /// `map_core::puck`) and publishes [locationPuckVertices]. Same
-  /// tick-cadence, reused-buffer route [_projectMarkers] uses for
-  /// [MapPatina.markerPoints], scoped to its own buffer/notifier so
-  /// mounting the puck can never perturb the marker overlay's own
-  /// identity-token pairing; copies out of the reused native buffers before
-  /// publishing so a later tick's query can't mutate an already-published
-  /// snapshot out from under a painter. No delay-buffer ping-pong (unlike
-  /// [_projectMarkers]'s Android/iOS split): the puck is a soft, slow-moving
-  /// placeholder, not pixel-locked to a hit-test. Skips the query entirely
-  /// with no location set -- the engine would only hand back every point
-  /// NaN, so publishing null here directly is the same outcome for less
-  /// per-tick FFI cost.
-  void _projectLocationVertices(int engine) {
+  /// Publishes this tick's location-puck vertices from the engine. While the
+  /// camera moves, Android publishes the previous tick's -- the surface is
+  /// still showing that frame -- so the puck stays glued to the map image.
+  void _projectLocationVertices(int engine, int renderStatus) {
     if (_lastSetLocation == null) {
       _puckVertices.value = null;
+      _clearPuckSlots();
       return;
     }
     _locationVertexBuffers.query(engine);
-    _dotTarget.setAll(0, _locationVertexBuffers.dotPoints);
-    _coneTarget.setAll(0, _locationVertexBuffers.conePoints);
-    _puckVertices.value = LocationPuckVertices(
-      dotPoints: _dotTarget,
-      conePoints: _coneTarget,
-    );
+
+    final writeToA = _puckWriteToA;
+    final dot = writeToA
+        ? (_puckDotA ??= Float64List(kLocationDotVertexCount * 2))
+        : (_puckDotB ??= Float64List(kLocationDotVertexCount * 2));
+    final cone = writeToA
+        ? (_puckConeA ??= Float64List(kLocationConeVertexCount * 2))
+        : (_puckConeB ??= Float64List(kLocationConeVertexCount * 2));
+    dot.setAll(0, _locationVertexBuffers.dotPoints);
+    cone.setAll(0, _locationVertexBuffers.conePoints);
+    _puckWriteToA = !writeToA; // next tick fills the other pair
+
+    // The wait only applies while the camera moves: a fix landing on a
+    // resting map would otherwise sit in a slot no tick ever publishes.
+    if (Platform.isIOS || renderStatus != 1) {
+      _puckVertices.value = LocationPuckVertices(
+        dotPoints: dot,
+        conePoints: cone,
+      );
+      return;
+    }
+    // Publish the other pair -- last tick's vertices, and nothing at all
+    // until a second tick has filled it: the puck appears one tick late.
+    final delayedDot = writeToA ? _puckDotB : _puckDotA;
+    final delayedCone = writeToA ? _puckConeB : _puckConeA;
+    _puckVertices.value = delayedDot == null
+        ? null
+        : LocationPuckVertices(dotPoints: delayedDot, conePoints: delayedCone!);
+  }
+
+  // Drops both slot pairs so vertices projected against a dead pose can
+  // never publish.
+  void _clearPuckSlots() {
+    _puckDotA = null;
+    _puckConeA = null;
+    _puckDotB = null;
+    _puckConeB = null;
+    _puckWriteToA = true;
   }
 
   /// Reprojects [MapPatina.markerPoints] outside the tick cadence -- content
@@ -1283,14 +1310,10 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     });
   }
 
-  // Hot path: raw pointer events cross straight to Rust via dart:ffi's
-  // map_touch (see build()'s Listener) -- map-core::input::TouchController
-  // owns all gesture recognition, Dart just forwards id/phase/position/time.
-  // event.localPosition is logical px, already widget-local (the Listener
-  // sits directly above the Texture, no ancestor transform) -- matches the
-  // camera's logical-native pass-through (locked; no dpr conversion here).
-  // Each event carries its own timeStamp: a stalled frame delivers pointer
-  // events in a batch, and arrival time would erase the swipe's real duration.
+  // Hot path: pointer events cross straight to Rust's TouchController, which
+  // owns all gesture recognition. localPosition is logical px, no dpr
+  // conversion (locked; the camera is logical-native). timeStamp rides along:
+  // arrival-time stamping lies when a stalled frame delivers a batch.
   void _sendTouch(int phase, PointerEvent event) {
     final engine = _enginePtr;
     if (engine == null) return; // no queueing while the engine is absent

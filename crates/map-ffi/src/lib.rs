@@ -228,15 +228,12 @@ pub unsafe extern "C" fn map_next_wake_ms(engine: *mut MapEngine) -> i64 {
     })
 }
 
-/// Forwards one touch event (logical px) to the gesture controller, stamped
-/// with `t`, the event's own time in seconds from the platform. Its origin is
-/// arbitrary: only gaps between touch timestamps are meaningful, and they are
-/// never compared against the frame clock. Non-finite `t` fails like x/y.
-/// Phases: 0=down 1=move 2=up 3=cancel; any other value -> InvalidArgument.
-/// x/y pass straight through to the camera — no dpr math (locked; the camera
-/// is logical-native). up/cancel ignore x/y (accepted and discarded so the C
-/// signature stays uniform across phases). Phase 0 also cancels any active
-/// camera ease — one pose driver at a time, touch wins.
+/// Forwards one touch event (logical px) to the gesture controller.
+/// Phases: 0=down 1=move 2=up 3=cancel; up/cancel ignore x/y. `t` is the
+/// event's own time in seconds -- origin arbitrary, only gaps mean anything,
+/// never compared with the frame clock. Non-finite x/y/t or a bad phase ->
+/// InvalidArgument. x/y are logical px straight to the camera -- no dpr math
+/// (locked). Phase 0 cancels any active ease -- touch wins over drivers.
 ///
 /// # Safety
 /// `engine` must be null or a pointer previously returned by an init fn and

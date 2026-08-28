@@ -759,6 +759,122 @@ void main() {
     });
   });
 
+  group('location puck frame sync', () {
+    // Attaches an engine with a fix already set, so every tick pumped after
+    // this one queries the puck. No markerPoints on purpose: the puck's own
+    // slots must survive the no-markers tick path's frame-output reset.
+    Future<GlobalKey<MapPatinaState>> pumpWithFix(
+      WidgetTester tester,
+      MapBindings bindings,
+    ) async {
+      final key = GlobalKey<MapPatinaState>();
+      await pumpMapPatina(
+        tester,
+        MapPatina(key: key, cacheDir: 'cache', apiKey: 'key'),
+        bindings: bindings,
+        attachEngine: false,
+      );
+      key.currentState!.setLocation(lng: 1, lat: 2, accuracyM: 3);
+      await sendLifecycle(tester, 'engineCreated', const {
+        'enginePtr': 1,
+        'textureId': 0,
+      });
+      return key;
+    }
+
+    testWidgets('a moving camera publishes the previous tick\'s vertices', (
+      tester,
+    ) async {
+      final bindings = _PerTickPuckBindings([1, 1, 1]);
+      final key = await pumpWithFix(tester, bindings);
+
+      await tester.pump();
+      await tester.pump();
+      _expectPuckVertices(key.currentState!.locationPuckVertices.value, 1);
+
+      await tester.pump();
+      _expectPuckVertices(key.currentState!.locationPuckVertices.value, 2);
+    });
+
+    testWidgets('a resting camera publishes its own tick\'s vertices', (
+      tester,
+    ) async {
+      final bindings = _PerTickPuckBindings([1, 0]);
+      final key = await pumpWithFix(tester, bindings);
+
+      await tester.pump(); // camera moving: waits a tick
+      await tester.pump(); // camera at rest: publishes straight out
+
+      _expectPuckVertices(
+        key.currentState!.locationPuckVertices.value,
+        bindings.queries,
+      );
+      expect(key.currentState!.isTicking, isFalse);
+    });
+
+    testWidgets('the first tick after a fix publishes nothing, the next '
+        'publishes', (tester) async {
+      final bindings = _PerTickPuckBindings([1, 1]);
+      final key = await pumpWithFix(tester, bindings);
+
+      await tester.pump();
+      expect(
+        key.currentState!.locationPuckVertices.value,
+        isNull,
+        reason: 'no earlier tick to pair the map image with yet',
+      );
+
+      await tester.pump();
+      _expectPuckVertices(key.currentState!.locationPuckVertices.value, 1);
+    });
+
+    testWidgets('a cleared fix drops the waiting vertices', (tester) async {
+      final bindings = _PerTickPuckBindings([1, 1, 1, 1]);
+      final key = await pumpWithFix(tester, bindings);
+      await tester.pump();
+      await tester.pump();
+      expect(key.currentState!.locationPuckVertices.value, isNotNull);
+
+      key.currentState!.clearLocation();
+      await tester.pump();
+      expect(key.currentState!.locationPuckVertices.value, isNull);
+
+      key.currentState!.setLocation(lng: 4, lat: 5, accuracyM: 6);
+      await tester.pump();
+
+      expect(
+        key.currentState!.locationPuckVertices.value,
+        isNull,
+        reason:
+            'vertices held from before the clear were drawn for a fix that '
+            'is gone',
+      );
+    });
+
+    testWidgets('a recreated engine starts the wait over', (tester) async {
+      final bindings = _PerTickPuckBindings([1, 1, 1]);
+      final key = await pumpWithFix(tester, bindings);
+      await tester.pump();
+      await tester.pump();
+      expect(key.currentState!.locationPuckVertices.value, isNotNull);
+
+      await sendLifecycle(tester, 'surfaceDestroyed', const {});
+      await sendLifecycle(tester, 'engineCreated', const {
+        'enginePtr': 2,
+        'textureId': 0,
+      });
+      await tester.pump();
+
+      expect(
+        key.currentState!.locationPuckVertices.value,
+        isNull,
+        reason:
+            'the dead engine left vertices for a pose the fresh one has '
+            'no part in',
+      );
+    });
+  });
+
   group('sleep decision vs mid-tick wake', () {
     testWidgets('an eased camera write from a settle listener keeps the ticker '
         'alive, and the map still sleeps once the wake is consumed', (
@@ -1177,6 +1293,23 @@ Widget _mapTree(
   ),
 );
 
+// Stamps one query's dot and cone vertices with a value naming that query,
+// so a published puck snapshot says which tick it came from. Different per
+// array, so a dot/cone mix-up cannot pass either.
+double _dotStamp(int queryIndex) => queryIndex.toDouble();
+double _coneStamp(int queryIndex) => -queryIndex.toDouble();
+
+// Asserts [vertices] is what query [queryIndex] wrote: full dot and cone
+// arrays at the engine's own vertex counts, every point carrying that
+// query's stamp.
+void _expectPuckVertices(LocationPuckVertices? vertices, int queryIndex) {
+  expect(vertices, isNotNull);
+  expect(vertices!.dotPoints, hasLength(kLocationDotVertexCount * 2));
+  expect(vertices.conePoints, hasLength(kLocationConeVertexCount * 2));
+  expect(vertices.dotPoints.every((v) => v == _dotStamp(queryIndex)), isTrue);
+  expect(vertices.conePoints.every((v) => v == _coneStamp(queryIndex)), isTrue);
+}
+
 // Answers mapRender with the scripted statuses in order, then idle --
 // RecordingMapBindings always answers ok (idle), which can never produce
 // the active-then-stable settle edge these tests drive.
@@ -1191,6 +1324,27 @@ class _ScriptedRenderBindings extends RecordingMapBindings {
     super.mapRender(engine);
     final i = _rendered++;
     return i < statuses.length ? statuses[i] : 0;
+  }
+}
+
+// Hands every puck query its own stamped vertices, so a snapshot published
+// a tick late is told apart from one published in-tick. [queries] counts the
+// queries so far, naming the newest.
+class _PerTickPuckBindings extends _ScriptedRenderBindings {
+  _PerTickPuckBindings(super.statuses);
+
+  int queries = 0;
+
+  @override
+  int mapGetLocationVertices(
+    int engine,
+    Pointer<Double> dotOut,
+    Pointer<Double> coneOut,
+  ) {
+    final index = ++queries;
+    cannedDotVertices = [_dotStamp(index)];
+    cannedConeVertices = [_coneStamp(index)];
+    return super.mapGetLocationVertices(engine, dotOut, coneOut);
   }
 }
 
