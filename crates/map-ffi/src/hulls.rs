@@ -1,10 +1,11 @@
 //! Hull entry points crossing the FFI boundary.
 
 use map_core::camera::{lng_lat_to_world, world_units_per_metre};
-use map_core::render::{Hull, HullAlign, HullFit, HullStyleEntry};
+use map_core::render::{Hull, HullAlign, HullBuildTimings, HullFit, HullStyleEntry};
 
 use crate::MapEngine;
 use crate::error::MapStatus;
+use crate::perf;
 
 /// Longitude validation bound (deg): the full range.
 const LNG_MAX_DEG: f64 = 180.0;
@@ -314,7 +315,8 @@ pub unsafe extern "C" fn map_set_hulls(
         };
 
         if hull_count == 0 {
-            e.engine.set_hulls(&[]);
+            let timings = e.engine.set_hulls(&[]);
+            log_hull_build_timings(e, timings);
             return MapStatus::Ok as i32;
         }
 
@@ -352,9 +354,29 @@ pub unsafe extern "C" fn map_set_hulls(
             Err(msg) => return MapStatus::InvalidArgument.fail(&msg),
         };
 
-        e.engine.set_hulls(&hulls);
+        let timings = e.engine.set_hulls(&hulls);
+        log_hull_build_timings(e, timings);
         MapStatus::Ok as i32
     })
+}
+
+/// Logs one `map_set_hulls` call's build-cost breakdown to the `PATINA_PERF`
+/// sink, gated on `engine.perf_logging` like every other per-call metric —
+/// a no-op call when logging is off costs one bool check.
+fn log_hull_build_timings(engine: &MapEngine, timings: HullBuildTimings) {
+    if !engine.perf_logging {
+        return;
+    }
+    perf::perf_line(format_args!(
+        "PATINA_PERF metric=hull_fill_build dur_us={} clock=rust_instant",
+        timings.fill_build.as_micros()
+    ));
+    if let Some(debug_build) = timings.debug_build {
+        perf::perf_line(format_args!(
+            "PATINA_PERF metric=hull_debug_build dur_us={} clock=rust_instant",
+            debug_build.as_micros()
+        ));
+    }
 }
 
 /// Validates `style_count` against `MAX_STYLE_COUNT`. Pure function (no
@@ -431,7 +453,8 @@ pub unsafe extern "C" fn map_set_hull_styles(
         }
 
         if style_count == 0 {
-            e.engine.set_hull_styles(&[]);
+            let bake = e.engine.set_hull_styles(&[]);
+            log_hull_style_bake(e, bake);
             return MapStatus::Ok as i32;
         }
 
@@ -442,9 +465,22 @@ pub unsafe extern "C" fn map_set_hull_styles(
         // Safety: the caller contract in `# Safety` guarantees this is
         // readable for `STYLE_ENTRY_BYTES * style_count` contiguous bytes.
         let bytes = unsafe { std::slice::from_raw_parts(styles, style_count * STYLE_ENTRY_BYTES) };
-        e.engine.set_hull_styles(&unpack_style_entries(bytes));
+        let bake = e.engine.set_hull_styles(&unpack_style_entries(bytes));
+        log_hull_style_bake(e, bake);
         MapStatus::Ok as i32
     })
+}
+
+/// Logs one `map_set_hull_styles` call's ramp-bake cost to the `PATINA_PERF`
+/// sink, gated on `engine.perf_logging` the same way as every other metric.
+fn log_hull_style_bake(engine: &MapEngine, bake: std::time::Duration) {
+    if !engine.perf_logging {
+        return;
+    }
+    perf::perf_line(format_args!(
+        "PATINA_PERF metric=hull_style_bake dur_us={} clock=rust_instant",
+        bake.as_micros()
+    ));
 }
 
 #[cfg(test)]

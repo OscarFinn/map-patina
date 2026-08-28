@@ -323,10 +323,11 @@ pub struct Engine {
     /// `None`.
     patina_anchor: DVec2,
 
-    /// Shared f64 anchor the current hull set's GPU resources are relative
-    /// to — the last-set hull set's ring centroid. Meaningless while
-    /// `hull_fill_set` is `None`.
-    hull_anchor: DVec2,
+    /// Per-hull fill geometry retained across `set_hulls` pushes, plus the
+    /// rolling f64 anchor it's built relative to — see `hull_fill`'s module
+    /// doc. The anchor is meaningless (`DVec2::ZERO`) while `hull_fill_set`
+    /// is `None`.
+    hull_retained: hull_fill::RetainedHulls,
     hull_fill_bgl: wgpu::BindGroupLayout,
     hull_fill_pipeline: RenderPipeline,
     /// Current hull set's piece-fill GPU resources, `None` when empty
@@ -977,6 +978,15 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
     }
 }
 
+/// One `set_hulls` call's own CPU build cost, split by phase — a caller
+/// with a perf sink reports these directly rather than timing the FFI call
+/// from outside, which couldn't tell the two apart.
+pub struct HullBuildTimings {
+    pub fill_build: Duration,
+    /// `None` when the debug overlay is disabled: nothing was built.
+    pub debug_build: Option<Duration>,
+}
+
 impl Engine {
     /// Creates the GPU device/surface for `target` at `width`x`height` physical px and
     /// uploads the checkerboard mesh. `target` is anything implementing
@@ -1120,7 +1130,7 @@ impl Engine {
             patina_mesh: None,
             patina_anchor: DVec2::ZERO,
 
-            hull_anchor: DVec2::ZERO,
+            hull_retained: hull_fill::RetainedHulls::new(),
             hull_fill_bgl: pipelines.hull_fill_bgl,
             hull_fill_pipeline: pipelines.hull_fill_pipeline,
             hull_fill_set: None,
@@ -1300,19 +1310,38 @@ impl Engine {
         self.patina_anchor = anchor;
     }
 
-    /// Replaces the engine's hull set wholesale — every call rebuilds the
-    /// GPU fill resource set from `hulls`, independent lifetime from the
-    /// patina cell set (`set_patina_cells`). An empty slice clears it (G/B/A
-    /// then just read back the strength pass's clear). `hulls`' rings are
-    /// trusted as-is, validated before the FFI boundary (or, in the desktop
-    /// harness, by the caller).
-    pub fn set_hulls(&mut self, hulls: &[Hull]) {
-        let anchor = hulls::centroid(hulls);
-        self.hull_anchor = anchor;
+    /// Replaces the engine's hull set — content-keyed retention
+    /// (`hull_fill::RetainedHulls`) reuses any hull whose full field set
+    /// (including its ring) is unchanged, tessellates only what's new, and
+    /// frees what's gone, independent lifetime from the patina cell set
+    /// (`set_patina_cells`). An empty slice clears it (G/B/A then just read
+    /// back the strength pass's clear). `hulls`' rings are trusted as-is,
+    /// validated before the FFI boundary (or, in the desktop harness, by
+    /// the caller). Returns this call's own CPU build cost (fill vs. debug)
+    /// — `Engine` doesn't log anywhere itself; a caller with its own perf
+    /// sink (`map-ffi`'s `PATINA_PERF`) reports it.
+    pub fn set_hulls(&mut self, hulls: &[Hull]) -> HullBuildTimings {
+        let fill_start = Instant::now();
+        self.hull_fill_set = self
+            .hull_retained
+            .push(&self.device, hulls, &self.hull_fill_bgl);
         self.hulls = hulls.to_vec();
-        self.hull_fill_set =
-            hull_fill::build_fill_set(&self.device, hulls, anchor, &self.hull_fill_bgl);
-        self.hull_debug_lines = hull_debug::build_lines(&self.device, hulls);
+        let fill_build = fill_start.elapsed();
+
+        let debug_build = if self.hull_debug_enabled {
+            let start = Instant::now();
+            self.hull_debug_lines =
+                hull_debug::build_lines(&self.device, hulls, self.hull_retained.reference());
+            Some(start.elapsed())
+        } else {
+            self.hull_debug_lines = None;
+            None
+        };
+
+        HullBuildTimings {
+            fill_build,
+            debug_build,
+        }
     }
 
     /// Last `set_hulls` call's hull list. Dev/diagnostic surface — no
@@ -1348,10 +1377,17 @@ impl Engine {
     /// Sets the dev hull debug-outline overlay on/off (default off): three
     /// bright line loops per hull (data ring, moved polygon, natural
     /// outline) over the normal render, for eyeballing the shader's fill
-    /// edge against an independent boundary. Dev diagnostic — never
+    /// edge against an independent boundary. Building the lines costs real
+    /// work, so `set_hulls` only does it while this is on; turning it on
+    /// here builds them immediately for the current hull set rather than
+    /// waiting for the next `set_hulls` call. Dev diagnostic — never
     /// exposed through FFI.
     pub fn set_hull_debug_outlines(&mut self, enabled: bool) {
         self.hull_debug_enabled = enabled;
+        if enabled && self.hull_debug_lines.is_none() {
+            self.hull_debug_lines =
+                hull_debug::build_lines(&self.device, &self.hulls, self.hull_retained.reference());
+        }
     }
 
     /// Replaces the hull style table wholesale, one `HullStyleEntry` per
@@ -1359,14 +1395,18 @@ impl Engine {
     /// built-in default (`hulls::DEFAULT_HULL_STYLES`) rather than
     /// clearing to nothing — unlike `set_hulls`/`set_patina_cells`, an
     /// empty table has no useful meaning. Bakes and rewrites
-    /// `hull_styles_texture`, effective next frame.
-    pub fn set_hull_styles(&mut self, styles: &[HullStyleEntry]) {
+    /// `hull_styles_texture`, effective next frame. Returns the bake's own
+    /// wall time — `Engine` doesn't log anywhere itself; a caller with its
+    /// own perf sink (`map-ffi`'s `PATINA_PERF`) reports it.
+    pub fn set_hull_styles(&mut self, styles: &[HullStyleEntry]) -> Duration {
         self.hull_styles = if styles.is_empty() {
             hulls::DEFAULT_HULL_STYLES.to_vec()
         } else {
             styles.to_vec()
         };
+        let start = Instant::now();
         self.write_hull_ramp_texture();
+        start.elapsed()
     }
 
     /// Bakes `hull_styles` (`hull_ramp::bake_ramp`) and uploads the ramp to
@@ -1642,7 +1682,7 @@ impl Engine {
             if let Some((pipeline, bind_group, hull_count)) = hull_pass {
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, Some(bind_group), &[]);
-                let transform = hulls::hull_transform(camera, self.hull_anchor);
+                let transform = hulls::hull_transform(camera, self.hull_retained.reference());
                 pass.set_immediates(0, bytemuck::bytes_of(&transform));
                 pass.set_vertex_buffer(0, self.unit_quad_vertex_buffer.slice(..));
                 pass.set_index_buffer(
@@ -1808,7 +1848,7 @@ impl Engine {
                 && let Some((buffer, count)) = &self.hull_debug_lines
             {
                 pass.set_pipeline(&self.hull_debug_pipeline);
-                let transform = hulls::hull_transform(camera, self.hull_anchor);
+                let transform = hulls::hull_transform(camera, self.hull_retained.reference());
                 pass.set_immediates(0, bytemuck::bytes_of(&transform));
                 pass.set_vertex_buffer(0, buffer.slice(..));
                 pass.draw(0..*count, 0..1);
@@ -2288,6 +2328,76 @@ mod offscreen_tests {
         assert!(
             engine.hull_fill_set.is_none(),
             "an empty set clears the fill resources"
+        );
+    }
+
+    /// One convex hull, cheap to build repeatedly across these tests.
+    fn one_hull() -> Hull {
+        Hull {
+            ring: vec![[0.0, 0.0], [0.001, 0.0], [0.001, 0.001], [0.0, 0.001]],
+            rings: 1.0,
+            style: 0,
+            brush: 0.0,
+            align: HullAlign::Inside,
+            fit: HullFit::Adjusting,
+            spread: 1.0,
+        }
+    }
+
+    #[test]
+    fn set_hulls_builds_no_debug_lines_while_the_overlay_is_disabled() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        assert!(!engine.hull_debug_enabled, "disabled by default");
+
+        let timings = engine.set_hulls(&[one_hull()]);
+        assert!(
+            engine.hull_debug_lines.is_none(),
+            "no debug resources built while disabled"
+        );
+        assert!(
+            timings.debug_build.is_none(),
+            "no debug timing reported while disabled"
+        );
+    }
+
+    #[test]
+    fn set_hulls_builds_debug_lines_only_once_the_overlay_is_enabled() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        engine.set_hull_debug_outlines(true);
+        let timings = engine.set_hulls(&[one_hull()]);
+        assert!(
+            engine.hull_debug_lines.is_some(),
+            "debug resources built while enabled"
+        );
+        assert!(
+            timings.debug_build.is_some(),
+            "debug timing reported while enabled"
+        );
+    }
+
+    #[test]
+    fn toggling_debug_on_lazily_builds_lines_for_the_current_hull_set() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        engine.set_hulls(&[one_hull()]);
+        assert!(
+            engine.hull_debug_lines.is_none(),
+            "still disabled: nothing built yet"
+        );
+
+        engine.set_hull_debug_outlines(true);
+        assert!(
+            engine.hull_debug_lines.is_some(),
+            "toggling on builds lines for the hulls already pushed"
+        );
+    }
+
+    #[test]
+    fn toggling_debug_on_with_no_hulls_builds_nothing() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        engine.set_hull_debug_outlines(true);
+        assert!(
+            engine.hull_debug_lines.is_none(),
+            "nothing to draw yet, so nothing is built"
         );
     }
 

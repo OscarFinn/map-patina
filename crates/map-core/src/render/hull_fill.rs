@@ -1,6 +1,12 @@
 //! Hull fill: each hull's trace path resolved to flat GPU stroke pieces,
 //! plus the pass that fills them per pixel as the deepest piece.
+//!
+//! `RetainedHulls` keeps that per-hull work across pushes, keyed by a
+//! hull's own content: an unchanged hull is never re-tessellated, and the
+//! shared anchor-relative reference only moves by translating what's
+//! already built.
 
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 
 use bytemuck::Zeroable;
@@ -11,9 +17,13 @@ use wgpu::{
     RenderPipeline, RenderPipelineDescriptor, ShaderModuleDescriptor, ShaderSource, VertexState,
 };
 
-use super::hull_outline::{OutlineElement, Piece, outline, stroke_pieces, trace_and_brush};
+use crate::camera::{world_units_per_metre, world_y_to_lat};
+
+use super::hull_outline::{
+    HullFit, OutlineElement, Piece, outline, stroke_pieces, trace_and_brush,
+};
 use super::hull_path::trace_path;
-use super::hulls::{Hull, bake_rings_q};
+use super::hulls::{Hull, HullAlign, bake_rings_q, centroid};
 use super::strength_field::STRENGTH_FORMAT;
 
 /// Piece kinds, mirroring `hull_fill.wgsl`'s own constants.
@@ -247,7 +257,8 @@ fn outline_distance(p: DVec2, elements: &[FillElement]) -> f64 {
 /// (`hull_outline::stroke_pieces`) for coverage and the same path's assembled
 /// outline (`hull_outline::outline`) for depth — one `Stroke::build`
 /// resolution feeding both, so they cannot disagree. Returns the flat
-/// point/piece/element/record arrays `build_fill_set` uploads verbatim.
+/// point/piece/element/record arrays a caller uploads verbatim — one hull at
+/// a time from `RetainedHulls`, or a whole set at once from `build_fill_set`.
 /// `anchor` matches the hull pass's own so both fills place identically.
 fn build_records(
     hulls: &[Hull],
@@ -394,19 +405,298 @@ pub(super) fn bind_group_layout(device: &Device) -> wgpu::BindGroupLayout {
     })
 }
 
-/// Builds `hulls`' fill GPU resources, anchor-relative to `anchor`. `None`
-/// for an empty set (nothing to draw, and storage buffers can't be
-/// zero-sized).
-pub(super) fn build_fill_set(
-    device: &Device,
-    hulls: &[Hull],
-    anchor: DVec2,
-    bind_group_layout: &wgpu::BindGroupLayout,
-) -> Option<HullFillSet> {
-    if hulls.is_empty() {
-        return None;
+/// Real ground distance (metres) the retained set's reference rebases past.
+/// f32 keeps about 24 bits of mantissa, so its relative precision is
+/// 2^-24 ≈ 6e-8: applied to a value representing this many metres, the
+/// worst rounding error is 1000.0 * 6e-8 ≈ 0.06mm — invisible at any zoom
+/// this engine draws, so nothing is gained by rebasing any sooner.
+const HULL_REBASE_DISTANCE_M: f64 = 1_000.0;
+
+/// `HULL_REBASE_DISTANCE_M` converted to world units at `reference`'s own
+/// latitude — Web Mercator's scale isn't uniform, so the same ground
+/// distance spans more world units near the poles than at the equator;
+/// converting locally keeps the threshold meaning the same real distance
+/// wherever the reference sits.
+fn rebase_threshold(reference: DVec2) -> f64 {
+    HULL_REBASE_DISTANCE_M * world_units_per_metre(world_y_to_lat(reference.y))
+}
+
+/// Bit-exact content key for one `Hull`: every field, floats compared by
+/// bit pattern rather than numeric equality. Blind to how a hull's shape
+/// gets built — only what's in `Hull` itself decides whether retained
+/// geometry can be reused.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct HullKey {
+    ring: Vec<(u64, u64)>,
+    rings: u32,
+    style: u8,
+    brush: u64,
+    align: u8,
+    fit: u8,
+    spread: u64,
+}
+
+impl From<&Hull> for HullKey {
+    fn from(hull: &Hull) -> Self {
+        HullKey {
+            ring: hull
+                .ring
+                .iter()
+                .map(|&[x, y]| (x.to_bits(), y.to_bits()))
+                .collect(),
+            rings: hull.rings.to_bits(),
+            style: hull.style,
+            brush: hull.brush.to_bits(),
+            align: match hull.align {
+                HullAlign::Inside => 0,
+                HullAlign::Centre => 1,
+                HullAlign::Outside => 2,
+            },
+            fit: match hull.fit {
+                HullFit::Adjusting => 0,
+                HullFit::Consistent => 1,
+            },
+            spread: hull.spread.to_bits(),
+        }
     }
-    let (mut points, mut pieces, mut elements, records) = build_records(hulls, anchor);
+}
+
+/// One retained hull's tessellated fill geometry, anchor-relative to
+/// `RetainedHulls`'s current reference, built as if it were the set's only
+/// hull (`build_records`'s own offsets already start at 0 for a one-hull
+/// call) — `RetainedHulls::flatten` bumps them on the way into the shared
+/// arrays. `build_id` only matters to tests: it steps whenever this entry
+/// is tessellated, so reuse across a push is checkable directly.
+#[derive(Clone)]
+struct CachedHull {
+    points: Vec<FillPoint>,
+    pieces: Vec<FillPiece>,
+    elements: Vec<FillElement>,
+    record: FillRecord,
+    #[cfg(test)]
+    build_id: u64,
+}
+
+/// Shifts one cached hull's stored anchor-relative geometry by `delta` — a
+/// rebase's own operation, recomputing nothing about the hull's actual
+/// shape. `PIECE_POLY` carries no coordinates of its own (its ends live in
+/// the shared point list, already shifted); only `PIECE_CAPSULE`'s explicit
+/// ends move, and an arc's `start`/`end` angles are unaffected by a
+/// translation of its centre.
+fn translate(cached: &mut CachedHull, delta: DVec2) {
+    let (dx, dy) = (delta.x as f32, delta.y as f32);
+    for point in &mut cached.points {
+        point.x += dx;
+        point.y += dy;
+    }
+    for piece in &mut cached.pieces {
+        if piece.kind == PIECE_CAPSULE {
+            piece.ax += dx;
+            piece.ay += dy;
+            piece.bx += dx;
+            piece.by += dy;
+        }
+    }
+    for element in &mut cached.elements {
+        element.ax += dx;
+        element.ay += dy;
+        if element.kind == ELEM_SEG {
+            element.bx += dx;
+            element.by += dy;
+        }
+    }
+    cached.record.bbox_min_x += dx;
+    cached.record.bbox_min_y += dy;
+    cached.record.bbox_max_x += dx;
+    cached.record.bbox_max_y += dy;
+}
+
+/// Per-hull fill geometry retained across `Engine::set_hulls` pushes, keyed
+/// by `HullKey`: an unchanged hull's outline/stroke work is never redone,
+/// and the shared reference only moves — by translating what's already
+/// built, never by re-tessellating it — once incoming content has actually
+/// travelled past `HULL_REBASE_DISTANCE_M`.
+pub(super) struct RetainedHulls {
+    reference: Option<DVec2>,
+    cache: HashMap<HullKey, CachedHull>,
+    #[cfg(test)]
+    next_build_id: u64,
+}
+
+impl RetainedHulls {
+    pub(super) fn new() -> Self {
+        Self {
+            reference: None,
+            cache: HashMap::new(),
+            #[cfg(test)]
+            next_build_id: 0,
+        }
+    }
+
+    /// The reference every retained hull's geometry sits relative to —
+    /// `DVec2::ZERO` before the first non-empty push, matching the fill
+    /// pass's own "meaningless while nothing is built" convention.
+    pub(super) fn reference(&self) -> DVec2 {
+        self.reference.unwrap_or(DVec2::ZERO)
+    }
+
+    /// Updates the retained set for `hulls` and returns this push's fill GPU
+    /// resources — `None` for an empty set, which also drops every retained
+    /// entry (the reference itself is left as-is; nothing costs anything by
+    /// keeping it warm for whenever hulls return).
+    pub(super) fn push(
+        &mut self,
+        device: &Device,
+        hulls: &[Hull],
+        bind_group_layout: &wgpu::BindGroupLayout,
+    ) -> Option<HullFillSet> {
+        if hulls.is_empty() {
+            self.cache.clear();
+            return None;
+        }
+
+        let keys = self.reconcile(hulls);
+        let (points, pieces, elements, records) = self.flatten(&keys);
+        Some(upload_fill_set(
+            device,
+            points,
+            pieces,
+            elements,
+            records,
+            bind_group_layout,
+        ))
+    }
+
+    /// The cache-bookkeeping half of `push`, without the GPU upload: evicts
+    /// departed content, rebases (and translates) if warranted, tessellates
+    /// arrivals, and hands back this push's keys in `hulls`' own order —
+    /// split out so tests can exercise retention/rebase without a `Device`.
+    fn reconcile(&mut self, hulls: &[Hull]) -> Vec<HullKey> {
+        let keys: Vec<HullKey> = hulls.iter().map(HullKey::from).collect();
+        self.evict_departed(&keys);
+        self.rebase_if_past_threshold(hulls);
+        self.tessellate_arrivals(hulls, &keys);
+        keys
+    }
+
+    /// Drops every cached entry whose key isn't in `keys` — a hull that left
+    /// the set, or one whose content changed (a new key, so its old entry
+    /// reads as departed even though it's "the same" hull to whatever
+    /// assigned it; this cache only ever sees content, never identity).
+    fn evict_departed(&mut self, keys: &[HullKey]) {
+        let live: HashSet<&HullKey> = keys.iter().collect();
+        self.cache.retain(|key, _| live.contains(key));
+    }
+
+    /// First non-empty push: adopts `hulls`' own centroid outright, nothing
+    /// to translate yet. Afterwards: rebases — translating every retained
+    /// entry by the delta — only once `hulls`' centroid has drifted past
+    /// `rebase_threshold` from the current reference; otherwise the
+    /// reference doesn't move at all.
+    fn rebase_if_past_threshold(&mut self, hulls: &[Hull]) {
+        let candidate = centroid(hulls);
+        let Some(current) = self.reference else {
+            self.reference = Some(candidate);
+            return;
+        };
+        if candidate.distance(current) > rebase_threshold(current) {
+            let delta = current - candidate;
+            for cached in self.cache.values_mut() {
+                translate(cached, delta);
+            }
+            self.reference = Some(candidate);
+        }
+    }
+
+    /// Tessellates exactly the incoming hulls whose content key isn't
+    /// already cached — one whose entry survived `evict_departed` is left
+    /// untouched here, never rebuilt.
+    fn tessellate_arrivals(&mut self, hulls: &[Hull], keys: &[HullKey]) {
+        let reference = self.reference();
+        for (hull, key) in hulls.iter().zip(keys) {
+            if self.cache.contains_key(key) {
+                continue;
+            }
+            let (points, pieces, elements, records) =
+                build_records(std::slice::from_ref(hull), reference);
+            #[cfg(test)]
+            {
+                self.next_build_id += 1;
+            }
+            self.cache.insert(
+                key.clone(),
+                CachedHull {
+                    points,
+                    pieces,
+                    elements,
+                    record: records[0],
+                    #[cfg(test)]
+                    build_id: self.next_build_id,
+                },
+            );
+        }
+    }
+
+    /// Concatenates the live cache, in `keys`' order (the fill pass's own
+    /// z-order), into one flat set ready for `upload_fill_set`. Every cached
+    /// hull's arrays were built as if it were alone, so appending bumps its
+    /// piece/outline offsets to where its run actually lands.
+    fn flatten(
+        &self,
+        keys: &[HullKey],
+    ) -> (
+        Vec<FillPoint>,
+        Vec<FillPiece>,
+        Vec<FillElement>,
+        Vec<FillRecord>,
+    ) {
+        let mut points = Vec::new();
+        let mut pieces = Vec::new();
+        let mut elements = Vec::new();
+        let mut records = Vec::with_capacity(keys.len());
+
+        for key in keys {
+            let cached = &self.cache[key];
+            let point_base = points.len() as u32;
+            let piece_offset = pieces.len() as u32;
+            let outline_offset = elements.len() as u32;
+
+            points.extend_from_slice(&cached.points);
+            pieces.extend(cached.pieces.iter().map(|&piece| {
+                if piece.kind == PIECE_POLY {
+                    FillPiece {
+                        offset: piece.offset + point_base,
+                        ..piece
+                    }
+                } else {
+                    piece
+                }
+            }));
+            elements.extend_from_slice(&cached.elements);
+
+            let mut record = cached.record;
+            record.piece_offset = piece_offset;
+            record.outline_offset = outline_offset;
+            records.push(record);
+        }
+
+        (points, pieces, elements, records)
+    }
+}
+
+/// Uploads pre-assembled per-hull fill arrays to fresh GPU storage buffers
+/// and builds the bind group — the shared tail both a from-scratch build
+/// (`build_fill_set`, a GPU-test tool) and `RetainedHulls::push`'s own
+/// per-push reassembly end in.
+fn upload_fill_set(
+    device: &Device,
+    mut points: Vec<FillPoint>,
+    mut pieces: Vec<FillPiece>,
+    mut elements: Vec<FillElement>,
+    records: Vec<FillRecord>,
+    bind_group_layout: &wgpu::BindGroupLayout,
+) -> HullFillSet {
+    let hull_count = records.len() as u32;
     // A set of nothing but capsules has no polygon points, a set of empty
     // rings no pieces or outline elements — none can be a zero-sized buffer,
     // so pad with one element the records never index.
@@ -463,14 +753,40 @@ pub(super) fn build_fill_set(
         ],
     });
 
-    Some(HullFillSet {
+    HullFillSet {
         point_buffer,
         piece_buffer,
         element_buffer,
         record_buffer,
         bind_group,
-        hull_count: hulls.len() as u32,
-    })
+        hull_count,
+    }
+}
+
+/// Builds `hulls`' fill GPU resources from scratch, anchor-relative to
+/// `anchor` — a from-scratch reference build for the GPU-level tests below;
+/// `RetainedHulls::push` is the production path, reassembling retained
+/// per-hull geometry instead of rebuilding it every time. `None` for an
+/// empty set.
+#[cfg(test)]
+pub(super) fn build_fill_set(
+    device: &Device,
+    hulls: &[Hull],
+    anchor: DVec2,
+    bind_group_layout: &wgpu::BindGroupLayout,
+) -> Option<HullFillSet> {
+    if hulls.is_empty() {
+        return None;
+    }
+    let (points, pieces, elements, records) = build_records(hulls, anchor);
+    Some(upload_fill_set(
+        device,
+        points,
+        pieces,
+        elements,
+        records,
+        bind_group_layout,
+    ))
 }
 
 /// Builds the fill pass's render pipeline: draws into the strength field's
@@ -1664,6 +1980,254 @@ mod tests {
                     "fit {fit:?} radius {radius}: depth varies {lo}..{hi} around the ring"
                 );
             }
+        }
+    }
+}
+
+// `RetainedHulls`: content-keyed reuse/eviction, rebase-and-translate, and
+// the translate primitive's own drift-freeness — all device-less (no GPU
+// upload needed for any of this, see `RetainedHulls::reconcile`).
+#[cfg(test)]
+mod retained_tests {
+    use super::*;
+    use crate::render::hull_outline::HullFit;
+    use crate::render::hulls::HullAlign;
+
+    fn hull_at(ring: Vec<[f64; 2]>, brush: f64) -> Hull {
+        Hull {
+            ring,
+            rings: 1.0,
+            style: 0,
+            brush,
+            align: HullAlign::Inside,
+            fit: HullFit::Adjusting,
+            spread: 1.0,
+        }
+    }
+
+    /// A small axis-aligned square centred at `(cx, cy)` — its own centroid
+    /// (the average of its four corners) lands exactly on that centre, so
+    /// tests can place a hull's content at a chosen point precisely.
+    fn square_at(cx: f64, cy: f64, half: f64) -> Hull {
+        hull_at(
+            vec![
+                [cx - half, cy - half],
+                [cx + half, cy - half],
+                [cx + half, cy + half],
+                [cx - half, cy + half],
+            ],
+            0.0,
+        )
+    }
+
+    fn build_id_of(retained: &RetainedHulls, hull: &Hull) -> u64 {
+        retained.cache[&HullKey::from(hull)].build_id
+    }
+
+    #[test]
+    fn arrival_tessellates_only_the_new_hull() {
+        let a = square_at(0.0, 0.0, 1.0);
+        let b = square_at(5.0, 0.0, 1.0);
+        let mut retained = RetainedHulls::new();
+        retained.reconcile(&[a.clone(), b.clone()]);
+        let (a_build, b_build) = (build_id_of(&retained, &a), build_id_of(&retained, &b));
+        assert_ne!(a_build, b_build, "each hull gets its own build");
+
+        let c = square_at(-5.0, 0.0, 1.0);
+        retained.reconcile(&[a.clone(), b.clone(), c.clone()]);
+        assert_eq!(build_id_of(&retained, &a), a_build, "a reused, not rebuilt");
+        assert_eq!(build_id_of(&retained, &b), b_build, "b reused, not rebuilt");
+        assert!(
+            retained.cache.contains_key(&HullKey::from(&c)),
+            "c tessellated fresh"
+        );
+    }
+
+    #[test]
+    fn departure_frees_the_cache_entry() {
+        let a = square_at(0.0, 0.0, 1.0);
+        let b = square_at(5.0, 0.0, 1.0);
+        let mut retained = RetainedHulls::new();
+        retained.reconcile(&[a.clone(), b.clone()]);
+        assert_eq!(retained.cache.len(), 2);
+
+        retained.reconcile(std::slice::from_ref(&a));
+        assert_eq!(retained.cache.len(), 1, "b's entry must be freed");
+        assert!(!retained.cache.contains_key(&HullKey::from(&b)));
+    }
+
+    #[test]
+    fn a_changed_hull_reads_as_departure_then_arrival() {
+        let a = square_at(0.0, 0.0, 1.0);
+        let mut retained = RetainedHulls::new();
+        retained.reconcile(std::slice::from_ref(&a));
+        let old_key = HullKey::from(&a);
+        let old_build = build_id_of(&retained, &a);
+
+        let changed = square_at(0.0, 0.0, 1.5); // same place, different brush
+        retained.reconcile(std::slice::from_ref(&changed));
+        assert!(
+            !retained.cache.contains_key(&old_key),
+            "old content departed"
+        );
+        assert_ne!(
+            build_id_of(&retained, &changed),
+            old_build,
+            "changed content is a fresh build, not a reuse"
+        );
+    }
+
+    #[test]
+    fn rebase_fires_past_the_threshold_and_not_before() {
+        let base_y = 0.5; // arbitrary; only the derived threshold matters
+        let a = square_at(0.0, base_y, 1e-6);
+        let mut retained = RetainedHulls::new();
+        retained.reconcile(&[a]);
+        let reference = retained.reference();
+        let threshold = rebase_threshold(reference);
+
+        let under = square_at(threshold * 0.9, base_y, 1e-6);
+        retained.reconcile(&[under]);
+        assert_eq!(
+            retained.reference(),
+            reference,
+            "under threshold: no rebase"
+        );
+
+        let over = square_at(threshold * 2.0, base_y, 1e-6);
+        retained.reconcile(&[over]);
+        assert_ne!(
+            retained.reference(),
+            reference,
+            "past threshold: rebase fires"
+        );
+    }
+
+    #[test]
+    fn rebase_translates_an_unchanged_hull_to_match_a_from_scratch_build() {
+        // `background` never changes content across the push that rebases —
+        // exactly the case retention exists for: its post-rebase geometry
+        // must come from a translate, not a rebuild, and land where a fresh
+        // build at the new reference would.
+        let background = hull_at(
+            vec![[0.5, 0.5], [0.503, 0.5], [0.503, 0.503], [0.5, 0.503]],
+            0.0,
+        );
+        let mut retained = RetainedHulls::new();
+        retained.reconcile(std::slice::from_ref(&background));
+        let old_reference = retained.reference();
+        let background_build = build_id_of(&retained, &background);
+
+        let threshold = rebase_threshold(old_reference);
+        // A second hull far enough out that the pair's combined centroid
+        // (both hulls contribute four points, so it's the midpoint of the
+        // two individual centroids) clears the threshold too.
+        let moved = square_at(threshold * 3.0, 0.5, 1e-6);
+        retained.reconcile(&[background.clone(), moved]);
+
+        assert_ne!(retained.reference(), old_reference, "the push must rebase");
+        assert_eq!(
+            build_id_of(&retained, &background),
+            background_build,
+            "unchanged content: translated, not rebuilt"
+        );
+
+        let new_reference = retained.reference();
+        let (fresh_points, _, _, fresh_records) =
+            build_records(std::slice::from_ref(&background), new_reference);
+        let got = &retained.cache[&HullKey::from(&background)];
+
+        const TOL: f32 = 1e-6;
+        for (a, b) in got.points.iter().zip(&fresh_points) {
+            assert!(
+                (a.x - b.x).abs() < TOL && (a.y - b.y).abs() < TOL,
+                "translated point {a:?} vs from-scratch {b:?}"
+            );
+        }
+        assert!((got.record.bbox_min_x - fresh_records[0].bbox_min_x).abs() < TOL);
+        assert!((got.record.bbox_min_y - fresh_records[0].bbox_min_y).abs() < TOL);
+        assert!((got.record.bbox_max_x - fresh_records[0].bbox_max_x).abs() < TOL);
+        assert!((got.record.bbox_max_y - fresh_records[0].bbox_max_y).abs() < TOL);
+    }
+
+    /// Pure-translation sanity check (unrelated to whether a rebase's own
+    /// trigger fires): translate is exercised directly, at an arbitrary
+    /// delta, on hulls whose content never changes — every world-space
+    /// position it reconstructs must match what the same hull's original
+    /// build reconstructed, exactly the guarantee a rebase depends on.
+    #[test]
+    fn translate_never_moves_a_hulls_world_space_position() {
+        let hulls = [
+            square_at(0.2, 0.3, 0.004),
+            hull_at(vec![[0.5, 0.5]], 0.002), // K=1: a circle
+            hull_at(vec![[0.1, 0.1], [0.104, 0.098]], 0.001), // K=2: a capsule
+        ];
+        let old_reference = DVec2::new(0.2, 0.3);
+        let new_reference = DVec2::new(0.204, 0.298);
+        let delta = old_reference - new_reference;
+
+        for hull in &hulls {
+            let (points, pieces, elements, records) =
+                build_records(std::slice::from_ref(hull), old_reference);
+            let mut cached = CachedHull {
+                points: points.clone(),
+                pieces: pieces.clone(),
+                elements: elements.clone(),
+                record: records[0],
+                build_id: 0,
+            };
+            translate(&mut cached, delta);
+
+            let world = |local: DVec2, reference: DVec2| local + reference;
+            for (before, after) in points.iter().zip(&cached.points) {
+                let want = world(DVec2::new(before.x as f64, before.y as f64), old_reference);
+                let got = world(DVec2::new(after.x as f64, after.y as f64), new_reference);
+                assert!(
+                    want.distance(got) < 1e-6,
+                    "point drifted: {want:?} -> {got:?}"
+                );
+            }
+            for (before, after) in pieces.iter().zip(&cached.pieces) {
+                if before.kind != PIECE_CAPSULE {
+                    continue;
+                }
+                for (bx, by, ax, ay) in [
+                    (before.ax, before.ay, after.ax, after.ay),
+                    (before.bx, before.by, after.bx, after.by),
+                ] {
+                    let want = world(DVec2::new(bx as f64, by as f64), old_reference);
+                    let got = world(DVec2::new(ax as f64, ay as f64), new_reference);
+                    assert!(want.distance(got) < 1e-6, "capsule end drifted");
+                }
+            }
+            for (before, after) in elements.iter().zip(&cached.elements) {
+                let want = world(
+                    DVec2::new(before.ax as f64, before.ay as f64),
+                    old_reference,
+                );
+                let got = world(DVec2::new(after.ax as f64, after.ay as f64), new_reference);
+                assert!(want.distance(got) < 1e-6, "element anchor drifted");
+                if before.kind == ELEM_SEG {
+                    let want = world(
+                        DVec2::new(before.bx as f64, before.by as f64),
+                        old_reference,
+                    );
+                    let got = world(DVec2::new(after.bx as f64, after.by as f64), new_reference);
+                    assert!(want.distance(got) < 1e-6, "segment end drifted");
+                }
+            }
+            let want_min = world(
+                DVec2::new(records[0].bbox_min_x as f64, records[0].bbox_min_y as f64),
+                old_reference,
+            );
+            let got_min = world(
+                DVec2::new(
+                    cached.record.bbox_min_x as f64,
+                    cached.record.bbox_min_y as f64,
+                ),
+                new_reference,
+            );
+            assert!(want_min.distance(got_min) < 1e-6, "bbox min drifted");
         }
     }
 }

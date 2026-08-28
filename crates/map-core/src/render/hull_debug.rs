@@ -12,7 +12,7 @@ use wgpu::{
 
 use super::hull_outline::{OutlineElement, OutlineLoop, outline, trace_and_brush};
 use super::hull_path::trace_path;
-use super::hulls::{self, Hull};
+use super::hulls::Hull;
 
 /// One line-pipeline vertex: anchor-relative position cast to f32 plus this
 /// segment's debug colour, baked in per-vertex rather than a bind group.
@@ -92,13 +92,12 @@ pub(super) fn build_pipeline(device: &Device, color_format: TextureFormat) -> Re
     })
 }
 
-/// Debug vertices for `hulls`: one line set per hull (data ring, moved
-/// polygon, natural outline), anchor-relative to `hulls::centroid` so
-/// this pass lines up with the real hull pass — the CPU half of
+/// Debug vertices for `hulls`, anchor-relative to `anchor` — supplied by
+/// the caller (the fill pass's own current reference, in practice) rather
+/// than computed here, so there's only ever one anchor value for a given
+/// push, not a second one this pass tracks independently. The CPU half of
 /// `build_lines`, split out so it's testable without a device.
-fn debug_vertices(hulls: &[Hull]) -> (DVec2, Vec<DebugVertex>) {
-    let anchor = hulls::centroid(hulls);
-
+fn debug_vertices(hulls: &[Hull], anchor: DVec2) -> Vec<DebugVertex> {
     let mut vertices: Vec<DebugVertex> = Vec::new();
     for hull in hulls {
         push_loop(&mut vertices, &hull.ring, anchor, RING_COLOR);
@@ -117,13 +116,14 @@ fn debug_vertices(hulls: &[Hull]) -> (DVec2, Vec<DebugVertex>) {
         );
     }
 
-    (anchor, vertices)
+    vertices
 }
 
-/// Builds the dev debug-outline pass's vertex buffer for `hulls`. `None` for
-/// an empty hull set — wgpu buffers can't be zero-sized.
-pub(super) fn build_lines(device: &Device, hulls: &[Hull]) -> Option<(Buffer, u32)> {
-    let (_, vertices) = debug_vertices(hulls);
+/// Builds the dev debug-outline pass's vertex buffer for `hulls`,
+/// anchor-relative to `anchor`. `None` for an empty hull set — wgpu buffers
+/// can't be zero-sized.
+pub(super) fn build_lines(device: &Device, hulls: &[Hull], anchor: DVec2) -> Option<(Buffer, u32)> {
+    let vertices = debug_vertices(hulls, anchor);
     if vertices.is_empty() {
         return None;
     }
@@ -257,7 +257,7 @@ mod tests {
     #[test]
     fn build_lines_is_none_for_an_empty_hull_set() {
         // No device needed: an empty hull set returns before touching wgpu.
-        let (_, vertices) = debug_vertices(&[]);
+        let vertices = debug_vertices(&[], DVec2::ZERO);
         assert!(vertices.is_empty());
     }
 }

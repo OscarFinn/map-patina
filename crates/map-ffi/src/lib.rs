@@ -378,7 +378,9 @@ pub unsafe extern "C" fn map_set_tile_source(
 }
 
 /// Toggles per-frame `PATINA_PERF` instrumentation for `engine` (default
-/// off): gates `map_render`'s `render_interval`/`map_render` lines.
+/// off): gates `map_render`'s `render_interval`/`map_render` lines, and
+/// `map_set_hulls`/`map_set_hull_styles`'s own build-timing lines
+/// (`metric=hull_fill_build`/`hull_debug_build`/`hull_style_bake`).
 /// `enabled` is a C bool: 0 = off, nonzero = on.
 ///
 /// # Safety
