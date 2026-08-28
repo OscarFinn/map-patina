@@ -264,6 +264,97 @@ pub unsafe extern "C" fn map_set_camera(
     })
 }
 
+/// A validated `map_fling` call: `pan` screen px/s as-is, `bearing`/`pitch`
+/// degrees/s converted to radians/s -- matching `Inertia::seed_fling`'s
+/// units. Pure function so it unit-tests standalone; `Err` carries the
+/// `map_fling: ...` message.
+#[derive(Debug, PartialEq)]
+struct FlingVelocities {
+    pan: DVec2,
+    bearing: f64,
+    zoom: f64,
+    pitch: f64,
+}
+
+/// Validates a `map_fling` call's args: every one must be finite (NaN or
+/// infinite rejected outright) -- zero, not NaN, is this entry's "no fling
+/// on this axis" sentinel, so it passes through untouched rather than being
+/// filtered like `map_set_camera`'s per-field NaN.
+fn validate_fling(
+    pan_x: f64,
+    pan_y: f64,
+    bearing: f64,
+    zoom: f64,
+    pitch: f64,
+) -> Result<FlingVelocities, String> {
+    for (name, v) in [
+        ("pan_x", pan_x),
+        ("pan_y", pan_y),
+        ("bearing", bearing),
+        ("zoom", zoom),
+        ("pitch", pitch),
+    ] {
+        if !v.is_finite() {
+            return Err(format!("map_fling: non-finite {name}"));
+        }
+    }
+
+    Ok(FlingVelocities {
+        pan: DVec2::new(pan_x, pan_y),
+        bearing: bearing.to_radians(),
+        zoom,
+        pitch: pitch.to_radians(),
+    })
+}
+
+/// Starts a fling from explicit per-axis velocities, no touch gesture
+/// involved -- reproducible motion for scripted drivers. `pan_x`/`pan_y`
+/// screen px/s, `bearing`/`pitch` deg/s, `zoom`
+/// zoom-levels/s -- same units `map_get_pose` reports in, one direction.
+/// Zero on an axis starts no fling there; non-finite is rejected.
+///
+/// Runs through `Inertia::seed_fling`, the same gates a gesture release
+/// uses, so the resulting motion ticks identically to a released fling of
+/// equal velocity. Rotate/zoom pivot about the viewport's geometric centre.
+/// Cancels any active ease -- one driver at a time, same as
+/// `map_set_camera`. Dropped with `InvalidArgument` if a touch is currently
+/// down -- the live gesture wins.
+///
+/// # Safety
+/// `engine` must be null or a pointer previously returned by an init fn and
+/// not yet passed to `map_destroy`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn map_fling(
+    engine: *mut MapEngine,
+    pan_x: f64,
+    pan_y: f64,
+    bearing: f64,
+    zoom: f64,
+    pitch: f64,
+) -> i32 {
+    error::ffi_guard(|| {
+        let Some(e) = (unsafe { engine.as_mut() }) else {
+            return MapStatus::NullPointer.fail("map_fling: null engine pointer");
+        };
+
+        let v = match validate_fling(pan_x, pan_y, bearing, zoom, pitch) {
+            Ok(v) => v,
+            Err(msg) => return MapStatus::InvalidArgument.fail(&msg),
+        };
+
+        if e.touch.has_pointer_down() {
+            return MapStatus::InvalidArgument.fail("map_fling: fling during a live touch gesture");
+        }
+
+        e.animator.cancel_all();
+        let pivot = e.camera.viewport().size / 2.0;
+        e.inertia
+            .seed_fling(&e.camera, v.pan, v.bearing, v.zoom, v.pitch, pivot);
+
+        MapStatus::Ok as i32
+    })
+}
+
 /// Validates a `map_set_insets` call's args against the current viewport size:
 /// non-finite or negative -> per-field error; an inset pair leaving no usable
 /// rect (`left + right >=` width or `top + bottom >=` height) -> error. Pure
@@ -533,6 +624,7 @@ mod tests {
     use std::ffi::CStr;
 
     use glam::DVec2;
+    use map_core::inertia::Inertia;
 
     use super::*;
 
@@ -911,5 +1003,144 @@ mod tests {
         let err =
             overlay_pose(f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN).unwrap_err();
         assert_eq!(err, "map_set_camera: duration must be >= 0");
+    }
+
+    #[test]
+    fn fling_null_engine_fails() {
+        let status = unsafe { map_fling(std::ptr::null_mut(), 0.0, 0.0, 0.0, 0.0, 0.0) };
+        assert_eq!(status, error::MapStatus::NullPointer as i32);
+        unsafe {
+            let msg = CStr::from_ptr(error::map_last_error());
+            assert_eq!(msg.to_str().unwrap(), "map_fling: null engine pointer");
+        }
+    }
+
+    #[test]
+    fn validate_fling_non_finite_argument_is_rejected() {
+        let template = [10.0_f64, -10.0, 5.0, 1.0, 3.0];
+        let names = ["pan_x", "pan_y", "bearing", "zoom", "pitch"];
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for i in 0..template.len() {
+                let mut args = template;
+                args[i] = bad;
+                let err = validate_fling(args[0], args[1], args[2], args[3], args[4]).unwrap_err();
+                assert_eq!(err, format!("map_fling: non-finite {}", names[i]));
+            }
+        }
+    }
+
+    #[test]
+    fn validate_fling_zero_is_accepted_as_the_no_fling_sentinel() {
+        let v = validate_fling(0.0, 0.0, 0.0, 0.0, 0.0).unwrap();
+        assert_eq!(
+            v,
+            FlingVelocities {
+                pan: DVec2::ZERO,
+                bearing: 0.0,
+                zoom: 0.0,
+                pitch: 0.0,
+            }
+        );
+    }
+
+    #[test]
+    fn validate_fling_converts_bearing_and_pitch_degrees_to_radians() {
+        let v = validate_fling(100.0, -50.0, 90.0, 2.0, 45.0).unwrap();
+        assert_eq!(v.pan, DVec2::new(100.0, -50.0));
+        assert!((v.bearing - 90.0_f64.to_radians()).abs() < 1e-12);
+        assert_eq!(v.zoom, 2.0);
+        assert!((v.pitch - 45.0_f64.to_radians()).abs() < 1e-12);
+    }
+
+    fn fling_test_engine() -> MapEngine {
+        crate::test_engine(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom: 16.0,
+                bearing: 0.0,
+                pitch: 0.0,
+            },
+            Viewport::new(1000.0, 800.0),
+        )
+    }
+
+    #[test]
+    fn fling_starts_a_pan_motion_with_no_touch_involved() {
+        let mut e = fling_test_engine();
+        let pan_speed = Inertia::PAN_START_THRESHOLD_PX_S * 3.0;
+
+        let status = unsafe { map_fling(&mut e, pan_speed, 0.0, 0.0, 0.0, 0.0) };
+        assert_eq!(status, MapStatus::Ok as i32);
+
+        let before = e.camera.pose().centre;
+        let active = e.inertia.tick(&mut e.camera, 0.02);
+        assert!(
+            active,
+            "expected a pan fling to start with no touch involved"
+        );
+        assert_ne!(e.camera.pose().centre, before);
+    }
+
+    /// The FFI's own pivot choice, not `Inertia`'s -- a fling rotating about
+    /// the viewport's geometric centre must leave the world point under that
+    /// centre fixed, same guarantee `rotate_pivot_world_point_stays_fixed_
+    /// through_fling` checks for a gesture-released fling.
+    #[test]
+    fn fling_pivot_is_the_viewport_geometric_centre() {
+        let mut e = fling_test_engine();
+        let pivot = e.camera.viewport().size / 2.0;
+        let anchor_world = e.camera.screen_to_world(pivot.x, pivot.y);
+
+        let bearing_rate_deg_s = Inertia::ROTATE_START_THRESHOLD.to_degrees() * 3.0;
+        let status = unsafe { map_fling(&mut e, 0.0, 0.0, bearing_rate_deg_s, 0.0, 0.0) };
+        assert_eq!(status, MapStatus::Ok as i32);
+
+        let mut iterations = 0;
+        while e.inertia.tick(&mut e.camera, 0.02) {
+            let world = e.camera.screen_to_world(pivot.x, pivot.y);
+            assert!(
+                (world - anchor_world).length() < 1e-7,
+                "pivot world point moved: {anchor_world:?} -> {world:?}"
+            );
+            iterations += 1;
+            assert!(iterations < 10_000, "fling never stopped");
+        }
+    }
+
+    #[test]
+    fn fling_is_rejected_while_a_touch_gesture_is_live() {
+        let mut e = fling_test_engine();
+        unsafe { crate::map_touch(&mut e, 1, 0, 100.0, 100.0, 0.0) };
+
+        let status = unsafe { map_fling(&mut e, 500.0, 0.0, 0.0, 0.0, 0.0) };
+        assert_eq!(status, MapStatus::InvalidArgument as i32);
+        unsafe {
+            let msg = CStr::from_ptr(error::map_last_error());
+            assert_eq!(
+                msg.to_str().unwrap(),
+                "map_fling: fling during a live touch gesture"
+            );
+        }
+    }
+
+    #[test]
+    fn fling_cancels_an_active_ease() {
+        let mut e = fling_test_engine();
+        let status =
+            unsafe { map_set_camera(&mut e, f64::NAN, f64::NAN, 18.0, f64::NAN, f64::NAN, 1.0) };
+        assert_eq!(status, MapStatus::Ok as i32);
+        assert!(
+            e.animator.tick(&mut e.camera, 0.01),
+            "ease should be active before the fling"
+        );
+
+        let zoom_rate = Inertia::ZOOM_START_THRESHOLD * 3.0;
+        let status = unsafe { map_fling(&mut e, 0.0, 0.0, 0.0, zoom_rate, 0.0) };
+        assert_eq!(status, MapStatus::Ok as i32);
+
+        assert!(
+            !e.animator.tick(&mut e.camera, 0.01),
+            "fling must cancel the active ease"
+        );
     }
 }

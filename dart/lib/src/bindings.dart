@@ -207,6 +207,25 @@ typedef _MapSetCameraDart =
       double durationS,
     );
 
+typedef _MapFlingNative =
+    Int32 Function(
+      Pointer<Void> engine,
+      Double panX,
+      Double panY,
+      Double bearing,
+      Double zoom,
+      Double pitch,
+    );
+typedef _MapFlingDart =
+    int Function(
+      Pointer<Void> engine,
+      double panX,
+      double panY,
+      double bearing,
+      double zoom,
+      double pitch,
+    );
+
 typedef _MapSetInsetsNative =
     Int32 Function(
       Pointer<Void> engine,
@@ -458,6 +477,20 @@ abstract class MapBindings {
     required double durationS,
   });
 
+  /// Starts a fling on [engine]'s camera from explicit per-axis velocities,
+  /// no touch gesture involved. [panX]/[panY] screen px/s, [bearing]/[pitch]
+  /// deg/s, [zoom] zoom-levels/s -- same units [mapGetPose] reports in. Zero
+  /// on an axis starts no fling there; the engine rejects non-finite values
+  /// and a call made while a touch is live.
+  int mapFling(
+    int engine, {
+    double panX = 0.0,
+    double panY = 0.0,
+    double bearing = 0.0,
+    double zoom = 0.0,
+    double pitch = 0.0,
+  });
+
   /// Sets [engine]'s content insets, logical px -- always a full set, no
   /// nullable semantics (unlike [mapSetCamera]'s partial-write fields).
   int mapSetInsets(
@@ -610,6 +643,9 @@ class FfiMapBindings implements MapBindings {
       _mapSetCamera = lib
           .lookup<NativeFunction<_MapSetCameraNative>>('map_set_camera')
           .asFunction(),
+      _mapFling = lib
+          .lookup<NativeFunction<_MapFlingNative>>('map_fling')
+          .asFunction(),
       _mapSetInsets = lib
           .lookup<NativeFunction<_MapSetInsetsNative>>('map_set_insets')
           .asFunction(),
@@ -705,6 +741,7 @@ class FfiMapBindings implements MapBindings {
   final _MapGetPoseDart _mapGetPose;
   final _MapGetViewDart _mapGetView;
   final _MapSetCameraDart _mapSetCamera;
+  final _MapFlingDart _mapFling;
   final _MapSetInsetsDart _mapSetInsets;
   final _MapSetStyleDart _mapSetStyle;
   final _MapSetThemeDart _mapSetTheme;
@@ -761,6 +798,23 @@ class FfiMapBindings implements MapBindings {
     bearing ?? double.nan,
     pitch ?? double.nan,
     durationS,
+  );
+
+  @override
+  int mapFling(
+    int engine, {
+    double panX = 0.0,
+    double panY = 0.0,
+    double bearing = 0.0,
+    double zoom = 0.0,
+    double pitch = 0.0,
+  }) => _mapFling(
+    Pointer<Void>.fromAddress(engine),
+    panX,
+    panY,
+    bearing,
+    zoom,
+    pitch,
   );
 
   @override

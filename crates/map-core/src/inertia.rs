@@ -150,8 +150,9 @@ impl Inertia {
     const PAN_TAU: f64 = 0.5;
     /// Pan release speed at or below which no fling starts, screen px/s.
     /// Screen units so the gate feels the same at every zoom; converted through
-    /// `Camera::scale()` where used.
-    const PAN_START_THRESHOLD_PX_S: f64 = 250.0;
+    /// `Camera::scale()` where used. `pub`: callers past this crate (the FFI
+    /// fling entry's tests) derive fixtures from it rather than copying it.
+    pub const PAN_START_THRESHOLD_PX_S: f64 = 250.0;
     /// Pan speed at or below which an active fling stops, screen px/s.
     const PAN_STOP_THRESHOLD_PX_S: f64 = 1.2;
     /// Pan deceleration floor on top of the exponential term, screen px/s².
@@ -160,7 +161,8 @@ impl Inertia {
     /// Rotate decay time constant, seconds.
     const ROTATE_TAU: f64 = 0.3;
     /// Rotate release angular speed at or below which no fling starts, rad/s.
-    const ROTATE_START_THRESHOLD: f64 = 0.2;
+    /// `pub`: same cross-crate fixture reason as `PAN_START_THRESHOLD_PX_S`.
+    pub const ROTATE_START_THRESHOLD: f64 = 0.2;
     /// Rotate angular speed at or below which an active fling stops, rad/s.
     const ROTATE_STOP_THRESHOLD: f64 = 0.01;
     /// Rotate deceleration floor on top of the exponential term, rad/s².
@@ -178,8 +180,9 @@ impl Inertia {
     /// Zoom decay time constant, seconds. Starting value — tuned on device.
     const ZOOM_TAU: f64 = 0.25;
     /// Zoom release speed at or below which no fling starts, zoom-levels/s.
-    /// Starting value — tuned on device.
-    const ZOOM_START_THRESHOLD: f64 = 1.0;
+    /// Starting value — tuned on device. `pub`: same cross-crate fixture
+    /// reason as `PAN_START_THRESHOLD_PX_S`.
+    pub const ZOOM_START_THRESHOLD: f64 = 1.0;
     /// Zoom speed at or below which an active fling stops, zoom-levels/s.
     /// Starting value — tuned on device.
     const ZOOM_STOP_THRESHOLD: f64 = 0.05;
@@ -224,14 +227,63 @@ impl Inertia {
         self.zoom.record(zoom, t, Self::SAMPLE_WINDOW);
     }
 
+    /// Admits `v` (world units/s) as the pan fling velocity only past
+    /// `PAN_START_THRESHOLD_PX_S`, converted through `camera.scale()`. One
+    /// gate for gesture release and `seed_fling` alike, so both start an
+    /// identical fling.
+    fn gate_pan(&mut self, v: Option<DVec2>, camera: &Camera) {
+        let start_threshold = Self::PAN_START_THRESHOLD_PX_S / camera.scale();
+        self.pan.velocity = v.filter(|v| v.length() > start_threshold);
+    }
+
+    /// Rotate release-velocity gate plus pivot bookkeeping: `v` becomes the
+    /// active fling velocity, `pivot` fixed for its duration, only if `v`
+    /// clears `ROTATE_START_THRESHOLD` and a pivot is present; otherwise
+    /// both are cleared. Shared by `release_rotate` and `seed_fling`.
+    fn gate_rotate(&mut self, v: Option<f64>, pivot: Option<DVec2>) {
+        let started = v.filter(|v| v.abs() > Self::ROTATE_START_THRESHOLD);
+        match (started, pivot) {
+            (Some(v), Some(p)) => {
+                self.rotate.velocity = Some(v);
+                self.rotate_pivot = Some(p);
+            }
+            _ => {
+                self.rotate.velocity = None;
+                self.rotate_pivot = None;
+            }
+        }
+    }
+
+    /// Pitch release-velocity gate: `v` becomes the active fling velocity
+    /// only if it clears `PITCH_START_THRESHOLD`. Shared by `release_pitch`
+    /// and `seed_fling`.
+    fn gate_pitch(&mut self, v: Option<f64>) {
+        self.pitch.velocity = v.filter(|v| v.abs() > Self::PITCH_START_THRESHOLD);
+    }
+
+    /// Zoom release-velocity gate plus pivot bookkeeping, same shape as
+    /// `gate_rotate`. Shared by `release_zoom` and `seed_fling`.
+    fn gate_zoom(&mut self, v: Option<f64>, pivot: Option<DVec2>) {
+        let started = v.filter(|v| v.abs() > Self::ZOOM_START_THRESHOLD);
+        match (started, pivot) {
+            (Some(v), Some(p)) => {
+                self.zoom.velocity = Some(v);
+                self.zoom_pivot = Some(p);
+            }
+            _ => {
+                self.zoom.velocity = None;
+                self.zoom_pivot = None;
+            }
+        }
+    }
+
     /// Estimates pan release velocity and starts that channel's fling if it
     /// exceeds the start threshold. Takes `camera` to convert the screen-space
     /// threshold into the world-unit velocity `record_pan` samples are in.
     pub fn release_pan(&mut self, camera: &Camera, t: f64) {
         self.pan.trim(t, Self::SAMPLE_WINDOW);
         let v = endpoint_velocity(&self.pan.samples);
-        let start_threshold = Self::PAN_START_THRESHOLD_PX_S / camera.scale();
-        self.pan.velocity = v.filter(|v| v.length() > start_threshold);
+        self.gate_pan(v, camera);
     }
 
     /// Estimates rotate release velocity and starts that channel's fling if
@@ -239,10 +291,8 @@ impl Inertia {
     pub fn release_rotate(&mut self, t: f64) {
         self.rotate.trim(t, Self::SAMPLE_WINDOW);
         let v = rotate_velocity(&self.rotate.samples);
-        self.rotate.velocity = v.filter(|v| v.abs() > Self::ROTATE_START_THRESHOLD);
-        if self.rotate.velocity.is_none() {
-            self.rotate_pivot = None;
-        }
+        let pivot = self.rotate_pivot;
+        self.gate_rotate(v, pivot);
     }
 
     /// Estimates pitch release velocity and starts that channel's fling if it
@@ -250,7 +300,7 @@ impl Inertia {
     pub fn release_pitch(&mut self, t: f64) {
         self.pitch.trim(t, Self::SAMPLE_WINDOW);
         let v = endpoint_velocity(&self.pitch.samples);
-        self.pitch.velocity = v.filter(|v| v.abs() > Self::PITCH_START_THRESHOLD);
+        self.gate_pitch(v);
     }
 
     /// Estimates zoom release velocity and starts that channel's fling if it
@@ -258,10 +308,36 @@ impl Inertia {
     pub fn release_zoom(&mut self, t: f64) {
         self.zoom.trim(t, Self::SAMPLE_WINDOW);
         let v = endpoint_velocity(&self.zoom.samples);
-        self.zoom.velocity = v.filter(|v| v.abs() > Self::ZOOM_START_THRESHOLD);
-        if self.zoom.velocity.is_none() {
-            self.zoom_pivot = None;
-        }
+        let pivot = self.zoom_pivot;
+        self.gate_zoom(v, pivot);
+    }
+
+    /// Starts a fling from explicit velocities, no touch involved -- for
+    /// scripted drivers that need it reproducible. Runs the same gates the
+    /// `release_*` fns use, so it ticks identically to a gesture fling of
+    /// equal velocity. `pan` screen px/s, `bearing`/`pitch` radians/s,
+    /// `zoom` levels/s, `pivot` the screen point rotate/zoom turn about.
+    /// Clears recorded samples, so a later release estimates from its own.
+    pub fn seed_fling(
+        &mut self,
+        camera: &Camera,
+        pan: DVec2,
+        bearing: f64,
+        zoom: f64,
+        pitch: f64,
+        pivot: DVec2,
+    ) {
+        self.pan.cancel();
+        self.gate_pan(Some(pan / camera.scale()), camera);
+
+        self.rotate.cancel();
+        self.gate_rotate(Some(bearing), Some(pivot));
+
+        self.pitch.cancel();
+        self.gate_pitch(Some(pitch));
+
+        self.zoom.cancel();
+        self.gate_zoom(Some(zoom), Some(pivot));
     }
 
     /// Clears every channel's samples and stops any active fling.
@@ -869,5 +945,287 @@ mod tests {
                 "release at {speed_px_s} px/s gated differently across zooms: {started_per_zoom:?}"
             );
         }
+    }
+
+    #[test]
+    fn seeded_pan_fling_matches_a_released_fling_of_the_same_velocity() {
+        let start = DVec2::new(0.5, 0.5);
+        let screen_velocity = DVec2::new(
+            Inertia::PAN_START_THRESHOLD_PX_S * 3.0,
+            -Inertia::PAN_START_THRESHOLD_PX_S * 1.5,
+        );
+
+        let mut released_cam = camera();
+        let mut released_inertia = Inertia::new();
+        let world_velocity = screen_velocity / released_cam.scale();
+        for i in 0..4 {
+            let t = i as f64 * 0.05;
+            released_inertia.record_pan(start + world_velocity * t, t);
+        }
+        released_inertia.release_pan(&released_cam, 0.15);
+
+        let mut seeded_cam = camera();
+        let mut seeded_inertia = Inertia::new();
+        seeded_inertia.seed_fling(
+            &seeded_cam,
+            screen_velocity,
+            0.0,
+            0.0,
+            0.0,
+            DVec2::new(500.0, 400.0),
+        );
+
+        for dt in [0.02, 0.02, 0.05, 0.1, 0.02, 0.3] {
+            released_inertia.tick(&mut released_cam, dt);
+            seeded_inertia.tick(&mut seeded_cam, dt);
+            assert!(
+                (released_cam.pose().centre - seeded_cam.pose().centre).length() < 1e-9,
+                "trajectories diverged: released={:?} seeded={:?}",
+                released_cam.pose().centre,
+                seeded_cam.pose().centre
+            );
+        }
+    }
+
+    #[test]
+    fn seeded_rotate_fling_matches_a_released_fling_of_the_same_velocity() {
+        let pivot = DVec2::new(300.0, 250.0);
+        let omega = Inertia::ROTATE_START_THRESHOLD * 3.0;
+
+        let mut released_cam = camera();
+        let mut released_inertia = Inertia::new();
+        for i in 0..4 {
+            let t = i as f64 * 0.05;
+            released_inertia.record_rotate(0.2 + omega * t, pivot, t);
+        }
+        released_inertia.release_rotate(0.15);
+
+        let mut seeded_cam = camera();
+        let mut seeded_inertia = Inertia::new();
+        seeded_inertia.seed_fling(&seeded_cam, DVec2::ZERO, omega, 0.0, 0.0, pivot);
+
+        for dt in [0.02, 0.02, 0.05, 0.1, 0.02] {
+            released_inertia.tick(&mut released_cam, dt);
+            seeded_inertia.tick(&mut seeded_cam, dt);
+            assert!(
+                (released_cam.pose().bearing - seeded_cam.pose().bearing).abs() < 1e-9,
+                "bearing diverged: released={} seeded={}",
+                released_cam.pose().bearing,
+                seeded_cam.pose().bearing
+            );
+            assert!(
+                (released_cam.pose().centre - seeded_cam.pose().centre).length() < 1e-9,
+                "pivot re-pin diverged: released={:?} seeded={:?}",
+                released_cam.pose().centre,
+                seeded_cam.pose().centre
+            );
+        }
+    }
+
+    #[test]
+    fn seeded_pitch_fling_matches_a_released_fling_of_the_same_velocity() {
+        let rate = Inertia::PITCH_START_THRESHOLD * 3.0;
+
+        let mut released_cam = camera();
+        let mut released_inertia = Inertia::new();
+        let start_pitch = released_cam.pose().pitch;
+        for i in 0..4 {
+            let t = i as f64 * 0.05;
+            released_inertia.record_pitch(start_pitch + rate * t, t);
+        }
+        released_inertia.release_pitch(0.15);
+
+        let mut seeded_cam = camera();
+        let mut seeded_inertia = Inertia::new();
+        seeded_inertia.seed_fling(
+            &seeded_cam,
+            DVec2::ZERO,
+            0.0,
+            0.0,
+            rate,
+            DVec2::new(500.0, 400.0),
+        );
+
+        for dt in [0.02, 0.02, 0.05, 0.1, 0.02] {
+            released_inertia.tick(&mut released_cam, dt);
+            seeded_inertia.tick(&mut seeded_cam, dt);
+            assert!(
+                (released_cam.pose().pitch - seeded_cam.pose().pitch).abs() < 1e-9,
+                "pitch diverged: released={} seeded={}",
+                released_cam.pose().pitch,
+                seeded_cam.pose().pitch
+            );
+        }
+    }
+
+    #[test]
+    fn seeded_zoom_fling_matches_a_released_fling_of_the_same_velocity() {
+        let pivot = DVec2::new(500.0, 400.0);
+        let rate = Inertia::ZOOM_START_THRESHOLD * 3.0;
+
+        let mut released_cam = zoom_test_camera();
+        let mut released_inertia = Inertia::new();
+        let start_zoom = released_cam.pose().zoom;
+        for i in 0..4 {
+            let t = i as f64 * 0.05;
+            released_inertia.record_zoom(start_zoom + rate * t, pivot, t);
+        }
+        released_inertia.release_zoom(0.15);
+
+        let mut seeded_cam = zoom_test_camera();
+        let mut seeded_inertia = Inertia::new();
+        seeded_inertia.seed_fling(&seeded_cam, DVec2::ZERO, 0.0, rate, 0.0, pivot);
+
+        for dt in [0.02, 0.02, 0.05, 0.1, 0.02] {
+            released_inertia.tick(&mut released_cam, dt);
+            seeded_inertia.tick(&mut seeded_cam, dt);
+            assert!(
+                (released_cam.pose().zoom - seeded_cam.pose().zoom).abs() < 1e-9,
+                "zoom diverged: released={} seeded={}",
+                released_cam.pose().zoom,
+                seeded_cam.pose().zoom
+            );
+            assert!(
+                (released_cam.pose().centre - seeded_cam.pose().centre).length() < 1e-9,
+                "pivot re-pin diverged: released={:?} seeded={:?}",
+                released_cam.pose().centre,
+                seeded_cam.pose().centre
+            );
+        }
+    }
+
+    #[test]
+    fn seeded_fling_matches_a_released_fling_across_all_axes_combined() {
+        let pivot = DVec2::new(420.0, 260.0);
+        let pan_screen = DVec2::new(
+            Inertia::PAN_START_THRESHOLD_PX_S * 2.0,
+            -Inertia::PAN_START_THRESHOLD_PX_S * 1.2,
+        );
+        let omega = Inertia::ROTATE_START_THRESHOLD * 2.5;
+        let zoom_rate = Inertia::ZOOM_START_THRESHOLD * 2.5;
+        let pitch_rate = Inertia::PITCH_START_THRESHOLD * 2.5;
+
+        let mut released_cam = zoom_test_camera();
+        let mut released_inertia = Inertia::new();
+        let pan_world = pan_screen / released_cam.scale();
+        let start_centre = released_cam.pose().centre;
+        let start_zoom = released_cam.pose().zoom;
+        let start_pitch = released_cam.pose().pitch;
+        for i in 0..4 {
+            let t = i as f64 * 0.05;
+            released_inertia.record_pan(start_centre + pan_world * t, t);
+            released_inertia.record_rotate(omega * t, pivot, t);
+            released_inertia.record_pitch(start_pitch + pitch_rate * t, t);
+            released_inertia.record_zoom(start_zoom + zoom_rate * t, pivot, t);
+        }
+        released_inertia.release_pan(&released_cam, 0.15);
+        released_inertia.release_rotate(0.15);
+        released_inertia.release_pitch(0.15);
+        released_inertia.release_zoom(0.15);
+
+        let mut seeded_cam = zoom_test_camera();
+        let mut seeded_inertia = Inertia::new();
+        seeded_inertia.seed_fling(&seeded_cam, pan_screen, omega, zoom_rate, pitch_rate, pivot);
+
+        for dt in [0.02, 0.02, 0.05, 0.1, 0.02, 0.3] {
+            released_inertia.tick(&mut released_cam, dt);
+            seeded_inertia.tick(&mut seeded_cam, dt);
+            let r = released_cam.pose();
+            let s = seeded_cam.pose();
+            assert!((r.centre - s.centre).length() < 1e-9, "centre diverged");
+            assert!((r.zoom - s.zoom).abs() < 1e-9, "zoom diverged");
+            assert!((r.bearing - s.bearing).abs() < 1e-9, "bearing diverged");
+            assert!((r.pitch - s.pitch).abs() < 1e-9, "pitch diverged");
+        }
+    }
+
+    #[test]
+    fn seed_fling_zero_velocity_starts_no_fling_on_that_axis() {
+        let mut cam = zoom_test_camera();
+        let mut inertia = Inertia::new();
+        let pivot = DVec2::new(500.0, 400.0);
+
+        // Only the zoom axis is seeded; pan/rotate/pitch are all zero.
+        let zoom_rate = Inertia::ZOOM_START_THRESHOLD * 3.0;
+        inertia.seed_fling(&cam, DVec2::ZERO, 0.0, zoom_rate, 0.0, pivot);
+
+        let before = cam.pose();
+        inertia.tick(&mut cam, 0.02);
+        let after = cam.pose();
+
+        assert!(
+            (after.centre - before.centre).length() < 1e-9,
+            "zero pan must not fling"
+        );
+        assert_eq!(after.bearing, before.bearing, "zero bearing must not fling");
+        assert_eq!(after.pitch, before.pitch, "zero pitch must not fling");
+        assert_ne!(after.zoom, before.zoom, "nonzero zoom must fling");
+    }
+
+    #[test]
+    fn cancel_all_stops_a_seeded_fling_and_leaves_camera_untouched() {
+        let mut cam = camera();
+        let mut inertia = Inertia::new();
+        let screen_velocity = DVec2::new(Inertia::PAN_START_THRESHOLD_PX_S * 3.0, 0.0);
+        inertia.seed_fling(
+            &cam,
+            screen_velocity,
+            0.0,
+            0.0,
+            0.0,
+            DVec2::new(500.0, 400.0),
+        );
+
+        assert!(
+            inertia.tick(&mut cam, 0.02),
+            "seeded fling should be active before cancel"
+        );
+
+        inertia.cancel_all();
+        let after_cancel = cam.pose().centre;
+        let active = inertia.tick(&mut cam, 0.02);
+
+        assert!(!active, "tick should report inactive after cancel_all");
+        assert_eq!(
+            cam.pose().centre,
+            after_cancel,
+            "camera moved after cancel_all"
+        );
+    }
+
+    #[test]
+    fn seeded_fling_is_cancelled_by_a_new_gesture_same_as_a_released_fling() {
+        let mut cam = camera();
+        let mut inertia = Inertia::new();
+        let mut touch = crate::input::TouchController::new();
+
+        let screen_velocity = DVec2::new(Inertia::PAN_START_THRESHOLD_PX_S * 3.0, 0.0);
+        inertia.seed_fling(
+            &cam,
+            screen_velocity,
+            0.0,
+            0.0,
+            0.0,
+            DVec2::new(500.0, 400.0),
+        );
+
+        assert!(
+            inertia.tick(&mut cam, 0.02),
+            "seeded fling should be active before a new gesture starts"
+        );
+
+        // A new gesture starting (a finger touching down) cancels it, exactly
+        // as it would a released fling -- see input.rs's
+        // fast_drag_then_release_flings_and_a_new_gesture_cancels_it.
+        touch.touch_down(1, DVec2::new(100.0, 100.0), 0.1, &mut cam, &mut inertia);
+        let settled = cam.pose().centre;
+        let still_active = inertia.tick(&mut cam, 0.02);
+
+        assert!(!still_active, "a new gesture must cancel the seeded fling");
+        assert_eq!(
+            cam.pose().centre,
+            settled,
+            "camera moved after cancellation"
+        );
     }
 }

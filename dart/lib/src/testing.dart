@@ -227,6 +227,26 @@ class RecordingMapBindings implements MapBindings {
   }
 
   @override
+  int mapFling(
+    int engine, {
+    double panX = 0.0,
+    double panY = 0.0,
+    double bearing = 0.0,
+    double zoom = 0.0,
+    double pitch = 0.0,
+  }) {
+    _record('mapFling', {
+      'engine': engine,
+      'panX': panX,
+      'panY': panY,
+      'bearing': bearing,
+      'zoom': zoom,
+      'pitch': pitch,
+    });
+    return MapStatus.ok;
+  }
+
+  @override
   int mapSetInsets(
     int engine, {
     required double top,

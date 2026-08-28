@@ -544,6 +544,58 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
 
   // No engine, no-op -- callers already guard on _enginePtr where that
   // distinction matters (matches _writeCamera).
+  int? _writeFling({
+    required double panX,
+    required double panY,
+    required double bearing,
+    required double zoom,
+    required double pitch,
+  }) {
+    final engine = _enginePtr;
+    if (engine == null) return null;
+    final status = MapBindings.instance.mapFling(
+      engine,
+      panX: panX,
+      panY: panY,
+      bearing: bearing,
+      zoom: zoom,
+      pitch: pitch,
+    );
+    if (status != MapStatus.ok) {
+      debugPrint(
+        'MapPatina: map_fling failed: ${MapBindings.instance.lastError()}',
+      );
+    }
+    return status;
+  }
+
+  /// Starts a fling on the camera from explicit per-axis velocities, no
+  /// touch gesture involved -- deterministic scripted motion.
+  /// [panX]/[panY] screen px/s, [bearing]/[pitch] deg/s, [zoom] zoom-levels/s
+  /// -- same units [setCamera] reports/accepts in. Zero on an axis starts no
+  /// fling there. Returns the write's [MapStatus], null with no live engine.
+  int? fling({
+    double panX = 0.0,
+    double panY = 0.0,
+    double bearing = 0.0,
+    double zoom = 0.0,
+    double pitch = 0.0,
+  }) {
+    if (_enginePtr == null) return null;
+    final status = _writeFling(
+      panX: panX,
+      panY: panY,
+      bearing: bearing,
+      zoom: zoom,
+      pitch: pitch,
+    );
+    // A fling write is a wake path like any other -- same guard as touch.
+    _requestWake('fling');
+    return status;
+  }
+
+  // No engine, no-op -- callers already guard on _enginePtr where that
+  // distinction matters (matches _writeCamera).
   void _writeInsets(EdgeInsets insets) {
     final engine = _enginePtr;
     if (engine == null) return;

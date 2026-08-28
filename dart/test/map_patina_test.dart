@@ -226,6 +226,50 @@ void main() {
     });
   });
 
+  group('programmatic fling', () {
+    testWidgets('reaches the engine and wakes the ticker with no gesture '
+        'involved', (tester) async {
+      final bindings = RecordingMapBindings();
+      final key = GlobalKey<MapPatinaState>();
+      await pumpMapPatina(
+        tester,
+        MapPatina(key: key, cacheDir: 'cache', apiKey: 'key'),
+        bindings: bindings,
+      );
+      // pumpMapPatina's own post-attach tick already settled to idle -- a
+      // fling must wake it back up, same guard as setCamera/touch.
+      expect(key.currentState!.isTicking, isFalse);
+
+      final status = key.currentState!.fling(panX: 400, bearing: 30, zoom: 2);
+
+      expect(status, MapStatus.ok);
+      expect(
+        key.currentState!.isTicking,
+        isTrue,
+        reason: 'a fling with no gesture involved must still wake the map',
+      );
+      final call = bindings.calls.singleWhere((c) => c.method == 'mapFling');
+      expect(call.args['panX'], 400.0);
+      expect(call.args['panY'], 0.0);
+      expect(call.args['bearing'], 30.0);
+      expect(call.args['zoom'], 2.0);
+      expect(call.args['pitch'], 0.0);
+    });
+
+    testWidgets('with no live engine is a no-op returning null', (
+      tester,
+    ) async {
+      final key = GlobalKey<MapPatinaState>();
+      await pumpMapPatina(
+        tester,
+        MapPatina(key: key, cacheDir: 'cache', apiKey: 'key'),
+        attachEngine: false,
+      );
+
+      expect(key.currentState!.fling(panX: 400), isNull);
+    });
+  });
+
   group('reapply on engine recreation', () {
     testWidgets('cached setters replay against the recreated engine', (
       tester,
