@@ -285,7 +285,7 @@ mod tests {
         assert_eq!(indices.len(), ring.len() * 3);
         // Every index stays in bounds, and every triangle starts at the
         // centre (index 0).
-        for tri in indices.chunks_exact(3) {
+        for tri in indices.as_chunks::<3>().0 {
             assert_eq!(tri[0], 0);
             assert!((tri[1] as usize) < fan.len());
             assert!((tri[2] as usize) < fan.len());
