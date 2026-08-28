@@ -344,13 +344,14 @@ class RecordingMapBindings implements MapBindings {
   }
 
   @override
-  int mapTouch(int engine, int id, int phase, double x, double y) {
+  int mapTouch(int engine, int id, int phase, double x, double y, double t) {
     _record('mapTouch', {
       'engine': engine,
       'id': id,
       'phase': phase,
       'x': x,
       'y': y,
+      't': t,
     });
     return MapStatus.ok;
   }

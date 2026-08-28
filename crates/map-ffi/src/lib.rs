@@ -43,11 +43,9 @@ pub struct MapEngine {
     inertia: Inertia,
     animator: CameraAnimator,
     touch: TouchController,
+    // Frame clock, driving fling and ease advance. Touch events carry their
+    // own timestamps from the platform; the two clocks are never compared.
     last_tick: Option<Instant>,
-    // Harness's single monotonic timebase: touch timestamps are
-    // `clock_zero.elapsed()` seconds. Rust monotonic only, never mixed with
-    // Dart-side time (locked).
-    clock_zero: Instant,
     dpr: f64,
     // `PATINA_PERF` instrumentation toggle (`map_set_perf_logging`, default
     // off) and this engine's previous `map_render` entry time, for the
@@ -231,7 +229,9 @@ pub unsafe extern "C" fn map_next_wake_ms(engine: *mut MapEngine) -> i64 {
 }
 
 /// Forwards one touch event (logical px) to the gesture controller, stamped
-/// with `t` from the harness clock (`clock_zero.elapsed()`).
+/// with `t`, the event's own time in seconds from the platform. Its origin is
+/// arbitrary: only gaps between touch timestamps are meaningful, and they are
+/// never compared against the frame clock. Non-finite `t` fails like x/y.
 /// Phases: 0=down 1=move 2=up 3=cancel; any other value -> InvalidArgument.
 /// x/y pass straight through to the camera — no dpr math (locked; the camera
 /// is logical-native). up/cancel ignore x/y (accepted and discarded so the C
@@ -248,6 +248,7 @@ pub unsafe extern "C" fn map_touch(
     phase: i32,
     x: f64,
     y: f64,
+    t: f64,
 ) -> i32 {
     error::ffi_guard(|| {
         let Some(e) = (unsafe { engine.as_mut() }) else {
@@ -259,11 +260,10 @@ pub unsafe extern "C" fn map_touch(
             return MapStatus::InvalidArgument.fail(&msg);
         }
 
-        if !x.is_finite() || !y.is_finite() {
-            return MapStatus::InvalidArgument.fail("map_touch: non-finite x/y");
+        if !x.is_finite() || !y.is_finite() || !t.is_finite() {
+            return MapStatus::InvalidArgument.fail("map_touch: non-finite x/y/t");
         }
 
-        let t = e.clock_zero.elapsed().as_secs_f64();
         let pos = DVec2::new(x, y);
 
         match phase {
@@ -567,7 +567,6 @@ pub(crate) fn test_engine(pose: Pose, viewport: Viewport) -> MapEngine {
         animator: CameraAnimator::new(),
         touch: TouchController::new(),
         last_tick: None,
-        clock_zero: Instant::now(),
         dpr: 1.0,
         perf_logging: false,
         last_render_at: None,
@@ -634,11 +633,33 @@ mod tests {
 
     #[test]
     fn touch_null_engine_fails() {
-        let status = unsafe { map_touch(std::ptr::null_mut(), 1, 0, 0.0, 0.0) };
+        let status = unsafe { map_touch(std::ptr::null_mut(), 1, 0, 0.0, 0.0, 0.0) };
         assert_eq!(status, error::MapStatus::NullPointer as i32);
         unsafe {
             let msg = CStr::from_ptr(error::map_last_error());
             assert_eq!(msg.to_str().unwrap(), "map_touch: null engine pointer");
+        }
+    }
+
+    /// A garbage timestamp would poison every velocity derived from it.
+    #[test]
+    fn touch_non_finite_time_fails() {
+        let mut e = test_engine(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom: 16.0,
+                bearing: 0.0,
+                pitch: 0.0,
+            },
+            Viewport::new(400.0, 800.0),
+        );
+
+        let status = unsafe { map_touch(&mut e, 1, 0, 10.0, 20.0, f64::NAN) };
+
+        assert_eq!(status, MapStatus::InvalidArgument as i32);
+        unsafe {
+            let msg = CStr::from_ptr(error::map_last_error());
+            assert_eq!(msg.to_str().unwrap(), "map_touch: non-finite x/y/t");
         }
     }
 

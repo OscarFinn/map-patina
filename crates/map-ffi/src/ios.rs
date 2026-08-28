@@ -260,7 +260,6 @@ pub unsafe extern "C" fn map_init_ios_texture(
             animator: CameraAnimator::new(),
             touch: TouchController::new(),
             last_tick: None,
-            clock_zero: std::time::Instant::now(),
             dpr,
             perf_logging: false,
             last_render_at: None,

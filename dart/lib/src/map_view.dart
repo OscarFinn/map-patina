@@ -1285,10 +1285,12 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
 
   // Hot path: raw pointer events cross straight to Rust via dart:ffi's
   // map_touch (see build()'s Listener) -- map-core::input::TouchController
-  // owns all gesture recognition, Dart just forwards id/phase/position.
+  // owns all gesture recognition, Dart just forwards id/phase/position/time.
   // event.localPosition is logical px, already widget-local (the Listener
   // sits directly above the Texture, no ancestor transform) -- matches the
   // camera's logical-native pass-through (locked; no dpr conversion here).
+  // Each event carries its own timeStamp: a stalled frame delivers pointer
+  // events in a batch, and arrival time would erase the swipe's real duration.
   void _sendTouch(int phase, PointerEvent event) {
     final engine = _enginePtr;
     if (engine == null) return; // no queueing while the engine is absent
@@ -1298,6 +1300,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
       phase,
       event.localPosition.dx,
       event.localPosition.dy,
+      event.timeStamp.inMicroseconds / 1e6,
     );
     if (status != MapStatus.ok) {
       debugPrint(

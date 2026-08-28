@@ -91,7 +91,6 @@ pub extern "system" fn Java_com_patina_map_MapJni_nativeInit<'local>(
             animator: CameraAnimator::new(),
             touch: map_core::input::TouchController::new(),
             last_tick: None,
-            clock_zero: std::time::Instant::now(),
             dpr,
             perf_logging: false,
             last_render_at: None,

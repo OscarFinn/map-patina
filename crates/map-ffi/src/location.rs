@@ -203,7 +203,6 @@ mod tests {
             animator: map_core::ease::CameraAnimator::new(),
             touch: map_core::input::TouchController::new(),
             last_tick: None,
-            clock_zero: std::time::Instant::now(),
             dpr: 1.0,
             perf_logging: false,
             last_render_at: None,

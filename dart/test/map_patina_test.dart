@@ -190,6 +190,42 @@ void main() {
     });
   });
 
+  group('touch forwarding', () {
+    // Gesture speed is measured on the events' own clock, so every stamp has
+    // to reach the engine intact.
+    testWidgets('each event reaches the engine with its own timeStamp in '
+        'seconds', (tester) async {
+      final bindings = RecordingMapBindings();
+      await pumpMapPatina(
+        tester,
+        MapPatina(cacheDir: 'cache', apiKey: 'key'),
+        bindings: bindings,
+      );
+
+      const position = Offset(50, 50);
+      final down = PointerDownEvent(
+        position: position,
+        timeStamp: const Duration(milliseconds: 1234, microseconds: 567),
+      );
+      final up = PointerUpEvent(
+        position: position,
+        timeStamp: const Duration(milliseconds: 1300),
+      );
+      await tester.sendEventToBinding(down);
+      await tester.pump();
+      await tester.sendEventToBinding(up);
+      await tester.pump();
+
+      final stamps = bindings.calls
+          .where((c) => c.method == 'mapTouch')
+          .map((c) => c.args['t']);
+      expect(stamps, [
+        down.timeStamp.inMicroseconds / 1e6,
+        up.timeStamp.inMicroseconds / 1e6,
+      ]);
+    });
+  });
+
   group('reapply on engine recreation', () {
     testWidgets('cached setters replay against the recreated engine', (
       tester,

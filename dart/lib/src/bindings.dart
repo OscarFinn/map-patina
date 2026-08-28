@@ -66,9 +66,17 @@ typedef _MapTouchNative =
       Int32 phase,
       Double x,
       Double y,
+      Double t,
     );
 typedef _MapTouchDart =
-    int Function(Pointer<Void> engine, int id, int phase, double x, double y);
+    int Function(
+      Pointer<Void> engine,
+      int id,
+      int phase,
+      double x,
+      double y,
+      double t,
+    );
 
 typedef _MapSetTileSourceNative =
     Int32 Function(
@@ -517,7 +525,8 @@ abstract class MapBindings {
 
   int mapSetTileSource(int engine, String cacheDir, String apiKey);
 
-  int mapTouch(int engine, int id, int phase, double x, double y);
+  /// [t] is the event's own timestamp in seconds; only differences matter.
+  int mapTouch(int engine, int id, int phase, double x, double y, double t);
 
   /// Batch-projects lng/lat pairs (flat, `2*count` doubles) in [lngLat] to
   /// screen px pairs (flat, `2*count` doubles) in [out]. See
@@ -1032,8 +1041,8 @@ class FfiMapBindings implements MapBindings {
   }
 
   @override
-  int mapTouch(int engine, int id, int phase, double x, double y) =>
-      _mapTouch(Pointer<Void>.fromAddress(engine), id, phase, x, y);
+  int mapTouch(int engine, int id, int phase, double x, double y, double t) =>
+      _mapTouch(Pointer<Void>.fromAddress(engine), id, phase, x, y, t);
 
   @override
   int mapProjectPoints(
