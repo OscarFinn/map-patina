@@ -427,6 +427,11 @@ pub struct Engine {
     tile_cache: TileCache<GpuTile>,
     /// Tile-load activity as of the last `prepare_frame`; `Settled` until then.
     content_activity: Activity,
+    /// Most recent `render`/`render_offscreen` call's stage breakdown — see
+    /// `FrameTimings`. Written unconditionally (a few `Instant::now()` calls
+    /// per frame cost nothing next to a render), regardless of whether any
+    /// caller ever reads it.
+    last_frame_timings: FrameTimings,
 }
 
 /// Every device-resident pipeline/buffer that doesn't depend on the render
@@ -987,6 +992,49 @@ pub struct HullBuildTimings {
     pub debug_build: Option<Duration>,
 }
 
+/// One `render`/`render_offscreen` call's stage breakdown — the input a
+/// perf sink needs to split a slow frame into a cause, since the call's own
+/// total (map-ffi's `map_render` dur_us) can't tell tile upload, pass
+/// encoding, and present/poll apart. `Engine` doesn't log anywhere itself,
+/// like `HullBuildTimings`; a caller reads `Engine::last_frame_timings`
+/// after the call and reports it to its own sink (`map-ffi`'s
+/// `PATINA_PERF`). No marker field: markers are a Flutter-side overlay
+/// (`map_project_points`), never drawn inside this engine.
+#[derive(Clone, Copy, Default)]
+pub struct FrameTimings {
+    /// `prepare_frame`'s tile-cache bookkeeping — resident-set walk, cache
+    /// begin/evict, drawn-set widening, stencil-ref assignment, the
+    /// per-frame uniform buffer writes — everything in that call except the
+    /// upload loop, timed separately below.
+    pub prepare_frame: Duration,
+    /// Sum of every `GpuTile::upload` call this frame: new vertex/index
+    /// buffers for tiles that finished decoding (off-thread) since the last
+    /// frame. Zero on a frame with nothing newly loaded.
+    pub tile_upload: Duration,
+    /// Tiles uploaded this frame (`tile_upload`'s N) — distinguishes one
+    /// slow upload from many small ones landing together.
+    pub tile_upload_count: usize,
+    /// `encode_pass`'s patina (strength-field) draw.
+    pub strength_pass: Duration,
+    /// `encode_pass`'s hull-fill draw — same wgpu render pass as
+    /// `strength_pass` (disjoint channels of one target, see the module
+    /// doc), timed separately since the two are conceptually different work.
+    pub hull_pass: Duration,
+    /// `encode_pass`'s "Tile Pass": checkerboard + mask pre-pass + every
+    /// drawn tile's fill/line draws + band overlay + accuracy circle + hull
+    /// debug outlines — the basemap content, one wgpu pass for
+    /// stencil-ownership reasons (see the module doc).
+    pub basemap_pass: Duration,
+    /// `get_current_texture` wait, surface route only — stays zero for the
+    /// lifetime of an offscreen `Engine` (never on that path).
+    pub surface_acquire: Duration,
+    /// Command-buffer submit plus whichever wait actually blocks the
+    /// caller: `queue.present` on the surface route, `device.poll` on the
+    /// offscreen route. Encoding itself is CPU-only; this is where GPU
+    /// back-pressure (a full swapchain, a still-busy device) would show up.
+    pub submit_and_present: Duration,
+}
+
 impl Engine {
     /// Creates the GPU device/surface for `target` at `width`x`height` physical px and
     /// uploads the checkerboard mesh. `target` is anything implementing
@@ -1184,6 +1232,7 @@ impl Engine {
             tile_source: None,
             tile_cache: TileCache::new(),
             content_activity: Activity::Settled,
+            last_frame_timings: FrameTimings::default(),
         };
         engine.rebake_lut();
         engine.write_hull_ramp_texture();
@@ -1442,6 +1491,13 @@ impl Engine {
         self.content_activity
     }
 
+    /// Stage breakdown of the last `render`/`render_offscreen` call — see
+    /// `FrameTimings`. Stale (unchanged) fields after a frame that skipped a
+    /// stage, e.g. an occluded surface never reaching `encode_pass`.
+    pub fn last_frame_timings(&self) -> FrameTimings {
+        self.last_frame_timings
+    }
+
     /// Draws one frame with `camera`'s current pose. Returns `true` if the caller
     /// should request another redraw soon, `false` if nothing further is needed right
     /// now (the surface is occluded). Logs and returns `false` if this `Engine` is
@@ -1449,6 +1505,7 @@ impl Engine {
     pub fn render(&mut self, camera: &Camera) -> bool {
         let setup = self.prepare_frame(camera);
 
+        let acquire_start = Instant::now();
         let acquired = match &self.target {
             Target::Surface { surface, .. } => surface.get_current_texture(),
             Target::Offscreen { .. } => {
@@ -1458,13 +1515,16 @@ impl Engine {
                 return false;
             }
         };
+        self.last_frame_timings.surface_acquire = acquire_start.elapsed();
 
         match acquired {
             Cst::Success(frame) | Cst::Suboptimal(frame) => {
                 let view = frame.texture.create_view(&Default::default());
                 let cmd = self.encode_pass(camera, &setup, &view);
+                let present_start = Instant::now();
                 self.queue.submit([cmd]);
                 self.queue.present(frame);
+                self.last_frame_timings.submit_and_present = present_start.elapsed();
                 true
             }
             Cst::Timeout => true,
@@ -1505,10 +1565,17 @@ impl Engine {
             *current
         };
 
-        let Target::Offscreen { targets, .. } = &self.target else {
-            unreachable!("target matched Offscreen above")
+        // Cloned (cheap: wgpu resource handles are `Arc`-backed) rather than
+        // borrowed, so this view doesn't keep `self.target` borrowed across
+        // the `&mut self` call below (`encode_pass` writes stage timings).
+        let view = {
+            let Target::Offscreen { targets, .. } = &self.target else {
+                unreachable!("target matched Offscreen above")
+            };
+            targets[index].1.clone()
         };
-        let cmd = self.encode_pass(camera, &setup, &targets[index].1);
+        let cmd = self.encode_pass(camera, &setup, &view);
+        let submit_start = Instant::now();
         let submission_index = self.queue.submit([cmd]);
 
         // Required: see this fn's doc. 100ms is generous headroom over a
@@ -1520,6 +1587,11 @@ impl Engine {
         }) {
             log::error!("Engine::render_offscreen: device.poll failed: {err:?}");
         }
+        // Submit + the poll-wait above: the offscreen route's equivalent of
+        // the surface route's `submit_and_present` (see that field's doc) —
+        // this engine never acquires a surface, so `surface_acquire` stays
+        // zero for its whole lifetime.
+        self.last_frame_timings.submit_and_present = submit_start.elapsed();
 
         Some(index)
     }
@@ -1535,13 +1607,18 @@ impl Engine {
         let resident = tiles::resident_set(camera);
         self.tile_cache.begin_frame(&resident);
 
+        let mut tile_upload = Duration::ZERO;
+        let mut tile_upload_count = 0usize;
         if let Some(source) = &self.tile_source {
             // Drain before issuing, so freed in-flight slots refill this
             // same frame.
             for (id, outcome) in source.drain_completed() {
                 match outcome {
                     LoadOutcome::Loaded(tile_mesh) => {
+                        let upload_start = Instant::now();
                         let gpu_tile = GpuTile::upload(&self.device, &tile_mesh);
+                        tile_upload += upload_start.elapsed();
+                        tile_upload_count += 1;
                         self.tile_cache.insert(id, gpu_tile);
                     }
                     // Tombstone: stops the tile re-entering `missing` while it
@@ -1618,6 +1695,13 @@ impl Engine {
             log::info!("{}", band_log_line(camera, &resident));
         }
 
+        // Bookkeeping = everything above minus the upload loop, timed on its
+        // own since it's the one part whose cost scales with GPU work
+        // rather than resident-set size.
+        self.last_frame_timings.prepare_frame = now.elapsed().saturating_sub(tile_upload);
+        self.last_frame_timings.tile_upload = tile_upload;
+        self.last_frame_timings.tile_upload_count = tile_upload_count;
+
         FrameSetup {
             resident,
             drawn,
@@ -1632,7 +1716,7 @@ impl Engine {
     /// `render_offscreen`). Only frame acquisition, submission, and
     /// present/wait differ, and stay in each caller.
     fn encode_pass(
-        &self,
+        &mut self,
         camera: &Camera,
         setup: &FrameSetup,
         view: &TextureView,
@@ -1664,6 +1748,7 @@ impl Engine {
                 ..Default::default()
             });
 
+            let strength_start = Instant::now();
             if let Some(mesh) = &self.patina_mesh {
                 pass.set_pipeline(&self.strength_pipeline);
                 let transform = strength_field::patina_transform(camera, self.patina_anchor);
@@ -1672,9 +1757,11 @@ impl Engine {
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.index_count, 0, 0..1);
             }
+            self.last_frame_timings.strength_pass = strength_start.elapsed();
 
             // Channel masks make cells/hulls draw order irrelevant between
             // the two (disjoint write masks) — cells-then-hulls anyway.
+            let hull_start = Instant::now();
             let hull_pass = self
                 .hull_fill_set
                 .as_ref()
@@ -1691,7 +1778,9 @@ impl Engine {
                 );
                 pass.draw_indexed(0..UNIT_QUAD_INDICES.len() as u32, 0, 0..hull_count);
             }
+            self.last_frame_timings.hull_pass = hull_start.elapsed();
         }
+        let basemap_start = Instant::now();
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("Tile Pass"),
@@ -1854,6 +1943,7 @@ impl Engine {
                 pass.draw(0..*count, 0..1);
             }
         }
+        self.last_frame_timings.basemap_pass = basemap_start.elapsed();
         encoder.finish()
     }
 }

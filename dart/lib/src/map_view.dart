@@ -991,6 +991,41 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     }
   }
 
+  /// Turns the engine's own per-frame `PATINA_PERF` logging on/off -- see
+  /// map-ffi's `map_set_perf_logging`. A no-op with no live engine, and not
+  /// remembered across engine recreation: unlike the setters above, this is
+  /// a diagnostic session concern a harness drives once the engine it wants
+  /// to profile already exists, not app content the engine should restore
+  /// on its own after dying.
+  void setPerfLogging(bool enabled) {
+    final engine = _enginePtr;
+    if (engine == null) return;
+    final status = MapBindings.instance.mapSetPerfLogging(engine, enabled);
+    if (status != MapStatus.ok) {
+      debugPrint(
+        'MapPatina: map_set_perf_logging failed: '
+        '${MapBindings.instance.lastError()}',
+      );
+    }
+  }
+
+  /// Points the engine's `PATINA_PERF` sink at [path] (truncating any file
+  /// already there) -- see map-ffi's `map_set_perf_log_path`. Call before
+  /// [setPerfLogging] so no frame logs before the sink exists. A no-op with
+  /// no live engine, not remembered across engine recreation -- same as
+  /// [setPerfLogging].
+  void setPerfLogPath(String path) {
+    final engine = _enginePtr;
+    if (engine == null) return;
+    final status = MapBindings.instance.mapSetPerfLogPath(engine, path);
+    if (status != MapStatus.ok) {
+      debugPrint(
+        'MapPatina: map_set_perf_log_path failed: '
+        '${MapBindings.instance.lastError()}',
+      );
+    }
+  }
+
   void _onTick(Duration elapsed) {
     final engine = _enginePtr;
     if (engine == null) return;

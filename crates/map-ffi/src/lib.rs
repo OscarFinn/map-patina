@@ -194,6 +194,29 @@ pub unsafe extern "C" fn map_render(engine: *mut MapEngine) -> i32 {
 
         let result = e.render_and_notify();
 
+        // metric=frame_stages: this frame's stage breakdown from the
+        // engine's own render path (`map_core::render::FrameTimings`) --
+        // what a 100ms+ raster spike with no marker events needs to
+        // attribute to a cause. One line, not one per stage like the hull
+        // build/bake metrics below: those fire only on a `set_hulls`/
+        // `set_hull_styles` call, this fires every frame, and a flush per
+        // stage per frame would be the kind of IO the module doc warns
+        // against -- enough of it to skew the very spike being measured.
+        if e.perf_logging {
+            let t = e.engine.last_frame_timings();
+            perf::perf_line(format_args!(
+                "PATINA_PERF metric=frame_stages prepare_us={} tile_upload_us={} tile_upload_n={} strength_us={} hull_us={} basemap_us={} surface_acquire_us={} submit_present_us={} clock=rust_instant",
+                t.prepare_frame.as_micros(),
+                t.tile_upload.as_micros(),
+                t.tile_upload_count,
+                t.strength_pass.as_micros(),
+                t.hull_pass.as_micros(),
+                t.basemap_pass.as_micros(),
+                t.surface_acquire.as_micros(),
+                t.submit_and_present.as_micros(),
+            ));
+        }
+
         // metric=map_render: entry -> return (tick + render/render_offscreen
         // dispatch + frame-ready notify).
         if e.perf_logging {
