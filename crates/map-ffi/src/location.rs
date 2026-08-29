@@ -206,6 +206,8 @@ mod tests {
             dpr: 1.0,
             perf_logging: false,
             last_render_at: None,
+            gpu_ts_support_logged: false,
+            frame_counter: 0,
             last_pose: None,
             last_pose_change: std::time::Instant::now(),
         }

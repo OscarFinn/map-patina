@@ -52,6 +52,13 @@ pub struct MapEngine {
     // render_interval line — `None` until the first render.
     perf_logging: bool,
     last_render_at: Option<Instant>,
+    // Whether the one-time `gpu_ts_support` line went out. Written on the
+    // first logged frame, once the sink path is guaranteed set.
+    gpu_ts_support_logged: bool,
+    // Render-call index carried in every per-frame perf record. Stepped only
+    // while logging is on, in lockstep with `GpuTiming`'s own counter, so
+    // `frame_lag` subtracts cleanly.
+    frame_counter: u64,
     // Previous frame's camera snapshot — the did-anything-move input to
     // `render_and_notify`'s keep-ticking result. `None` until the first frame.
     last_pose: Option<(Pose, Viewport)>,
@@ -127,6 +134,27 @@ impl MapEngine {
     fn notify_frame_ready(&self, _index: usize) {}
 }
 
+/// The optional `"strength_us"`/`"hull_us"` tail of `gpu_pass_stages` —
+/// renders as nothing where the device can't measure the split.
+struct InsidePassSplit(Option<u64>, Option<u64>);
+
+impl std::fmt::Display for InsidePassSplit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.0, self.1) {
+            (Some(strength), Some(hull)) => {
+                write!(f, r#","strength_us":{strength},"hull_us":{hull}"#)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The frame a `gpu_pass_stages` line reports: `frame_lag` frames back from
+/// this call's counter value.
+fn gpu_pass_measured_frame(current: u64, frame_lag: u32) -> u64 {
+    current.saturating_sub(u64::from(frame_lag))
+}
+
 /// Maps this tick's pose-activity and content-loading state to `map_render`'s
 /// tri-state status. Pose activity wins over loading: a moving pose is
 /// status 1 even while tiles load.
@@ -177,6 +205,14 @@ pub unsafe extern "C" fn map_render(engine: *mut MapEngine) -> i32 {
         };
 
         let start = Instant::now();
+
+        // Read before stepping so every line below carries the value
+        // `GpuTiming` assigned this call; stepped only while logging is on.
+        let frame = e.frame_counter;
+        if e.perf_logging {
+            e.frame_counter += 1;
+        }
+
         // metric=render_interval: wall time since this engine's *previous*
         // map_render entry — the dropped-frame signal during a continuous
         // pan. Updated unconditionally even when quiet, so re-enabling
@@ -186,7 +222,8 @@ pub unsafe extern "C" fn map_render(engine: *mut MapEngine) -> i32 {
             && let Some(last) = e.last_render_at
         {
             perf::perf_line(format_args!(
-                "PATINA_PERF metric=render_interval interval_us={} clock=rust_instant",
+                r#"{{"metric":"render_interval","frame":{},"interval_us":{},"clock":"rust_instant"}}"#,
+                frame,
                 last.elapsed().as_micros()
             ));
         }
@@ -205,7 +242,8 @@ pub unsafe extern "C" fn map_render(engine: *mut MapEngine) -> i32 {
         if e.perf_logging {
             let t = e.engine.last_frame_timings();
             perf::perf_line(format_args!(
-                "PATINA_PERF metric=frame_stages prepare_us={} tile_upload_us={} tile_upload_n={} strength_us={} hull_us={} basemap_us={} surface_acquire_us={} submit_present_us={} clock=rust_instant",
+                r#"{{"metric":"frame_stages","frame":{},"prepare_us":{},"tile_upload_us":{},"tile_upload_n":{},"strength_us":{},"hull_us":{},"basemap_us":{},"surface_acquire_us":{},"submit_present_us":{},"clock":"rust_instant"}}"#,
+                frame,
                 t.prepare_frame.as_micros(),
                 t.tile_upload.as_micros(),
                 t.tile_upload_count,
@@ -217,11 +255,44 @@ pub unsafe extern "C" fn map_render(engine: *mut MapEngine) -> i32 {
             ));
         }
 
+        // One-time support line: what this run's numbers could contain.
+        if e.perf_logging && !e.gpu_ts_support_logged {
+            e.gpu_ts_support_logged = true;
+            let support = e.engine.gpu_timestamp_support();
+            perf::perf_line(format_args!(
+                r#"{{"metric":"gpu_ts_support","frame":{},"backend":"{}","timestamps":{},"inside_passes":{}}}"#,
+                frame, support.backend, support.timestamps as u8, support.inside_passes as u8,
+            ));
+        }
+
+        // metric=gpu_pass_stages: the same two passes as frame_stages, timed
+        // by the GPU itself rather than by the CPU around the encode -- the
+        // one measurement that can say whether a heavy frame's
+        // submit_present wait was real GPU work. Absent on most frames: a
+        // result only exists once the GPU has finished the frame that wrote
+        // it, so each line names the frame it describes both ways: `frame`
+        // (this call's counter minus `frame_lag`) for a direct join against
+        // the per-frame records above, and `frame_lag` itself alongside it.
+        if e.perf_logging
+            && let Some(gpu) = e.engine.last_gpu_pass_timings()
+        {
+            perf::perf_line(format_args!(
+                r#"{{"metric":"gpu_pass_stages","frame":{},"frame_lag":{},"strength_hull_us":{},"basemap_us":{},"frame_total_us":{}{},"clock":"gpu_ts"}}"#,
+                gpu_pass_measured_frame(frame, gpu.frame_lag),
+                gpu.frame_lag,
+                gpu.strength_hull_us,
+                gpu.basemap_us,
+                gpu.frame_total_us,
+                InsidePassSplit(gpu.strength_us, gpu.hull_us),
+            ));
+        }
+
         // metric=map_render: entry -> return (tick + render/render_offscreen
         // dispatch + frame-ready notify).
         if e.perf_logging {
             perf::perf_line(format_args!(
-                "PATINA_PERF metric=map_render dur_us={} clock=rust_instant",
+                r#"{{"metric":"map_render","frame":{},"dur_us":{},"clock":"rust_instant"}}"#,
+                frame,
                 start.elapsed().as_micros()
             ));
         }
@@ -401,9 +472,13 @@ pub unsafe extern "C" fn map_set_tile_source(
 }
 
 /// Toggles per-frame `PATINA_PERF` instrumentation for `engine` (default
-/// off): gates `map_render`'s `render_interval`/`map_render` lines, and
-/// `map_set_hulls`/`map_set_hull_styles`'s own build-timing lines
-/// (`metric=hull_fill_build`/`hull_debug_build`/`hull_style_bake`).
+/// off): gates `map_render`'s
+/// `render_interval`/`frame_stages`/`gpu_ts_support`/`gpu_pass_stages`/
+/// `map_render` lines, and `map_set_hulls`/`map_set_hull_styles`'s own
+/// build-timing lines
+/// (`metric=hull_fill_build`/`hull_debug_build`/`hull_style_bake`). Also
+/// switches the engine's GPU timestamp recording, so an off engine encodes
+/// its passes exactly as it would with no instrumentation compiled in.
 /// `enabled` is a C bool: 0 = off, nonzero = on.
 ///
 /// # Safety
@@ -416,6 +491,7 @@ pub unsafe extern "C" fn map_set_perf_logging(engine: *mut MapEngine, enabled: i
             return error::MapStatus::NullPointer.fail("map_set_perf_logging: null engine pointer");
         };
         e.perf_logging = enabled != 0;
+        e.engine.set_gpu_timing(e.perf_logging);
         MapStatus::Ok as i32
     })
 }
@@ -592,6 +668,8 @@ pub(crate) fn test_engine(pose: Pose, viewport: Viewport) -> MapEngine {
         dpr: 1.0,
         perf_logging: false,
         last_render_at: None,
+        gpu_ts_support_logged: false,
+        frame_counter: 0,
         last_pose: None,
         last_pose_change: Instant::now(),
     }
@@ -754,6 +832,71 @@ mod tests {
         }
     }
 
+    /// The `metric=gpu_pass_stages` line as `map_render` writes it (`frame`
+    /// already resolved to the measured index), so the optional-field
+    /// formatting is checked without a device.
+    fn gpu_pass_stages_line(frame: u64, gpu: map_core::render::GpuPassTimings) -> String {
+        format!(
+            r#"{{"metric":"gpu_pass_stages","frame":{},"frame_lag":{},"strength_hull_us":{},"basemap_us":{},"frame_total_us":{}{},"clock":"gpu_ts"}}"#,
+            frame,
+            gpu.frame_lag,
+            gpu.strength_hull_us,
+            gpu.basemap_us,
+            gpu.frame_total_us,
+            InsidePassSplit(gpu.strength_us, gpu.hull_us),
+        )
+    }
+
+    #[test]
+    fn gpu_pass_stages_without_inside_passes_reports_the_combined_pass_only() {
+        let line = gpu_pass_stages_line(
+            40,
+            map_core::render::GpuPassTimings {
+                frame_lag: 2,
+                strength_hull_us: 600,
+                basemap_us: 2500,
+                frame_total_us: 3200,
+                strength_us: None,
+                hull_us: None,
+            },
+        );
+        assert_eq!(
+            line,
+            r#"{"metric":"gpu_pass_stages","frame":40,"frame_lag":2,"strength_hull_us":600,"basemap_us":2500,"frame_total_us":3200,"clock":"gpu_ts"}"#
+        );
+    }
+
+    #[test]
+    fn gpu_pass_stages_adds_the_split_where_inside_passes_measured_it() {
+        let line = gpu_pass_stages_line(
+            41,
+            map_core::render::GpuPassTimings {
+                frame_lag: 1,
+                strength_hull_us: 600,
+                basemap_us: 2500,
+                frame_total_us: 3200,
+                strength_us: Some(400),
+                hull_us: Some(200),
+            },
+        );
+        assert_eq!(
+            line,
+            r#"{"metric":"gpu_pass_stages","frame":41,"frame_lag":1,"strength_hull_us":600,"basemap_us":2500,"frame_total_us":3200,"strength_us":400,"hull_us":200,"clock":"gpu_ts"}"#
+        );
+    }
+
+    #[test]
+    fn a_half_present_split_is_left_off_rather_than_half_reported() {
+        let split = format!("{}", InsidePassSplit(Some(400), None));
+        assert_eq!(split, "");
+    }
+
+    #[test]
+    fn gpu_pass_measured_frame_subtracts_the_lag_from_the_current_call() {
+        assert_eq!(gpu_pass_measured_frame(42, 2), 40);
+        assert_eq!(gpu_pass_measured_frame(1, 5), 0, "never negative");
+    }
+
     #[test]
     fn set_perf_log_path_null_engine_fails() {
         let path = std::ffi::CString::new("perf.log").unwrap();
@@ -764,6 +907,259 @@ mod tests {
             assert_eq!(
                 msg.to_str().unwrap(),
                 "map_set_perf_log_path: null engine pointer"
+            );
+        }
+    }
+
+    /// Minimal recursive-descent JSON validator. This crate has no serde
+    /// dependency by design (see `perf`'s module doc: every line is a
+    /// hand-formatted `format!` string) so proving a line actually parses
+    /// needs its own tiny grammar walk rather than borrowing one. Accepts
+    /// the full JSON value grammar even though the perf sink only ever
+    /// emits flat objects of strings/numbers/bools — a real parser is no
+    /// more code than a shape hard-coded to today's lines, and doesn't need
+    /// rewriting the next time a field's type changes.
+    mod json_check {
+        use std::iter::Peekable;
+        use std::str::Chars;
+
+        pub(super) fn is_json(input: &str) -> bool {
+            let mut chars = input.trim().chars().peekable();
+            parse_value(&mut chars) && chars.next().is_none()
+        }
+
+        fn skip_ws(chars: &mut Peekable<Chars<'_>>) {
+            while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
+                chars.next();
+            }
+        }
+
+        fn parse_value(chars: &mut Peekable<Chars<'_>>) -> bool {
+            skip_ws(chars);
+            match chars.peek() {
+                Some('{') => parse_object(chars),
+                Some('[') => parse_array(chars),
+                Some('"') => parse_string(chars),
+                Some('t') => parse_literal(chars, "true"),
+                Some('f') => parse_literal(chars, "false"),
+                Some('n') => parse_literal(chars, "null"),
+                Some(c) if *c == '-' || c.is_ascii_digit() => parse_number(chars),
+                _ => false,
+            }
+        }
+
+        fn parse_object(chars: &mut Peekable<Chars<'_>>) -> bool {
+            if chars.next() != Some('{') {
+                return false;
+            }
+            skip_ws(chars);
+            if chars.peek() == Some(&'}') {
+                chars.next();
+                return true;
+            }
+            loop {
+                skip_ws(chars);
+                if chars.peek() != Some(&'"') || !parse_string(chars) {
+                    return false;
+                }
+                skip_ws(chars);
+                if chars.next() != Some(':') {
+                    return false;
+                }
+                if !parse_value(chars) {
+                    return false;
+                }
+                skip_ws(chars);
+                match chars.next() {
+                    Some(',') => continue,
+                    Some('}') => return true,
+                    _ => return false,
+                }
+            }
+        }
+
+        fn parse_array(chars: &mut Peekable<Chars<'_>>) -> bool {
+            if chars.next() != Some('[') {
+                return false;
+            }
+            skip_ws(chars);
+            if chars.peek() == Some(&']') {
+                chars.next();
+                return true;
+            }
+            loop {
+                if !parse_value(chars) {
+                    return false;
+                }
+                skip_ws(chars);
+                match chars.next() {
+                    Some(',') => continue,
+                    Some(']') => return true,
+                    _ => return false,
+                }
+            }
+        }
+
+        fn parse_string(chars: &mut Peekable<Chars<'_>>) -> bool {
+            if chars.next() != Some('"') {
+                return false;
+            }
+            loop {
+                match chars.next() {
+                    Some('"') => return true,
+                    Some('\\') => {
+                        if chars.next().is_none() {
+                            return false;
+                        }
+                    }
+                    Some(_) => {}
+                    None => return false,
+                }
+            }
+        }
+
+        fn parse_literal(chars: &mut Peekable<Chars<'_>>, lit: &str) -> bool {
+            lit.chars().all(|expected| chars.next() == Some(expected))
+        }
+
+        fn parse_number(chars: &mut Peekable<Chars<'_>>) -> bool {
+            let mut any = false;
+            if chars.peek() == Some(&'-') {
+                chars.next();
+            }
+            while matches!(chars.peek(), Some(c) if c.is_ascii_digit()) {
+                chars.next();
+                any = true;
+            }
+            if !any {
+                return false;
+            }
+            if chars.peek() == Some(&'.') {
+                chars.next();
+                let mut frac = false;
+                while matches!(chars.peek(), Some(c) if c.is_ascii_digit()) {
+                    chars.next();
+                    frac = true;
+                }
+                if !frac {
+                    return false;
+                }
+            }
+            if matches!(chars.peek(), Some('e') | Some('E')) {
+                chars.next();
+                if matches!(chars.peek(), Some('+') | Some('-')) {
+                    chars.next();
+                }
+                let mut exp = false;
+                while matches!(chars.peek(), Some(c) if c.is_ascii_digit()) {
+                    chars.next();
+                    exp = true;
+                }
+                if !exp {
+                    return false;
+                }
+            }
+            true
+        }
+
+        #[test]
+        fn accepts_a_flat_perf_line() {
+            assert!(is_json(
+                r#"{"metric":"map_render","frame":3,"dur_us":120,"clock":"rust_instant"}"#
+            ));
+        }
+
+        #[test]
+        fn rejects_the_old_key_value_format() {
+            assert!(!is_json(
+                "PATINA_PERF metric=map_render dur_us=120 clock=rust_instant"
+            ));
+        }
+
+        #[test]
+        fn rejects_a_dangling_comma() {
+            assert!(!is_json(r#"{"metric":"map_render",}"#));
+        }
+    }
+
+    /// Drives a real engine through every perf emission site (render, hull
+    /// build, hull style bake) with a real file sink, then parses every
+    /// line the sink wrote back with `json_check` — jsonl has no wrapping
+    /// array or line-to-line separator to get subtly wrong, so this is the
+    /// one end-to-end check that the hand-formatted `format!` strings above
+    /// actually produce valid JSON, not just a plausible-looking template.
+    #[test]
+    fn every_emitted_perf_line_parses_as_json() {
+        let mut e = test_engine(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom: 10.0,
+                bearing: 0.0,
+                pitch: 0.0,
+            },
+            Viewport::new(400.0, 800.0),
+        );
+
+        let path = std::env::temp_dir().join(format!(
+            "map-ffi-perf-jsonl-test-{}.log",
+            std::process::id()
+        ));
+        let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+
+        unsafe {
+            assert_eq!(map_set_perf_logging(&mut e, 1), error::MapStatus::Ok as i32);
+            assert_eq!(
+                map_set_perf_log_path(&mut e, c_path.as_ptr()),
+                error::MapStatus::Ok as i32
+            );
+        }
+
+        for _ in 0..3 {
+            unsafe { map_render(&mut e) };
+        }
+
+        let boundaries = [0.0, 0.0, 0.001, 0.0, 0.001, 0.001, 0.0, 0.001];
+        let point_counts = [4u32];
+        let rings = [1.0f32];
+        let brushes_m = [20.0f32];
+        let aligns = [0u8];
+        let spreads = [1.0f32];
+        let fits = [0u8];
+        let styles = [0u8];
+        unsafe {
+            hulls::map_set_hulls(
+                &mut e,
+                boundaries.as_ptr(),
+                boundaries.len(),
+                point_counts.as_ptr(),
+                rings.as_ptr(),
+                brushes_m.as_ptr(),
+                aligns.as_ptr(),
+                spreads.as_ptr(),
+                fits.as_ptr(),
+                styles.as_ptr(),
+                point_counts.len(),
+            );
+        }
+        let style_bytes = [0u8; 12];
+        unsafe {
+            hulls::map_set_hull_styles(&mut e, style_bytes.as_ptr(), 1);
+        }
+
+        for _ in 0..3 {
+            unsafe { map_render(&mut e) };
+        }
+
+        let contents = std::fs::read_to_string(&path).expect("perf log file exists");
+        let _ = std::fs::remove_file(&path);
+
+        let lines: Vec<&str> = contents.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert!(!lines.is_empty(), "expected at least one perf line");
+        for line in lines {
+            assert!(json_check::is_json(line), "not valid JSON: {line}");
+            assert!(
+                line.contains(r#""metric":""#),
+                "line missing metric field: {line}"
             );
         }
     }

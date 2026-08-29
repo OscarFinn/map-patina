@@ -263,6 +263,8 @@ pub unsafe extern "C" fn map_init_ios_texture(
             dpr,
             perf_logging: false,
             last_render_at: None,
+            gpu_ts_support_logged: false,
+            frame_counter: 0,
             frame_ready_cb: None,
             frame_ready_ctx: std::ptr::null_mut(),
         });

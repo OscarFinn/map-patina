@@ -29,6 +29,7 @@
 
 mod accuracy_circle;
 mod gpu_tile;
+mod gpu_timing;
 mod hull_debug;
 mod hull_fill;
 mod hull_outline;
@@ -64,10 +65,12 @@ use crate::tiles::{
     self, FillVertex, LineVertex, LoadOutcome, Paint, TileId, TileSource, width_px,
 };
 use gpu_tile::GpuTile;
+use gpu_timing::{FrameQueries, GpuTiming};
 use strength_field::PatinaMesh;
 use tile_cache::TileCache;
 
 pub use accuracy_circle::LocationPuck;
+pub use gpu_timing::{GpuPassTimings, GpuTimestampSupport};
 pub use hull_outline::HullFit;
 pub use hull_ramp::HullStyleEntry;
 pub use hulls::{Hull, HullAlign};
@@ -432,6 +435,18 @@ pub struct Engine {
     /// per frame cost nothing next to a render), regardless of whether any
     /// caller ever reads it.
     last_frame_timings: FrameTimings,
+
+    /// What this device can measure on the GPU clock, fixed at creation.
+    gpu_timestamp_support: GpuTimestampSupport,
+    /// Timestamp query ring, built on first enable and kept. `None` until
+    /// then, and always on a device that can't measure.
+    gpu_timing: Option<GpuTiming>,
+    /// Whether frames record GPU timestamps — flipped by the perf-logging
+    /// switch. Off costs one branch.
+    gpu_timing_enabled: bool,
+    /// GPU timings that came back during the last render call — `None` most
+    /// frames. Cleared every call, so never stale.
+    last_gpu_pass_timings: Option<GpuPassTimings>,
 }
 
 /// Every device-resident pipeline/buffer that doesn't depend on the render
@@ -476,6 +491,14 @@ struct Pipelines {
     line_widths_bind_group: BindGroup,
 }
 
+/// A created device plus what it can measure, passed around whole so the
+/// two can't drift apart.
+struct GpuDevice {
+    device: Device,
+    queue: Queue,
+    timestamp_support: GpuTimestampSupport,
+}
+
 /// Requests an adapter (compatible with `compatible_surface` when given —
 /// required on-screen, `None` for offscreen) and a device with the iOS
 /// Simulator inter-stage-variable limit fix applied. Shared by every
@@ -483,7 +506,7 @@ struct Pipelines {
 async fn request_adapter_and_device(
     instance: &Instance,
     compatible_surface: Option<&Surface<'static>>,
-) -> (wgpu::Adapter, Device, Queue) {
+) -> (wgpu::Adapter, GpuDevice) {
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: PowerPreference::HighPerformance,
@@ -502,17 +525,28 @@ async fn request_adapter_and_device(
         max_immediate_size: BAND_OVERLAY_IMMEDIATE_BYTES,
         ..Default::default()
     };
+    // Timestamp features are requested only where the adapter offers them;
+    // a device without them is created exactly as before.
+    let timestamp_support =
+        GpuTimestampSupport::detect(adapter.get_info().backend.to_str(), adapter.features());
     let (device, queue) = adapter
         .request_device(&DeviceDescriptor {
             label: None,
-            required_features: wgpu::Features::IMMEDIATES,
+            required_features: wgpu::Features::IMMEDIATES | timestamp_support.required_features(),
             required_limits,
             ..Default::default()
         })
         .await
         .unwrap();
 
-    (adapter, device, queue)
+    (
+        adapter,
+        GpuDevice {
+            device,
+            queue,
+            timestamp_support,
+        },
+    )
 }
 
 /// Builds every pipeline/buffer shared by the surface and offscreen paths —
@@ -1067,20 +1101,23 @@ impl Engine {
     /// `set_offscreen_targets` is called.
     pub async fn new_offscreen(width: u32, height: u32) -> Self {
         let instance = Instance::default();
-        let (_adapter, device, queue) = request_adapter_and_device(&instance, None).await;
+        let (_adapter, gpu) = request_adapter_and_device(&instance, None).await;
 
-        let stencil_view = create_stencil_view(&device, width, height);
-        let pipelines = build_pipelines(&device, TextureFormat::Bgra8Unorm);
-        let (strength_view, strength_bind_group) =
-            strength_field::create_strength_target(&device, width, height, &pipelines.strength_bgl);
+        let stencil_view = create_stencil_view(&gpu.device, width, height);
+        let pipelines = build_pipelines(&gpu.device, TextureFormat::Bgra8Unorm);
+        let (strength_view, strength_bind_group) = strength_field::create_strength_target(
+            &gpu.device,
+            width,
+            height,
+            &pipelines.strength_bgl,
+        );
 
         Self::from_parts(
             Target::Offscreen {
                 targets: Vec::new(),
                 current: 0,
             },
-            device,
-            queue,
+            gpu,
             stencil_view,
             strength_view,
             strength_bind_group,
@@ -1122,17 +1159,17 @@ impl Engine {
         width: u32,
         height: u32,
     ) -> Self {
-        let (adapter, device, queue) = request_adapter_and_device(&instance, Some(&surface)).await;
+        let (adapter, gpu) = request_adapter_and_device(&instance, Some(&surface)).await;
 
         let mut config = surface.get_default_config(&adapter, width, height).unwrap();
         // iOS rendered at 60Hz with 1, 120Hz with 2.
         config.desired_maximum_frame_latency = 2;
-        surface.configure(&device, &config);
+        surface.configure(&gpu.device, &config);
 
-        let stencil_view = create_stencil_view(&device, config.width, config.height);
-        let pipelines = build_pipelines(&device, config.format);
+        let stencil_view = create_stencil_view(&gpu.device, config.width, config.height);
+        let pipelines = build_pipelines(&gpu.device, config.format);
         let (strength_view, strength_bind_group) = strength_field::create_strength_target(
-            &device,
+            &gpu.device,
             config.width,
             config.height,
             &pipelines.strength_bgl,
@@ -1141,8 +1178,7 @@ impl Engine {
         log::info!("config format: {:?}", config.format);
         Self::from_parts(
             Target::Surface { surface, config },
-            device,
-            queue,
+            gpu,
             stencil_view,
             strength_view,
             strength_bind_group,
@@ -1156,8 +1192,7 @@ impl Engine {
     /// drift apart on anything but the target itself.
     fn from_parts(
         target: Target,
-        device: Device,
-        queue: Queue,
+        gpu: GpuDevice,
         stencil_view: TextureView,
         strength_view: TextureView,
         strength_bind_group: BindGroup,
@@ -1166,8 +1201,8 @@ impl Engine {
         let loaded = crate::style_file::embedded();
         let engine = Engine {
             target,
-            device,
-            queue,
+            device: gpu.device,
+            queue: gpu.queue,
 
             stencil_view,
 
@@ -1233,6 +1268,11 @@ impl Engine {
             tile_cache: TileCache::new(),
             content_activity: Activity::Settled,
             last_frame_timings: FrameTimings::default(),
+
+            gpu_timestamp_support: gpu.timestamp_support,
+            gpu_timing: None,
+            gpu_timing_enabled: false,
+            last_gpu_pass_timings: None,
         };
         engine.rebake_lut();
         engine.write_hull_ramp_texture();
@@ -1498,11 +1538,74 @@ impl Engine {
         self.last_frame_timings
     }
 
+    /// What this engine's device can measure on the GPU clock — fixed at
+    /// creation, so a caller can report it once per run.
+    pub fn gpu_timestamp_support(&self) -> GpuTimestampSupport {
+        self.gpu_timestamp_support
+    }
+
+    /// Turns GPU timestamp recording on or off. The first enable allocates
+    /// the ring, which is then kept; a no-op where unsupported.
+    pub fn set_gpu_timing(&mut self, enabled: bool) {
+        if !self.gpu_timestamp_support.timestamps {
+            return;
+        }
+        if enabled && self.gpu_timing.is_none() {
+            self.gpu_timing = Some(GpuTiming::new(
+                &self.device,
+                &self.queue,
+                self.gpu_timestamp_support.inside_passes,
+            ));
+        }
+        self.gpu_timing_enabled = enabled;
+    }
+
+    /// The last render call's GPU timings, `None` most frames. `frame_lag`
+    /// names the frame each result describes.
+    pub fn last_gpu_pass_timings(&self) -> Option<GpuPassTimings> {
+        self.last_gpu_pass_timings
+    }
+
+    /// Claims this frame's timestamp queries — `None` when off, unsupported,
+    /// or the slot is busy; the frame then encodes as if uninstrumented.
+    fn gpu_timing_begin_frame(&mut self) -> Option<FrameQueries> {
+        if !self.gpu_timing_enabled {
+            return None;
+        }
+        self.gpu_timing.as_mut()?.begin_frame()
+    }
+
+    /// Advances the ring: the submitted frame becomes resolvable, resolves
+    /// start their async reads, finished reads are collected. The poll is
+    /// non-blocking — never add a wait here: useless for frame sync, and it
+    /// trips a wgpu-hal 30 Android fence bug (frame-sync-research.md).
+    fn gpu_timing_after_submit(&mut self) {
+        let Some(timing) = self.gpu_timing.as_mut() else {
+            return;
+        };
+        timing.start_readback();
+        if timing.has_pending()
+            && let Err(err) = self.device.poll(wgpu::PollType::Poll)
+        {
+            log::warn!("Engine: gpu-timing poll failed: {err:?}");
+        }
+        let collected = timing.collect();
+        // Collected either way, so slots switched off mid-flight drain back
+        // to the ring; reported only while the switch is on, so turning it
+        // off silences the results immediately rather than a frame later.
+        if self.gpu_timing_enabled {
+            self.last_gpu_pass_timings = collected;
+        }
+    }
+
     /// Draws one frame with `camera`'s current pose. Returns `true` if the caller
     /// should request another redraw soon, `false` if nothing further is needed right
     /// now (the surface is occluded). Logs and returns `false` if this `Engine` is
     /// offscreen — use `render_offscreen` there instead.
     pub fn render(&mut self, camera: &Camera) -> bool {
+        // Never carried across frames: a caller reading `None` must not see
+        // the previous frame's GPU numbers reported twice.
+        self.last_gpu_pass_timings = None;
         let setup = self.prepare_frame(camera);
 
         let acquire_start = Instant::now();
@@ -1525,6 +1628,9 @@ impl Engine {
                 self.queue.submit([cmd]);
                 self.queue.present(frame);
                 self.last_frame_timings.submit_and_present = present_start.elapsed();
+                // After present, so the instrumentation's own bookkeeping
+                // can't land inside `submit_and_present`.
+                self.gpu_timing_after_submit();
                 true
             }
             Cst::Timeout => true,
@@ -1548,6 +1654,8 @@ impl Engine {
     /// `render`). Returns the index rendered into, or `None` (logged) if
     /// not offscreen or no targets are set.
     pub fn render_offscreen(&mut self, camera: &Camera) -> Option<usize> {
+        // See `render`: never carried across frames.
+        self.last_gpu_pass_timings = None;
         let setup = self.prepare_frame(camera);
 
         let index = {
@@ -1592,6 +1700,13 @@ impl Engine {
         // this engine never acquires a surface, so `surface_acquire` stays
         // zero for its whole lifetime.
         self.last_frame_timings.submit_and_present = submit_start.elapsed();
+
+        // The wait above already fenced this frame, so any resolve that rode
+        // along in it is readable here at no extra cost — this route reports
+        // the previous frame (`frame_lag = 1`), the shortest lag the deferred
+        // resolve allows. Outside the timed span, so instrumentation can't
+        // inflate `submit_present_us`.
+        self.gpu_timing_after_submit();
 
         Some(index)
     }
@@ -1721,7 +1836,19 @@ impl Engine {
         setup: &FrameSetup,
         view: &TextureView,
     ) -> wgpu::CommandBuffer {
+        // This frame's GPU timestamp queries, or `None` when instrumentation
+        // is off/unsupported/still busy — then every descriptor below carries
+        // `timestamp_writes: None` and the frame encodes as it always has.
+        let queries = self.gpu_timing_begin_frame();
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        // Earlier frames' timestamps are copied out here, at the top of a
+        // later command buffer than the one that wrote them — required, see
+        // `gpu_timing`'s module doc.
+        if let Some(timing) = self.gpu_timing.as_mut()
+            && timing.has_sampled()
+        {
+            timing.resolve_sampled(&mut encoder);
+        }
         {
             // Strength pass: renders every frame, before the tile pass, so the
             // tile shaders below read this frame's field, not a stale one.
@@ -1745,6 +1872,13 @@ impl Engine {
                     },
                 })],
                 depth_stencil_attachment: None,
+                timestamp_writes: queries.zip(self.gpu_timing.as_ref()).map(|(q, t)| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set: t.query_set(),
+                        beginning_of_pass_write_index: Some(q.strength_hull_begin()),
+                        end_of_pass_write_index: Some(q.strength_hull_end()),
+                    }
+                }),
                 ..Default::default()
             });
 
@@ -1758,6 +1892,16 @@ impl Engine {
                 pass.draw_indexed(0..mesh.index_count, 0, 0..1);
             }
             self.last_frame_timings.strength_pass = strength_start.elapsed();
+
+            // Splits this shared pass's GPU time into its strength half and
+            // its hull half. Only where the adapter can write a timestamp
+            // mid-pass at all (`TIMESTAMP_QUERY_INSIDE_PASSES`) — elsewhere
+            // the pass is reported combined, which the support line records.
+            if let Some(mid) = queries.and_then(|q| q.strength_hull_mid())
+                && let Some(timing) = self.gpu_timing.as_ref()
+            {
+                pass.write_timestamp(timing.query_set(), mid);
+            }
 
             // Channel masks make cells/hulls draw order irrelevant between
             // the two (disjoint write masks) — cells-then-hulls anyway.
@@ -1800,6 +1944,13 @@ impl Engine {
                         load: wgpu::LoadOp::Clear(0),
                         store: wgpu::StoreOp::Store,
                     }),
+                }),
+                timestamp_writes: queries.zip(self.gpu_timing.as_ref()).map(|(q, t)| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set: t.query_set(),
+                        beginning_of_pass_write_index: Some(q.basemap_begin()),
+                        end_of_pass_write_index: Some(q.basemap_end()),
+                    }
                 }),
                 ..Default::default()
             });
@@ -2333,6 +2484,98 @@ mod offscreen_tests {
             .collect();
 
         assert_eq!(indices, vec![1, 2, 0, 1, 2, 0]);
+    }
+
+    #[test]
+    fn gpu_timing_is_off_until_asked_for_and_reports_nothing_meanwhile() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        engine.set_offscreen_targets(dummy_targets(&engine, 1));
+
+        let camera = test_camera();
+        engine.render_offscreen(&camera);
+        assert_eq!(engine.last_gpu_pass_timings(), None);
+    }
+
+    /// A frame's timestamps are resolved in the NEXT frame's command buffer
+    /// (see `gpu_timing`'s module doc), and the offscreen route's
+    /// post-submit wait fences that resolve — so this route reports the
+    /// previous frame, every frame. Adapters that can't measure at all
+    /// (`timestamps=0`) simply report nothing.
+    ///
+    /// Runs past a full lap of the ring: slots that leaked would silently
+    /// stop the measurements, and re-using a query block has to stay legal.
+    #[test]
+    fn gpu_timing_on_the_offscreen_route_reports_the_previous_frame() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let support = engine.gpu_timestamp_support();
+        engine.set_offscreen_targets(dummy_targets(&engine, 1));
+        // Both passes must actually draw: an empty pass writes no
+        // end-of-pass timestamp on Apple GPUs, and such frames are
+        // deliberately dropped rather than reported as zero.
+        engine.set_patina_cells(&[PatinaCell {
+            ring: vec![[0.4, 0.4], [0.6, 0.4], [0.6, 0.6], [0.4, 0.6]],
+            strength: 200,
+        }]);
+        engine.toggle_checkerboard();
+        engine.set_gpu_timing(true);
+
+        let camera = test_camera();
+        // Comfortably more than one lap of the ring, whatever its size.
+        let reported: Vec<GpuPassTimings> = (0..16)
+            .filter_map(|_| {
+                engine.render_offscreen(&camera);
+                engine.last_gpu_pass_timings()
+            })
+            .collect();
+
+        if !support.timestamps {
+            assert!(
+                reported.is_empty(),
+                "nothing to report without TIMESTAMP_QUERY"
+            );
+            return;
+        }
+        assert!(
+            !reported.is_empty(),
+            "a timestamp-capable adapter ({}) must report the frames it waited for",
+            support.backend
+        );
+        assert!(
+            reported.iter().any(|t| t.frame_lag == 1),
+            "the waiting route reads back the frame before the one it waited on"
+        );
+        for timings in reported {
+            assert!(
+                timings.frame_lag >= 1,
+                "a frame can never carry its own numbers: the resolve is a \
+                 command buffer behind"
+            );
+            assert_eq!(
+                timings.strength_us.is_some(),
+                support.inside_passes,
+                "the split appears exactly where the adapter can measure it"
+            );
+            assert_eq!(timings.hull_us.is_some(), support.inside_passes);
+        }
+    }
+
+    /// Switching off silences the results at once, including the frame
+    /// still in flight when the switch flipped — its slot drains back into
+    /// the ring unreported.
+    #[test]
+    fn gpu_timing_switched_back_off_stops_reporting() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        engine.set_offscreen_targets(dummy_targets(&engine, 1));
+        engine.toggle_checkerboard();
+        let camera = test_camera();
+
+        engine.set_gpu_timing(true);
+        engine.render_offscreen(&camera);
+        engine.set_gpu_timing(false);
+        for _ in 0..4 {
+            engine.render_offscreen(&camera);
+            assert_eq!(engine.last_gpu_pass_timings(), None);
+        }
     }
 
     #[test]

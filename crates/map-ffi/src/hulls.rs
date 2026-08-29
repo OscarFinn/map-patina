@@ -360,20 +360,23 @@ pub unsafe extern "C" fn map_set_hulls(
     })
 }
 
-/// Logs one `map_set_hulls` call's build-cost breakdown to the `PATINA_PERF`
-/// sink, gated on `engine.perf_logging` like every other per-call metric —
-/// a no-op call when logging is off costs one bool check.
+/// Logs one `map_set_hulls` call's build-cost breakdown, gated on
+/// `engine.perf_logging`. `frame` names the frame it landed on without
+/// stepping the counter — this is a record, not a render.
 fn log_hull_build_timings(engine: &MapEngine, timings: HullBuildTimings) {
     if !engine.perf_logging {
         return;
     }
+    let frame = engine.frame_counter;
     perf::perf_line(format_args!(
-        "PATINA_PERF metric=hull_fill_build dur_us={} clock=rust_instant",
+        r#"{{"metric":"hull_fill_build","frame":{},"dur_us":{},"clock":"rust_instant"}}"#,
+        frame,
         timings.fill_build.as_micros()
     ));
     if let Some(debug_build) = timings.debug_build {
         perf::perf_line(format_args!(
-            "PATINA_PERF metric=hull_debug_build dur_us={} clock=rust_instant",
+            r#"{{"metric":"hull_debug_build","frame":{},"dur_us":{},"clock":"rust_instant"}}"#,
+            frame,
             debug_build.as_micros()
         ));
     }
@@ -473,12 +476,14 @@ pub unsafe extern "C" fn map_set_hull_styles(
 
 /// Logs one `map_set_hull_styles` call's ramp-bake cost to the `PATINA_PERF`
 /// sink, gated on `engine.perf_logging` the same way as every other metric.
+/// Same `frame` semantics as `log_hull_build_timings`.
 fn log_hull_style_bake(engine: &MapEngine, bake: std::time::Duration) {
     if !engine.perf_logging {
         return;
     }
     perf::perf_line(format_args!(
-        "PATINA_PERF metric=hull_style_bake dur_us={} clock=rust_instant",
+        r#"{{"metric":"hull_style_bake","frame":{},"dur_us":{},"clock":"rust_instant"}}"#,
+        engine.frame_counter,
         bake.as_micros()
     ));
 }
