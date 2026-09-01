@@ -12,7 +12,7 @@ use crate::camera::{world_units_per_metre, world_y_to_lat};
 
 use super::hull_outline::{HullFit, OutlineElement};
 use super::hulls::{Hull, HullAlign, centroid};
-use super::shape_atlas::{AtlasAllocator, AtlasRegion};
+use super::shape_atlas::{AtlasAllocator, AtlasRegion, child_strip_size};
 use super::shape_bake::{BakeGrid, bake, bbox, resolve};
 
 /// Real ground distance (metres) the retained set's reference rebases past.
@@ -73,8 +73,17 @@ pub(super) struct CachedShape {
     pub depth: f64,
     pub grid: BakeGrid,
     pub region: AtlasRegion,
+    /// Where the grid's child blocks sit, absent for a shape that has none.
+    pub strip: Option<AtlasRegion>,
     #[cfg(test)]
     build_id: u64,
+}
+
+impl CachedShape {
+    /// Every atlas region this entry holds.
+    fn regions(&self) -> impl Iterator<Item = &AtlasRegion> {
+        std::iter::once(&self.region).chain(self.strip.as_ref())
+    }
 }
 
 /// Shifts one entry's stored geometry by `delta`. The grid's values are
@@ -167,7 +176,7 @@ impl ShapeCache {
         self.unplaced = 0;
         if shapes.is_empty() {
             for (_, cached) in self.cache.drain() {
-                allocator.free(&cached.region);
+                cached.regions().for_each(|region| allocator.free(region));
             }
             return Vec::new();
         }
@@ -182,11 +191,13 @@ impl ShapeCache {
     }
 
     /// Entries baked since the last `clear_pending` — the atlas regions still
-    /// holding stale texels.
-    pub fn pending_uploads(&self) -> impl Iterator<Item = (AtlasRegion, &BakeGrid)> {
+    /// holding stale texels, the grid's and its child strip's alike.
+    pub fn pending_uploads(
+        &self,
+    ) -> impl Iterator<Item = (AtlasRegion, Option<AtlasRegion>, &BakeGrid)> {
         self.pending
             .iter()
-            .filter_map(|key| self.cache.get(key).map(|c| (c.region, &c.grid)))
+            .filter_map(|key| self.cache.get(key).map(|c| (c.region, c.strip, &c.grid)))
     }
 
     pub fn clear_pending(&mut self) {
@@ -206,7 +217,7 @@ impl ShapeCache {
             .collect();
         for key in departed {
             if let Some(cached) = self.cache.remove(&key) {
-                allocator.free(&cached.region);
+                cached.regions().for_each(|region| allocator.free(region));
             }
         }
         self.pending.retain(|key| live.contains(key));
@@ -261,6 +272,20 @@ impl ShapeCache {
                 self.unplaced += 1;
                 continue;
             };
+            // The child strip is part of the same shape: without it the read
+            // cannot follow a split texel, so both regions land or neither.
+            let mut strip = None;
+            if !grid.children.is_empty() {
+                let (width, height) = child_strip_size(&grid);
+                match allocator.allocate(width, height) {
+                    Some(region) => strip = Some(region),
+                    None => {
+                        allocator.free(&region);
+                        self.unplaced += 1;
+                        continue;
+                    }
+                }
+            }
             #[cfg(test)]
             {
                 self.next_build_id += 1;
@@ -274,6 +299,7 @@ impl ShapeCache {
                     depth: grid.depth,
                     grid,
                     region,
+                    strip,
                     #[cfg(test)]
                     build_id: self.next_build_id,
                 },
@@ -292,13 +318,18 @@ mod tests {
         cache.cache[&ShapeKey::from(shape)].build_id
     }
 
-    /// Every stored half of a grid, depth and footpoint alike — what a
-    /// translation must leave alone.
-    fn bits(grid: &BakeGrid) -> Vec<u16> {
-        grid.values
-            .iter()
-            .flat_map(|v| v.channels().map(|channel| channel.to_bits()))
-            .collect()
+    /// Every stored half of a grid — depth, footpoint, arc index and block
+    /// pointer, the child blocks included — plus the arc table's own bytes:
+    /// what a translation must leave alone.
+    fn bits(grid: &BakeGrid) -> (Vec<u16>, Vec<u8>) {
+        (
+            grid.values
+                .iter()
+                .chain(grid.children.iter().flatten())
+                .flat_map(|v| v.channels().map(|channel| channel.to_bits()))
+                .collect(),
+            bytemuck::cast_slice(&grid.arcs).to_vec(),
+        )
     }
 
     #[test]
@@ -420,7 +451,7 @@ mod tests {
             ring.iter()
                 .map(|&[x, y]| [0.5 + x * scale, 0.5 + y * scale])
                 .collect(),
-            80.0 * scale,
+            20.0 * scale,
         );
         let mut allocator = AtlasAllocator::new();
         let mut cache = ShapeCache::new();
@@ -438,6 +469,15 @@ mod tests {
 
         let after = &cache.cache[&key];
         assert_eq!(after.build_id, before.build_id, "translated, not rebuilt");
+        assert!(
+            !before.grid.arcs.is_empty(),
+            "the shape has rounded corners for the table to carry"
+        );
+        assert!(
+            !before.grid.children.is_empty(),
+            "and corners refined into blocks for the pointers to carry"
+        );
+        assert_eq!(after.strip, before.strip, "the child strip is untouched");
         assert_eq!(
             bits(&after.grid),
             bits(&before.grid),
@@ -490,8 +530,18 @@ mod tests {
             .sum();
         assert_eq!(stats.grid_texels, expected);
 
-        // The atlas's own count is the same content, gutter aside.
-        assert_eq!(allocator.occupancy().content_texels, expected);
+        // The atlas's own count is the same content, gutter aside — plus the
+        // child strips, which the stats leave out because they are not grid.
+        let strips: u64 = [&a, &b]
+            .iter()
+            .map(|shape| {
+                let grid = &cache.cache[&ShapeKey::from(*shape)].grid;
+                let (width, height) = child_strip_size(grid);
+                width as u64 * height as u64
+            })
+            .sum();
+        assert!(strips > 0, "these squares have corners to refine");
+        assert_eq!(allocator.occupancy().content_texels, expected + strips);
 
         cache.reconcile(&[], &mut allocator);
         assert_eq!(cache.stats(), ShapeCacheStats::default());
@@ -508,7 +558,7 @@ mod tests {
         cache.clear_pending();
 
         cache.reconcile(&[a, b.clone()], &mut allocator);
-        let pending: Vec<AtlasRegion> = cache.pending_uploads().map(|(r, _)| r).collect();
+        let pending: Vec<AtlasRegion> = cache.pending_uploads().map(|(r, _, _)| r).collect();
         assert_eq!(pending.len(), 1, "only the arrival needs writing");
         assert_eq!(pending[0], cache.cache[&ShapeKey::from(&b)].region);
     }

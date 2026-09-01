@@ -1,7 +1,8 @@
 //! Bake atlas: one shared RGBA16Float texture holding every shape's footpoint
-//! grid at its own resolution — R the signed depth, G/B the footpoint offset,
-//! A spare. The allocator hands out gutter-ringed slots and takes them back on
-//! eviction; `ShapeAtlas` owns the texture the slots live in.
+//! grid at its own resolution, channels as `BakeTexel` lays them out. A
+//! shape's child blocks go in a second region, a strip two texels high. The
+//! allocator hands out gutter-ringed slots and takes them back on eviction;
+//! `ShapeAtlas` owns the texture the slots live in.
 
 use std::collections::HashMap;
 
@@ -205,8 +206,9 @@ fn round_up(value: u32) -> u32 {
 
 /// `grid`'s texels as the block written to the atlas: the content ringed by
 /// `ATLAS_GUTTER` texels repeating the nearest edge texel. A gutter texel
-/// keeps its source's depth but re-expresses the footpoint against its own
-/// centre, so every atlas texel reads the same way: own centre plus offset.
+/// keeps its source's depth and arc index but re-expresses the footpoint
+/// against its own centre, so every atlas texel reads the same way: own
+/// centre plus offset. Arc indices are grid-local, so a copy stays valid.
 pub(super) fn padded_block(grid: &BakeGrid) -> Vec<[f16; 4]> {
     let gutter = ATLAS_GUTTER as i64;
     let (w, h) = (grid.width as i64, grid.height as i64);
@@ -220,6 +222,25 @@ pub(super) fn padded_block(grid: &BakeGrid) -> Vec<[f16; 4]> {
         }
     }
     block
+}
+
+/// One shape's child blocks as a strip two texels high, block `b` in columns
+/// `2b` and `2b+1`. No gutter: a read follows a pointer straight to one
+/// child and never loads its neighbour.
+pub(super) fn child_strip(grid: &BakeGrid) -> Vec<[f16; 4]> {
+    let blocks = grid.children.len();
+    let mut strip = vec![[f16::ZERO; 4]; blocks * 4];
+    for (b, block) in grid.children.iter().enumerate() {
+        for (k, child) in block.iter().enumerate() {
+            strip[(k / 2) * 2 * blocks + 2 * b + k % 2] = child.channels();
+        }
+    }
+    strip
+}
+
+/// The region a shape's child strip needs, as `(width, height)`.
+pub(super) fn child_strip_size(grid: &BakeGrid) -> (u32, u32) {
+    (2 * grid.children.len() as u32, 2)
 }
 
 /// The shared bake texture and the allocator placing regions in it.
@@ -268,23 +289,45 @@ impl ShapeAtlas {
         self.allocator.occupancy()
     }
 
-    /// Writes `grid` into `region`, gutter and all.
+    /// Writes `grid` into `region`, gutter and all — the whole slot.
     pub fn upload(&self, queue: &Queue, region: &AtlasRegion, grid: &BakeGrid) {
-        let bytes: Vec<u8> = padded_block(grid)
+        let (slot_x, slot_y, _, _) = region.slot();
+        self.write(
+            queue,
+            (slot_x, slot_y),
+            &padded_block(grid),
+            grid.width + 2 * ATLAS_GUTTER,
+            grid.height + 2 * ATLAS_GUTTER,
+        );
+    }
+
+    /// Writes `grid`'s child blocks into `region`. The strip carries no
+    /// gutter of its own, so only the content rect is written.
+    pub fn upload_children(&self, queue: &Queue, region: &AtlasRegion, grid: &BakeGrid) {
+        let (width, height) = child_strip_size(grid);
+        self.write(
+            queue,
+            (region.x, region.y),
+            &child_strip(grid),
+            width,
+            height,
+        );
+    }
+
+    /// One rectangle of texels into the atlas at `origin`.
+    fn write(&self, queue: &Queue, origin: (u32, u32), texels: &[[f16; 4]], w: u32, h: u32) {
+        let bytes: Vec<u8> = texels
             .iter()
             .flat_map(|texel| texel.map(|channel| channel.to_bits().to_le_bytes()))
             .flatten()
             .collect();
-        let (slot_x, slot_y, _, _) = region.slot();
-        let width = grid.width + 2 * ATLAS_GUTTER;
-        let height = grid.height + 2 * ATLAS_GUTTER;
         queue.write_texture(
             TexelCopyTextureInfo {
                 texture: &self.texture,
                 mip_level: 0,
                 origin: Origin3d {
-                    x: slot_x,
-                    y: slot_y,
+                    x: origin.0,
+                    y: origin.1,
                     z: 0,
                 },
                 aspect: TextureAspect::All,
@@ -292,12 +335,12 @@ impl ShapeAtlas {
             &bytes,
             TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(width * ATLAS_TEXEL_BYTES),
-                rows_per_image: Some(height),
+                bytes_per_row: Some(w * ATLAS_TEXEL_BYTES),
+                rows_per_image: Some(h),
             },
             Extent3d {
-                width,
-                height,
+                width: w,
+                height: h,
                 depth_or_array_layers: 1,
             },
         );
@@ -307,8 +350,10 @@ impl ShapeAtlas {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::shape_bake::BakeTexel;
+    use crate::render::shape_bake::{BakeTexel, NO_ARC, SPLIT};
 
+    /// A grid of made-up values, every third texel pointed at a different
+    /// entry of a two-arc table so the gutter's arc handling is visible.
     fn grid(width: u32, height: u32) -> BakeGrid {
         let values = (0..width * height)
             .map(|i| BakeTexel {
@@ -317,6 +362,10 @@ mod tests {
                     f16::from_f32(i as f32 / 8.0 - 1.0),
                     f16::from_f32(2.0 - i as f32 / 4.0),
                 ],
+                arc: match i % 3 {
+                    0 => NO_ARC,
+                    other => f16::from_f32(other as f32 - 1.0),
+                },
             })
             .collect();
         BakeGrid {
@@ -326,6 +375,8 @@ mod tests {
             texel: 1.0,
             depth: 1.0,
             values,
+            arcs: Vec::new(),
+            children: Vec::new(),
         }
     }
 
@@ -447,7 +498,11 @@ mod tests {
                     source.depth,
                     "padded ({i},{j}) takes the depth of content ({ci},{cj})"
                 );
-                assert_eq!(at(i, j)[3], f16::ZERO, "the spare channel stays zero");
+                assert_eq!(
+                    at(i, j)[3],
+                    source.arc,
+                    "padded ({i},{j}) keeps content ({ci},{cj})'s arc index"
+                );
             }
         }
     }
@@ -477,6 +532,72 @@ mod tests {
                     "padded ({i},{j}) points at {foot}, not content ({ci},{cj})'s footpoint"
                 );
             }
+        }
+    }
+
+    /// The same grid with two of its texels pointed at child blocks, each
+    /// child carrying values nothing else in the grid has.
+    fn grid_with_children(width: u32, height: u32) -> BakeGrid {
+        let mut grid = grid(width, height);
+        grid.children = (0..2)
+            .map(|block| {
+                std::array::from_fn(|k| BakeTexel {
+                    depth: f16::from_f32(100.0 + (4 * block + k) as f32),
+                    foot: [
+                        f16::from_f32(200.0 + (4 * block + k) as f32),
+                        f16::from_f32(300.0 + (4 * block + k) as f32),
+                    ],
+                    arc: NO_ARC,
+                })
+            })
+            .collect();
+        for (block, texel) in [0usize, 7].into_iter().enumerate() {
+            grid.values[texel] = BakeTexel {
+                depth: grid.values[texel].depth,
+                foot: [f16::from_f32(block as f32), f16::ZERO],
+                arc: SPLIT,
+            };
+        }
+        grid
+    }
+
+    #[test]
+    fn the_child_strip_holds_two_texels_per_block_side_by_side() {
+        let grid = grid_with_children(5, 3);
+        let (width, height) = child_strip_size(&grid);
+        assert_eq!((width, height), (2 * grid.children.len() as u32, 2));
+
+        let strip = child_strip(&grid);
+        assert_eq!(strip.len(), (width * height) as usize);
+        for (block, children) in grid.children.iter().enumerate() {
+            for (k, child) in children.iter().enumerate() {
+                let (row, column) = (k / 2, k % 2);
+                let at = row * width as usize + 2 * block + column;
+                assert_eq!(
+                    strip[at],
+                    child.channels(),
+                    "child {k} of block {block} is not at strip texel {at}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_split_texels_pointer_rides_into_the_gutter_whole() {
+        // Block indices are grid-local, and the offset channels hold one
+        // rather than a direction, so replication copies the texel verbatim.
+        let grid = grid_with_children(5, 3);
+        let block = padded_block(&grid);
+        let width = grid.width + 2 * ATLAS_GUTTER;
+
+        let source = grid.value(0, 0);
+        assert_eq!(source.arc, SPLIT, "the fixture's corner texel is split");
+        for (i, j) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            assert_eq!(
+                block[(j * width + i) as usize],
+                source.channels(),
+                "padded ({i},{j}) rewrote the pointer it replicated"
+            );
         }
     }
 
@@ -536,7 +657,7 @@ mod tests {
         assert_eq!(
             BAKE_ATLAS_FORMAT.target_pixel_byte_cost(),
             Some(ATLAS_TEXEL_BYTES),
-            "four f16 channels per texel: depth, footpoint x/y, spare"
+            "four f16 channels per texel: depth, footpoint x/y, arc index"
         );
     }
 }

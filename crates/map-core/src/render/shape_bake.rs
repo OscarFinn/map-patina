@@ -1,9 +1,10 @@
 //! Footpoint bake: one shape's ink rasterised to its own small grid, each
 //! texel holding the signed depth at its centre (0 rim, 1 deepest, negative
-//! outside) and the nearest boundary point as an offset from that centre.
-//! Pure CPU; `shape_atlas` places the result, `candidate_distance` is how it
-//! is read back. Sized at the fixed `BAKE_TEXELS_PER_DEPTH`, which the
-//! test-side `verify` module checks against the analytic distance.
+//! outside), the nearest boundary point as an offset from that centre, and
+//! the rounded corner that point sits on, if any. A texel beside a corner
+//! too small for the grid splits into 2x2 children. Pure CPU; `shape_atlas`
+//! places the result, `candidate_distance` reads it back. Sized at the fixed
+//! `BAKE_TEXELS_PER_DEPTH`, which the test-side `verify` module checks.
 
 use std::f64::consts::TAU;
 
@@ -51,40 +52,100 @@ pub(super) const BAKE_EXACT_BAND_TEXELS: f64 = 3.0;
 /// in f64.
 const UNREACHED: f64 = 1e9;
 
+/// The `arc` channel of a texel whose footpoint sits on a straight edge.
+/// Negative, so any real table index reads as "this texel is on an arc".
+pub(super) const NO_ARC: f16 = f16::NEG_ONE;
+
+/// The `arc` channel of a texel that points at a 2x2 block of children
+/// instead of naming a boundary. Distinct from `NO_ARC` and every index.
+pub(super) const SPLIT: f16 = f16::from_f32_const(-2.0);
+
+/// Samples per axis the split test lays over a texel's cell, corners
+/// included.
+pub(super) const BAKE_SPLIT_SAMPLES_PER_AXIS: u32 = 3;
+
+/// How many times a texel may split. Each level halves the spacing beside a
+/// corner, so the read's two-spacing bound tightens by the same factor.
+pub(super) const BAKE_SPLIT_MAX_LEVELS: u32 = 3;
+
+/// Largest child-block index a half float still holds as an exact integer.
+const BAKE_SPLIT_MAX_BLOCKS: usize = 2048;
+
+/// How much a block has to lower the texel's worst reading, as a fraction of
+/// the texel's own size, to be worth keeping.
+pub(super) const BAKE_SPLIT_MIN_GAIN_TEXELS: f64 = 0.05;
+
+/// Slack on "no worse anywhere": float noise, as a fraction of the texel.
+const BAKE_SPLIT_GAIN_TOLERANCE: f64 = 1e-9;
+
 /// One texel of a bake. `depth` is the signed distance at the texel's centre
-/// normalised by the shape's depth; `foot` is the nearest boundary point as
-/// an offset from that same centre, in texel units. Both are texel-local, so
-/// moving a grid changes neither.
+/// normalised by the shape's depth; `arc` says how to read `foot`:
+///
+/// - `NO_ARC`: `foot` is the nearest boundary point, an offset from the
+///   texel's own centre in its own units, on a straight edge.
+/// - a table index: the same `foot`, on the rounded corner the index names.
+/// - `SPLIT`: `foot[0]` is the index of the texel's 2x2 block in the grid's
+///   `children`; the read carries on with the child in its own quadrant.
+///
+/// Everything stored is texel-local, so moving a grid changes none of it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct BakeTexel {
     pub depth: f16,
     pub foot: [f16; 2],
+    pub arc: f16,
 }
 
 impl BakeTexel {
-    /// The texel's three stored halves plus the spare channel, in the atlas's
-    /// RGBA order.
+    /// The child block this texel points at, or `None` for a texel that
+    /// names a boundary of its own.
+    pub fn split_block(&self) -> Option<usize> {
+        (self.arc == SPLIT).then(|| self.foot[0].to_f64() as usize)
+    }
+
+    /// The texel's four stored halves in the atlas's RGBA order.
     pub fn channels(&self) -> [f16; 4] {
-        [self.depth, self.foot[0], self.foot[1], f16::ZERO]
+        [self.depth, self.foot[0], self.foot[1], self.arc]
     }
 
     /// The same texel with its footpoint re-expressed against a centre
     /// `shift` texels away — what the atlas gutter stores when it replicates
     /// a content texel, so every atlas texel reads against its own centre.
+    /// The arc index rides along untouched, and a split texel is copied
+    /// whole: its offset channels hold a block index, not a direction.
     pub fn shifted(&self, shift: DVec2) -> Self {
+        if self.split_block().is_some() {
+            return *self;
+        }
         BakeTexel {
             depth: self.depth,
             foot: [
                 f16::from_f64(self.foot[0].to_f64() - shift.x),
                 f16::from_f64(self.foot[1].to_f64() - shift.y),
             ],
+            arc: self.arc,
         }
     }
 }
 
+/// One rounded corner of a shape's outline, as the read measures against it:
+/// `centre` an offset from the grid's `origin` and `radius` a length, both in
+/// texel units, `start`/`end` the sweep in radians. Grid-local, so a rebase
+/// moves the grid and leaves the record alone. A positive radius means the
+/// centre lies inside the ink — a convex corner, the only kind baked.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct BakeArc {
+    pub centre: [f32; 2],
+    pub radius: f32,
+    pub start: f32,
+    pub end: f32,
+    _pad: [f32; 3],
+}
+
 /// One shape's baked field: `values` row-major over `width` x `height` square
-/// texels from `origin`, each holding a depth normalised by `depth` and a
-/// footpoint offset.
+/// texels from `origin`, each holding a depth normalised by `depth`, a
+/// footpoint offset and an index into `arcs`. `children` holds the 2x2
+/// blocks split texels point at: four ordinary texels at half the spacing.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct BakeGrid {
     pub width: u32,
@@ -93,6 +154,8 @@ pub(super) struct BakeGrid {
     pub texel: f64,
     pub depth: f64,
     pub values: Vec<BakeTexel>,
+    pub arcs: Vec<BakeArc>,
+    pub children: Vec<[BakeTexel; 4]>,
 }
 
 impl BakeGrid {
@@ -107,10 +170,9 @@ impl BakeGrid {
     }
 
     /// The boundary point texel `(i, j)` names, back in the grid's frame.
+    /// Meaningless for a split texel, which names a block instead.
     pub fn footpoint(&self, i: u32, j: u32) -> DVec2 {
-        let texel = self.value(i, j);
-        let offset = DVec2::new(texel.foot[0].to_f64(), texel.foot[1].to_f64());
-        self.texel_centre(i, j) + offset * self.texel
+        texel_footpoint(&self.value(i, j), self.texel_centre(i, j), self.texel)
     }
 }
 
@@ -177,6 +239,7 @@ pub(super) fn bake(pieces: &[Piece], elements: &[OutlineElement]) -> Option<Bake
         plan.width,
         plan.height,
         plan.depth,
+        true,
     ))
 }
 
@@ -209,7 +272,10 @@ fn resolution(depth: f64, span: DVec2, density: f64) -> (f64, u32, u32, bool) {
     (texel, width, height, texel > ideal * (1.0 + 1e-12))
 }
 
-/// One bake at a fixed resolution: mask, exact band, transform, store.
+/// One bake at a fixed resolution: mask, exact band, transform, split, store.
+/// `splitting` off leaves every texel flat — the comparison render's way of
+/// seeing the grid without local refinement.
+#[allow(clippy::too_many_arguments)]
 fn bake_at(
     pieces: &[Piece],
     elements: &[OutlineElement],
@@ -218,6 +284,7 @@ fn bake_at(
     width: u32,
     height: u32,
     depth: f64,
+    splitting: bool,
 ) -> BakeGrid {
     let (w, h) = (width as usize, height as usize);
     let count = w * h;
@@ -272,6 +339,7 @@ fn bake_at(
 
     let mut exact = vec![f64::NAN; count];
     let mut offset = vec![DVec2::splat(UNREACHED); count];
+    let mut element_of: Vec<Option<usize>> = vec![None; count];
     for j in 0..h {
         for i in 0..w {
             let idx = j * w + i;
@@ -279,13 +347,40 @@ fn bake_at(
                 continue;
             }
             let p = centre(i, j);
-            let foot = outline_closest(p, elements);
+            let (foot, element) = outline_closest_indexed(p, elements);
             offset[idx] = (foot - p) / texel;
+            element_of[idx] = Some(element);
             exact[idx] = p.distance(foot);
         }
     }
 
-    propagate(&mut offset, w, h);
+    propagate(&mut offset, &mut element_of, w, h);
+
+    // Refine beside the corners: a texel whose cell hides an arc its own
+    // centre does not name gets a block of children at half the spacing.
+    let mut blocks: Vec<[RawChild; 4]> = Vec::new();
+    let mut block_of: Vec<Option<usize>> = vec![None; count];
+    if splitting {
+        for j in 0..h {
+            for i in 0..w {
+                let idx = j * w + i;
+                if !needs[idx] {
+                    continue;
+                }
+                block_of[idx] =
+                    refine(centre(i, j), texel, 1, pieces, elements, depth, &mut blocks);
+            }
+        }
+    }
+
+    let used = element_of.iter().flatten().copied().chain(
+        blocks
+            .iter()
+            .flatten()
+            .filter(|child| child.block.is_none())
+            .map(|child| child.element),
+    );
+    let (arcs, slot) = arc_table(used, elements, pieces, origin, texel);
 
     let mut values = Vec::with_capacity(count);
     for idx in 0..count {
@@ -295,11 +390,21 @@ fn bake_at(
             exact[idx]
         };
         let signed = if mask[idx] { distance } else { -distance };
-        values.push(BakeTexel {
-            depth: f16::from_f64(signed / depth),
-            foot: [f16::from_f64(offset[idx].x), f16::from_f64(offset[idx].y)],
+        let depth_channel = f16::from_f64(signed / depth);
+        values.push(match block_of[idx] {
+            Some(block) => split_texel(depth_channel, block),
+            None => BakeTexel {
+                depth: depth_channel,
+                foot: [f16::from_f64(offset[idx].x), f16::from_f64(offset[idx].y)],
+                arc: element_of[idx].map_or(NO_ARC, |e| slot[e]),
+            },
         });
     }
+
+    let children = blocks
+        .iter()
+        .map(|block| block.map(|child| child.stored(&slot)))
+        .collect();
 
     BakeGrid {
         width,
@@ -308,58 +413,425 @@ fn bake_at(
         texel,
         depth,
         values,
+        arcs,
+        children,
     }
+}
+
+/// A texel that names a block instead of a boundary: depth as usual, the
+/// block's index where the offset would go, `SPLIT` in the arc channel.
+fn split_texel(depth: f16, block: usize) -> BakeTexel {
+    assert!(
+        block < BAKE_SPLIT_MAX_BLOCKS,
+        "{block} child blocks: a half float stops holding the pointer exactly"
+    );
+    BakeTexel {
+        depth,
+        foot: [f16::from_f64(block as f64), f16::ZERO],
+        arc: SPLIT,
+    }
+}
+
+/// One child before the arc table exists: its exact footpoint as an offset in
+/// its own texel units, the outline element that footpoint sits on, its
+/// normalised signed depth, and the block it splits into if it does.
+#[derive(Clone, Copy, Default)]
+struct RawChild {
+    offset: DVec2,
+    element: usize,
+    depth: f64,
+    block: Option<usize>,
+}
+
+impl RawChild {
+    /// The child as it is stored, once the arc table has slot numbers.
+    fn stored(&self, slot: &[f16]) -> BakeTexel {
+        let depth = f16::from_f64(self.depth);
+        match self.block {
+            Some(block) => split_texel(depth, block),
+            None => BakeTexel {
+                depth,
+                foot: [f16::from_f64(self.offset.x), f16::from_f64(self.offset.y)],
+                arc: slot[self.element],
+            },
+        }
+    }
+}
+
+/// Where child `k` of a block sits, as a fraction of the parent texel's
+/// size: row-major from the top-left, the order the read's quadrant test
+/// picks by.
+fn child_offset(k: usize) -> DVec2 {
+    DVec2::new((k % 2) as f64 - 0.5, 0.5 - (k / 2) as f64) * 0.5
+}
+
+/// The split test's samples over a cell of side `size` around `centre`,
+/// corners included, each with its nearest boundary point and element.
+fn cell_samples(
+    centre: DVec2,
+    size: f64,
+    elements: &[OutlineElement],
+) -> Vec<(DVec2, DVec2, usize)> {
+    let steps = BAKE_SPLIT_SAMPLES_PER_AXIS.max(2);
+    let fraction = |step: u32| step as f64 / (steps - 1) as f64 - 0.5;
+    let mut samples = Vec::with_capacity((steps * steps) as usize);
+    for row in 0..steps {
+        for column in 0..steps {
+            let p = centre + DVec2::new(fraction(column), fraction(row)) * size;
+            let (foot, element) = outline_closest_indexed(p, elements);
+            samples.push((p, foot, element));
+        }
+    }
+    samples
+}
+
+/// The value a texel naming `element` reports at `p`: the read's two
+/// branches, tangent line or circle, computed before the arc table exists.
+fn element_support(
+    element: &OutlineElement,
+    foot: DVec2,
+    centre: DVec2,
+    inside: bool,
+    pieces: &[Piece],
+    p: DVec2,
+) -> f64 {
+    if let OutlineElement::Arc {
+        centre: arc,
+        radius,
+        start,
+        end,
+    } = *element
+    {
+        let arc = DVec2::from(arc);
+        let signed = if coverage(arc, pieces) > 0.0 {
+            radius
+        } else {
+            -radius
+        };
+        return arc_value(arc, signed, start, end, p);
+    }
+    let offset = foot - centre;
+    if offset.length() < BAKE_FOOTPOINT_DIRECTION_MIN_TEXELS {
+        return p.distance(foot);
+    }
+    let inward = offset.normalize() * if inside { -1.0 } else { 1.0 };
+    (p - foot).dot(inward)
+}
+
+/// One texel's own value at `p`, given where its centre sits.
+fn own_support(
+    centre: DVec2,
+    foot: DVec2,
+    element: usize,
+    pieces: &[Piece],
+    elements: &[OutlineElement],
+    p: DVec2,
+) -> f64 {
+    let inside = coverage(centre, pieces) > 0.0;
+    element_support(&elements[element], foot, centre, inside, pieces, p)
+}
+
+/// What the read's descent into the block at `index` reports at `p`, with
+/// `centre` and `size` the splitting texel's own — the bake-side mirror of
+/// `resolved_texel` plus `texel_support`, on values not yet stored.
+fn block_support(
+    blocks: &[[RawChild; 4]],
+    index: usize,
+    centre: DVec2,
+    size: f64,
+    pieces: &[Piece],
+    elements: &[OutlineElement],
+    p: DVec2,
+) -> f64 {
+    let (mut index, mut centre, mut size) = (index, centre, size);
+    loop {
+        let k = 2 * usize::from(p.y < centre.y) + usize::from(p.x >= centre.x);
+        let child = blocks[index][k];
+        centre += child_offset(k) * size;
+        size *= 0.5;
+        match child.block {
+            Some(next) => index = next,
+            None => {
+                return element_support(
+                    &elements[child.element],
+                    centre + child.offset * size,
+                    centre,
+                    child.depth >= 0.0,
+                    pieces,
+                    p,
+                );
+            }
+        }
+    }
+}
+
+/// The block of four children under the texel at `centre`, or `None` where
+/// it stays whole. A texel splits when a rounded corner crosses its cell
+/// that its own centre does not name; only corners trigger it, since a
+/// straight edge gives the same tangent line from any footpoint on it.
+///
+/// A child replaces the texel's candidate rather than joining it, so a block
+/// is kept only where it reads no higher than the texel anywhere in the
+/// cell, and lower by `BAKE_SPLIT_MIN_GAIN_TEXELS` somewhere.
+fn refine(
+    centre: DVec2,
+    size: f64,
+    level: u32,
+    pieces: &[Piece],
+    elements: &[OutlineElement],
+    depth: f64,
+    blocks: &mut Vec<[RawChild; 4]>,
+) -> Option<usize> {
+    let (own_foot, own_element) = outline_closest_indexed(centre, elements);
+    let samples = cell_samples(centre, size, elements);
+    let hides_a_corner = samples.iter().any(|&(_, _, element)| {
+        element != own_element && matches!(elements[element], OutlineElement::Arc { .. })
+    });
+    if !hides_a_corner {
+        return None;
+    }
+
+    let index = blocks.len();
+    blocks.push(Default::default());
+    let child_size = size * 0.5;
+    let mut block = [RawChild::default(); 4];
+    for (k, child) in block.iter_mut().enumerate() {
+        let p = centre + child_offset(k) * size;
+        let (foot, element) = outline_closest_indexed(p, elements);
+        let distance = p.distance(foot);
+        let signed = if coverage(p, pieces) > 0.0 {
+            distance
+        } else {
+            -distance
+        };
+        *child = RawChild {
+            offset: (foot - p) / child_size,
+            element,
+            depth: signed / depth,
+            block: (level < BAKE_SPLIT_MAX_LEVELS)
+                .then(|| refine(p, child_size, level + 1, pieces, elements, depth, blocks))
+                .flatten(),
+        };
+    }
+    blocks[index] = block;
+
+    let mut gain = 0.0f64;
+    for &(p, _, _) in &samples {
+        let whole = own_support(centre, own_foot, own_element, pieces, elements, p);
+        let split = block_support(blocks, index, centre, size, pieces, elements, p);
+        if split > whole + BAKE_SPLIT_GAIN_TOLERANCE * size {
+            blocks.truncate(index);
+            return None;
+        }
+        gain = gain.max(whole - split);
+    }
+    if gain < BAKE_SPLIT_MIN_GAIN_TEXELS * size {
+        blocks.truncate(index);
+        return None;
+    }
+    Some(index)
+}
+
+/// The grid's arc table and the index each outline element stores in its
+/// texels: one grid-local record per rounded corner some texel or child
+/// points at; every other element gets `NO_ARC`. A recorded arc's centre
+/// sits inside the ink, which `radius - |p - centre|` relies on.
+fn arc_table(
+    used: impl Iterator<Item = usize>,
+    elements: &[OutlineElement],
+    pieces: &[Piece],
+    origin: DVec2,
+    texel: f64,
+) -> (Vec<BakeArc>, Vec<f16>) {
+    let mut arcs = Vec::new();
+    let mut slot = vec![NO_ARC; elements.len()];
+    for element in used {
+        if slot[element] != NO_ARC {
+            continue;
+        }
+        let OutlineElement::Arc {
+            centre,
+            radius,
+            start,
+            end,
+        } = elements[element]
+        else {
+            continue;
+        };
+        let centre = DVec2::from(centre);
+        let signed = if coverage(centre, pieces) > 0.0 {
+            radius
+        } else {
+            -radius
+        };
+        assert!(
+            signed > 0.0,
+            "concave arc at {centre} radius {radius}: the bake only handles \
+             corners whose centre sits inside the ink"
+        );
+        let local = (centre - origin) / texel;
+        slot[element] = f16::from_f64(arcs.len() as f64);
+        arcs.push(BakeArc {
+            centre: [local.x as f32, local.y as f32],
+            radius: (signed / texel) as f32,
+            start: start as f32,
+            end: end as f32,
+            _pad: [0.0; 3],
+        });
+    }
+    (arcs, slot)
 }
 
 /// The read: a bake back into a signed distance at `p`, positive inside, in
 /// the grid's own units. The shape shader mirrors this exactly.
 ///
-/// A stored offset meets the boundary at a right angle, so each of the four
-/// texels around `p` names a wall: its footpoint, with the offset as normal.
-/// A candidate's value is `p`'s signed perpendicular distance to that wall
-/// (the texel's depth sign says which way is inward), and the four combine
-/// by minimum. A straight wall gives four copies of one line, a crease the
-/// min of two: both exact at any density. A rounded corner gives tangent
-/// lines, which overstate depth by a second-order amount.
+/// Each of the four texels around `p` names a piece of boundary the whole
+/// shape lies on one side of, so `p`'s signed distance to it is at or above
+/// the true depth, and the minimum of the four is the answer:
+///
+/// - A straight edge (`arc == NO_ARC`): the offset meets the boundary at a
+///   right angle, so the texel names a tangent line — footpoint, offset as
+///   normal, depth sign saying which way is inward. A flat wall gives four
+///   copies of one line, a crease the min of two: exact at any density.
+/// - A rounded corner (`arc` indexing the table): within the arc's span the
+///   value is `r - |p - c|`, the distance to the circle; outside it, the
+///   distance to the tangent line at the nearer endpoint, which is the
+///   adjoining straight edge.
+/// - A split texel (`arc == SPLIT`): descend first. Compare `p` to the
+///   texel's centre, take the child of its block in that quadrant, halve the
+///   centre step and size, repeat until the child names a boundary. The bake
+///   splits no deeper than `BAKE_SPLIT_MAX_LEVELS`, which bounds the loop.
 ///
 /// A texel whose offset is too short to normalise sits on the boundary
-/// itself and falls back to plain distance, unsigned; any directional
+/// itself and falls back to plain distance, unsigned; any supporting
 /// candidate outranks it, since mixing the two bends a wall near the rim.
 pub(super) fn candidate_distance(grid: &BakeGrid, p: DVec2) -> f64 {
-    let local = (p - grid.origin) / grid.texel - DVec2::splat(0.5);
-    let last = |n: u32| (n - 1) as i64;
-    let pick = |v: f64, n: u32| -> (u32, u32) {
-        let low = (v.floor() as i64).clamp(0, last(n));
-        (low as u32, (low + 1).clamp(0, last(n)) as u32)
-    };
-    let (i0, i1) = pick(local.x, grid.width);
-    let (j0, j1) = pick(local.y, grid.height);
-
-    let mut perpendicular = f64::INFINITY;
+    let (i0, i1, j0, j1) = surrounding_texels(grid, p);
+    let mut supported = f64::INFINITY;
     let mut fallback = f64::INFINITY;
     for (i, j) in [(i0, j0), (i1, j0), (i0, j1), (i1, j1)] {
-        let texel = grid.value(i, j);
-        let offset = DVec2::new(texel.foot[0].to_f64(), texel.foot[1].to_f64());
-        let centre = grid.texel_centre(i, j);
-        let foot = centre + offset * grid.texel;
-        let inward_sign = if texel.depth.to_f64() < 0.0 {
-            1.0
-        } else {
-            -1.0
-        };
-
-        if offset.length() >= BAKE_FOOTPOINT_DIRECTION_MIN_TEXELS {
-            let inward = offset.normalize() * inward_sign;
-            perpendicular = perpendicular.min((p - foot).dot(inward));
-        } else {
-            fallback = fallback.min(p.distance(foot));
+        let (texel, centre, size) = resolved_texel(grid, i, j, p);
+        match texel_support(grid, &texel, centre, size, p) {
+            Some(value) => supported = supported.min(value),
+            None => fallback = fallback.min(p.distance(texel_footpoint(&texel, centre, size))),
         }
     }
-    if perpendicular.is_finite() {
-        perpendicular
+    if supported.is_finite() {
+        supported
     } else {
         fallback
     }
+}
+
+/// The texel a read of `p` at grid texel `(i, j)` ends up measuring against,
+/// with that texel's own centre and size: `(i, j)` itself unless it is split,
+/// in which case the descent picks one child per level by quadrant.
+pub(super) fn resolved_texel(grid: &BakeGrid, i: u32, j: u32, p: DVec2) -> (BakeTexel, DVec2, f64) {
+    let mut texel = grid.value(i, j);
+    let mut centre = grid.texel_centre(i, j);
+    let mut size = grid.texel;
+    for _ in 0..BAKE_SPLIT_MAX_LEVELS {
+        let Some(block) = texel.split_block() else {
+            break;
+        };
+        let k = 2 * usize::from(p.y < centre.y) + usize::from(p.x >= centre.x);
+        centre += child_offset(k) * size;
+        size *= 0.5;
+        texel = grid.children[block][k];
+    }
+    (texel, centre, size)
+}
+
+/// The boundary point a texel names, given the centre and size it was stored
+/// against.
+pub(super) fn texel_footpoint(texel: &BakeTexel, centre: DVec2, size: f64) -> DVec2 {
+    centre + DVec2::new(texel.foot[0].to_f64(), texel.foot[1].to_f64()) * size
+}
+
+/// The four texel indices a read of `p` draws on, as `(i0, i1, j0, j1)`.
+pub(super) fn surrounding_texels(grid: &BakeGrid, p: DVec2) -> (u32, u32, u32, u32) {
+    let local = (p - grid.origin) / grid.texel - DVec2::splat(0.5);
+    let pick = |v: f64, n: u32| -> (u32, u32) {
+        let last = (n - 1) as i64;
+        let low = (v.floor() as i64).clamp(0, last);
+        (low as u32, (low + 1).clamp(0, last) as u32)
+    };
+    let (i0, i1) = pick(local.x, grid.width);
+    let (j0, j1) = pick(local.y, grid.height);
+    (i0, i1, j0, j1)
+}
+
+/// One candidate texel's value at `p`: the signed distance to the boundary
+/// that texel names. `None` for a texel whose offset names no direction —
+/// the caller's fallback.
+pub(super) fn candidate_support(grid: &BakeGrid, i: u32, j: u32, p: DVec2) -> Option<f64> {
+    let (texel, centre, size) = resolved_texel(grid, i, j, p);
+    texel_support(grid, &texel, centre, size, p)
+}
+
+/// One resolved texel's value at `p`, measured at the `centre` and `size` it
+/// was stored against.
+fn texel_support(
+    grid: &BakeGrid,
+    texel: &BakeTexel,
+    centre: DVec2,
+    size: f64,
+    p: DVec2,
+) -> Option<f64> {
+    let offset = DVec2::new(texel.foot[0].to_f64(), texel.foot[1].to_f64());
+    if offset.length() < BAKE_FOOTPOINT_DIRECTION_MIN_TEXELS {
+        return None;
+    }
+    let arc = texel.arc.to_f64();
+    if arc >= 0.0 {
+        return Some(arc_support(grid, &grid.arcs[arc as usize], p));
+    }
+    let foot = centre + offset * size;
+    let inward_sign = if texel.depth.to_f64() < 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
+    Some((p - foot).dot(offset.normalize() * inward_sign))
+}
+
+/// `p`'s signed distance to one rounded corner: to the circle within the
+/// arc's span, to the tangent line at the nearer endpoint outside it.
+fn arc_support(grid: &BakeGrid, arc: &BakeArc, p: DVec2) -> f64 {
+    let centre = grid.origin + DVec2::new(arc.centre[0] as f64, arc.centre[1] as f64) * grid.texel;
+    arc_value(
+        centre,
+        arc.radius as f64 * grid.texel,
+        arc.start as f64,
+        arc.end as f64,
+        p,
+    )
+}
+
+/// The arc branch itself, in plain geometry: one corner's circle of `radius`
+/// about `centre` sweeping `[start, end]`, valued at `p`.
+fn arc_value(centre: DVec2, radius: f64, start: f64, end: f64, p: DVec2) -> f64 {
+    let from_centre = p - centre;
+
+    let angle = from_centre.y.atan2(from_centre.x);
+    let dir = if (angle - start).rem_euclid(TAU) <= end - start {
+        if from_centre.length_squared() > 0.0 {
+            from_centre.normalize()
+        } else {
+            DVec2::new(start.cos(), start.sin())
+        }
+    } else {
+        let (a, b) = (
+            DVec2::new(start.cos(), start.sin()),
+            DVec2::new(end.cos(), end.sin()),
+        );
+        if from_centre.dot(a) >= from_centre.dot(b) {
+            a
+        } else {
+            b
+        }
+    };
+    radius - from_centre.dot(dir)
 }
 
 /// The verifier: probes the read against the analytic distance, and finds
@@ -403,6 +875,7 @@ mod verify {
                 plan.width,
                 plan.height,
                 plan.depth,
+                true,
             );
             let error = probe_error(&grid, pieces, elements);
             attempts += 1;
@@ -467,27 +940,35 @@ mod verify {
 /// Two-pass vector distance transform (forward then backward, eight
 /// neighbours between them): every texel takes the shortest footpoint offset
 /// any neighbour can hand it, so the seeds' sub-texel footpoints reach the
-/// whole grid. Offsets are in texel units.
-fn propagate(offset: &mut [DVec2], w: usize, h: usize) {
-    fn relax(offset: &mut [DVec2], idx: usize, from: usize, step: DVec2) {
+/// whole grid. Offsets are in texel units, and the outline element a
+/// footpoint came from travels with it.
+fn propagate(offset: &mut [DVec2], element: &mut [Option<usize>], w: usize, h: usize) {
+    fn relax(
+        offset: &mut [DVec2],
+        element: &mut [Option<usize>],
+        idx: usize,
+        from: usize,
+        step: DVec2,
+    ) {
         let candidate = offset[from] + step;
         if candidate.length_squared() < offset[idx].length_squared() {
             offset[idx] = candidate;
+            element[idx] = element[from];
         }
     }
     for j in 0..h {
         for i in 0..w {
             let idx = j * w + i;
             if i > 0 {
-                relax(offset, idx, idx - 1, DVec2::new(-1.0, 0.0));
+                relax(offset, element, idx, idx - 1, DVec2::new(-1.0, 0.0));
             }
             if j > 0 {
-                relax(offset, idx, idx - w, DVec2::new(0.0, -1.0));
+                relax(offset, element, idx, idx - w, DVec2::new(0.0, -1.0));
                 if i > 0 {
-                    relax(offset, idx, idx - w - 1, DVec2::new(-1.0, -1.0));
+                    relax(offset, element, idx, idx - w - 1, DVec2::new(-1.0, -1.0));
                 }
                 if i + 1 < w {
-                    relax(offset, idx, idx - w + 1, DVec2::new(1.0, -1.0));
+                    relax(offset, element, idx, idx - w + 1, DVec2::new(1.0, -1.0));
                 }
             }
         }
@@ -496,15 +977,15 @@ fn propagate(offset: &mut [DVec2], w: usize, h: usize) {
         for i in (0..w).rev() {
             let idx = j * w + i;
             if i + 1 < w {
-                relax(offset, idx, idx + 1, DVec2::new(1.0, 0.0));
+                relax(offset, element, idx, idx + 1, DVec2::new(1.0, 0.0));
             }
             if j + 1 < h {
-                relax(offset, idx, idx + w, DVec2::new(0.0, 1.0));
+                relax(offset, element, idx, idx + w, DVec2::new(0.0, 1.0));
                 if i + 1 < w {
-                    relax(offset, idx, idx + w + 1, DVec2::new(1.0, 1.0));
+                    relax(offset, element, idx, idx + w + 1, DVec2::new(1.0, 1.0));
                 }
                 if i > 0 {
-                    relax(offset, idx, idx + w - 1, DVec2::new(-1.0, 1.0));
+                    relax(offset, element, idx, idx + w - 1, DVec2::new(-1.0, 1.0));
                 }
             }
         }
@@ -687,17 +1168,24 @@ fn element_closest(p: DVec2, element: &OutlineElement) -> DVec2 {
 
 /// The point of the assembled outline nearest `p` — the nearest element's.
 pub(super) fn outline_closest(p: DVec2, elements: &[OutlineElement]) -> DVec2 {
+    outline_closest_indexed(p, elements).0
+}
+
+/// The nearest outline point to `p` and the index of the element it sits on.
+pub(super) fn outline_closest_indexed(p: DVec2, elements: &[OutlineElement]) -> (DVec2, usize) {
     let mut best = DVec2::ZERO;
+    let mut best_index = 0;
     let mut best_sq = f64::INFINITY;
-    for element in elements {
+    for (index, element) in elements.iter().enumerate() {
         let candidate = element_closest(p, element);
         let sq = p.distance_squared(candidate);
         if sq < best_sq {
             best_sq = sq;
             best = candidate;
+            best_index = index;
         }
     }
-    best
+    (best, best_index)
 }
 
 /// Unsigned distance from `p` to the assembled outline. 0 on the outline
@@ -723,6 +1211,13 @@ mod tests {
         bake(&pieces, &elements).expect("a hull with ink and depth bakes")
     }
 
+    /// Brush radii the bake tests sweep over, hairline to heavy. The heavy
+    /// end is where corners round into arcs several texels across.
+    const SWEEP_BRUSHES: [f64; 5] = [0.5, 2.0, 6.0, 12.0, 20.0];
+
+    /// How many of `SWEEP_BRUSHES`, from the heavy end, count as heavy.
+    const HEAVY_BRUSHES: usize = 2;
+
     /// Every hull the bake tests sweep: both ring families, brushes from
     /// hairline to heavy (wide corner arcs strain the read), both fits.
     fn sweep_hulls() -> Vec<Hull> {
@@ -730,7 +1225,7 @@ mod tests {
         rings.extend(fits_rings().into_iter().map(|(_, ring)| ring));
         let mut hulls = Vec::new();
         for ring in rings {
-            for &brush in &[0.5, 2.0, 6.0, 12.0, 20.0] {
+            for &brush in &SWEEP_BRUSHES {
                 for fit in [HullFit::Adjusting, HullFit::Consistent] {
                     hulls.push(Hull {
                         fit,
@@ -800,10 +1295,7 @@ mod tests {
             let (pieces, elements) = resolve(&hull);
             let grid = bake(&pieces, &elements).expect("bakes");
 
-            // f16 keeps 11 mantissa bits, so a stored offset is that fraction
-            // off; a candidate's lever arm reaches a few texels, which is the
-            // whole slack a flat wall gets.
-            let exact = 32.0 * 2f64.powi(-11) * grid.texel;
+            let exact = half_float_slack(&grid);
             assert!(
                 exact < 0.05 * BAKE_CANDIDATE_ERROR_BOUND_TEXELS * grid.texel,
                 "exactness has to be far tighter than the general bound"
@@ -839,6 +1331,594 @@ mod tests {
         }
     }
 
+    /// What a stored footpoint's rounding costs the read: f16 keeps 11
+    /// mantissa bits, so a stored offset is that fraction off, and a
+    /// candidate's lever arm reaches a few texels.
+    fn half_float_slack(grid: &BakeGrid) -> f64 {
+        32.0 * 2f64.powi(-11) * grid.texel
+    }
+
+    /// Every texel a read can end up on, with the centre and size it was
+    /// stored against: the grid's own texels, and the children under every
+    /// split one.
+    fn leaves(grid: &BakeGrid) -> Vec<(BakeTexel, DVec2, f64)> {
+        let mut stack: Vec<(BakeTexel, DVec2, f64)> = (0..grid.height)
+            .flat_map(|j| (0..grid.width).map(move |i| (i, j)))
+            .map(|(i, j)| (grid.value(i, j), grid.texel_centre(i, j), grid.texel))
+            .collect();
+        let mut out = Vec::new();
+        while let Some((texel, centre, size)) = stack.pop() {
+            match texel.split_block() {
+                Some(block) => {
+                    for (k, child) in grid.children[block].iter().enumerate() {
+                        stack.push((*child, centre + child_offset(k) * size, size * 0.5));
+                    }
+                }
+                None => out.push((texel, centre, size)),
+            }
+        }
+        out
+    }
+
+    /// Sub-texel grid offsets each axis is swept over when the phase must not
+    /// matter.
+    const GRID_PHASE_STEPS: u32 = 4;
+
+    /// How far apart two corners of one bake may read, as a fraction of the
+    /// tolerance: refinement is what stops the grid's phase deciding which
+    /// corners come out right.
+    const CORNER_SPREAD_FRACTION: f64 = 0.5;
+
+    /// Child blocks one rounded corner may account for.
+    const SPLIT_BLOCKS_PER_CORNER: usize = 12;
+
+    /// How far from a rounded corner a split texel may sit, in texels — an
+    /// arc's own zone is as wide as the arc, so this scales with the brush.
+    const SPLIT_CORNER_REACH_TEXELS: f64 = 6.0;
+
+    /// The sweep at its heavy brushes only.
+    fn heavy_brush_hulls() -> Vec<Hull> {
+        let heavy = &SWEEP_BRUSHES[SWEEP_BRUSHES.len() - HEAVY_BRUSHES..];
+        sweep_hulls()
+            .into_iter()
+            .filter(|hull| heavy.contains(&hull.brush))
+            .collect()
+    }
+
+    /// The arc index every texel reading `p` agrees on, when they agree and
+    /// `p`'s own nearest boundary point is on a rounded corner too — the
+    /// points where the corner, not a neighbouring edge, is the whole story.
+    fn arc_all_round(grid: &BakeGrid, p: DVec2, elements: &[OutlineElement]) -> Option<usize> {
+        let (i0, i1, j0, j1) = surrounding_texels(grid, p);
+        let mut agreed: Option<usize> = None;
+        for (i, j) in [(i0, j0), (i1, j0), (i0, j1), (i1, j1)] {
+            let stored = resolved_texel(grid, i, j, p).0.arc.to_f64();
+            if stored < 0.0 || *agreed.get_or_insert(stored as usize) != stored as usize {
+                return None;
+            }
+        }
+        let (_, element) = outline_closest_indexed(p, elements);
+        matches!(elements[element], OutlineElement::Arc { .. }).then_some(agreed?)
+    }
+
+    /// One arc record's centre and radius back in the grid's own frame.
+    fn arc_in_world(grid: &BakeGrid, arc: &BakeArc) -> (DVec2, f64) {
+        (
+            grid.origin + DVec2::new(arc.centre[0] as f64, arc.centre[1] as f64) * grid.texel,
+            arc.radius as f64 * grid.texel,
+        )
+    }
+
+    /// Rounded corners are where a tangent-line read bends away from the
+    /// truth. With the corner's own circle in the table the read lands on the
+    /// analytic distance, on the lattice and along every corner's bisector.
+    #[test]
+    fn a_rounded_corner_reads_its_circle_not_a_tangent_line() {
+        let mut checked = 0;
+        for hull in heavy_brush_hulls() {
+            let (pieces, elements) = resolve(&hull);
+            let Some(grid) = bake(&pieces, &elements) else {
+                continue;
+            };
+            // The table is f32 and the arc branch reads no half float at
+            // all, so the corner is far tighter than a footpoint wall.
+            let slack = half_float_slack(&grid);
+
+            let mut probes = probe_points(&grid);
+            for arc in &grid.arcs {
+                let (centre, radius) = arc_in_world(&grid, arc);
+                let bisector = 0.5 * (arc.start as f64 + arc.end as f64);
+                let dir = DVec2::new(bisector.cos(), bisector.sin());
+                let steps = 200;
+                probes.extend(
+                    (0..=steps)
+                        .map(|step| centre + dir * radius * 1.3 * (step as f64 / steps as f64)),
+                );
+            }
+
+            for p in probes {
+                if arc_all_round(&grid, p, &elements).is_none() {
+                    continue;
+                }
+                checked += 1;
+                let want = analytic_distance(p, &pieces, &elements);
+                let got = candidate_distance(&grid, p);
+                assert!(
+                    (got - want).abs() <= slack,
+                    "corner point {p}: {got} vs {want}, slack {slack}, ring {:?}",
+                    hull.ring
+                );
+            }
+        }
+        assert!(checked > 100, "the sweep has to reach corner points");
+    }
+
+    /// What makes the minimum safe: no single candidate reads shallower than
+    /// the truth — to half-float slack for a texel holding its own footpoint,
+    /// to the read's general bound for one the transform handed a footpoint.
+    #[test]
+    fn no_candidate_reads_shallower_than_the_true_depth() {
+        let mut own_footpoint = 0;
+        for hull in sweep_hulls() {
+            let (pieces, elements) = resolve(&hull);
+            let Some(grid) = bake(&pieces, &elements) else {
+                continue;
+            };
+            let tight = half_float_slack(&grid);
+            let loose = BAKE_CANDIDATE_ERROR_BOUND_TEXELS * grid.texel;
+            for p in probe_points(&grid) {
+                let want = analytic_distance(p, &pieces, &elements);
+                if want <= 0.0 {
+                    continue;
+                }
+                let (i0, i1, j0, j1) = surrounding_texels(&grid, p);
+                for (i, j) in [(i0, j0), (i1, j0), (i0, j1), (i1, j1)] {
+                    let Some(got) = candidate_support(&grid, i, j, p) else {
+                        continue;
+                    };
+                    // A split texel answers through one of its children, so
+                    // the footpoint to judge is the one the read landed on.
+                    let (texel, centre, size) = resolved_texel(&grid, i, j, p);
+                    let foot = texel_footpoint(&texel, centre, size);
+                    let nearest = outline_closest(centre, &elements);
+                    let slack = if foot.distance(nearest) <= tight {
+                        own_footpoint += 1;
+                        tight
+                    } else {
+                        loose
+                    };
+                    assert!(
+                        got >= want - slack,
+                        "candidate ({i},{j}) reads {got} under the true {want} at {p}, \
+                         slack {slack}, ring {:?}",
+                        hull.ring
+                    );
+                }
+            }
+        }
+        assert!(
+            own_footpoint > 1000,
+            "the sweep has to reach texels holding their own footpoint"
+        );
+    }
+
+    /// Worst gap between the read and the truth along one corner's inward
+    /// bisector, as a fraction of the tolerance.
+    fn corner_error(
+        grid: &BakeGrid,
+        pieces: &[Piece],
+        elements: &[OutlineElement],
+        corner: DVec2,
+        inward: DVec2,
+        reach: f64,
+    ) -> f64 {
+        let steps = 200;
+        let tolerance = grid.depth * BAKE_ERROR_TOLERANCE_DEPTH_FRACTION;
+        (1..=steps)
+            .map(|step| corner + inward * reach * (step as f64 / steps as f64))
+            .filter_map(|p| {
+                let want = analytic_distance(p, pieces, elements);
+                (want > 0.0).then(|| (candidate_distance(grid, p) - want).abs())
+            })
+            .fold(0.0, f64::max)
+            / tolerance
+    }
+
+    /// Without refinement, where the grid falls decides which corners a texel
+    /// centre lands in. With it, the same hexagon across a lattice of
+    /// sub-texel grid phases reads every corner inside the tolerance, alike.
+    #[test]
+    fn the_grids_phase_stops_deciding_which_corners_come_out_right() {
+        let (_, ring) = fits_rings()
+            .into_iter()
+            .find(|(name, _)| *name == "hexagon")
+            .expect("the fits family has a hexagon");
+        let brush = SWEEP_BRUSHES[SWEEP_BRUSHES.len() - 1];
+        let hull = hull_with(ring.clone(), brush);
+        let (pieces, elements) = resolve(&hull);
+        let base = bake(&pieces, &elements).expect("the hexagon bakes");
+        let centroid: DVec2 = ring
+            .iter()
+            .fold(DVec2::ZERO, |acc, &[x, y]| acc + DVec2::new(x, y))
+            / ring.len() as f64;
+
+        for row in 0..GRID_PHASE_STEPS {
+            for column in 0..GRID_PHASE_STEPS {
+                let phase =
+                    DVec2::new(column as f64, row as f64) * base.texel / GRID_PHASE_STEPS as f64;
+                // One more texel each way, so the shifted grid still covers
+                // everything the unshifted one did.
+                let grid = bake_at(
+                    &pieces,
+                    &elements,
+                    base.origin - phase,
+                    base.texel,
+                    base.width + 1,
+                    base.height + 1,
+                    base.depth,
+                    true,
+                );
+                let errors: Vec<f64> = ring
+                    .iter()
+                    .map(|&[x, y]| {
+                        let corner = DVec2::new(x, y);
+                        let inward = (centroid - corner).normalize();
+                        corner_error(&grid, &pieces, &elements, corner, inward, 2.0 * brush)
+                    })
+                    .collect();
+                let worst = errors.iter().copied().fold(0.0, f64::max);
+                let best = errors.iter().copied().fold(f64::INFINITY, f64::min);
+                assert!(
+                    worst <= 1.0,
+                    "phase {phase}: a corner reads {worst} of the tolerance out"
+                );
+                assert!(
+                    worst - best <= CORNER_SPREAD_FRACTION,
+                    "phase {phase}: corners disagree by {} of the tolerance",
+                    worst - best
+                );
+            }
+        }
+    }
+
+    /// The sharpest corner in the sweep is the one a texel centre is least
+    /// likely to land inside. Refinement puts it in the table, and the read
+    /// along its bisector follows the corner's own circle.
+    #[test]
+    fn the_sharpest_corner_reaches_the_table_at_every_brush() {
+        let (_, ring) = fits_rings()
+            .into_iter()
+            .find(|(name, _)| *name == "mixed")
+            .expect("the fits family has the mixed kite");
+        // The kite's apex sits at its first vertex, on the axis of symmetry.
+        let apex = DVec2::new(ring[0][0], ring[0][1]);
+        for &brush in &SWEEP_BRUSHES {
+            let hull = hull_with(ring.clone(), brush);
+            let (pieces, elements) = resolve(&hull);
+            let Some(grid) = bake(&pieces, &elements) else {
+                continue;
+            };
+            let named = grid.arcs.iter().any(|arc| {
+                let (centre, _) = arc_in_world(&grid, arc);
+                centre.distance(apex) <= 1.5 * brush
+            });
+            assert!(named, "brush {brush}: the apex corner is not in the table");
+            let error = corner_error(
+                &grid,
+                &pieces,
+                &elements,
+                apex,
+                DVec2::new(0.0, 1.0),
+                3.0 * brush,
+            );
+            assert!(
+                error <= 1.0,
+                "brush {brush}: the apex bisector reads {error} of the tolerance out"
+            );
+        }
+    }
+
+    /// Only a rounded corner makes children. An outline that is straight all
+    /// the way round refines nowhere.
+    #[test]
+    fn a_shape_with_no_rounded_corners_has_no_children() {
+        let points: Vec<DVec2> = square_ring(40.0).into_iter().map(DVec2::from).collect();
+        let pieces = vec![Piece::Poly {
+            pts: points.clone(),
+            radii: vec![0.0; points.len()],
+        }];
+        let elements: Vec<OutlineElement> = (0..points.len())
+            .map(|i| OutlineElement::Seg {
+                a: points[i].to_array(),
+                b: points[(i + 1) % points.len()].to_array(),
+            })
+            .collect();
+
+        let grid = bake(&pieces, &elements).expect("a bare square bakes");
+        assert!(grid.arcs.is_empty(), "nothing on this outline curves");
+        assert!(grid.children.is_empty(), "and so nothing splits");
+    }
+
+    /// Refinement stays where the corners are: every split texel sits within
+    /// a corner's own reach, and the blocks stay proportional to the corner
+    /// count rather than to the grid's size.
+    #[test]
+    fn children_cluster_at_the_corners_and_stay_few() {
+        for hull in sweep_hulls() {
+            let (pieces, elements) = resolve(&hull);
+            let Some(grid) = bake(&pieces, &elements) else {
+                continue;
+            };
+            let corners: Vec<&OutlineElement> = elements
+                .iter()
+                .filter(|element| matches!(element, OutlineElement::Arc { .. }))
+                .collect();
+            assert!(
+                grid.children.len() <= corners.len() * SPLIT_BLOCKS_PER_CORNER,
+                "{} blocks for {} corners, ring {:?}",
+                grid.children.len(),
+                corners.len(),
+                hull.ring
+            );
+            for j in 0..grid.height {
+                for i in 0..grid.width {
+                    if grid.value(i, j).split_block().is_none() {
+                        continue;
+                    }
+                    let centre = grid.texel_centre(i, j);
+                    let reach = corners
+                        .iter()
+                        .map(|corner| element_closest(centre, corner).distance(centre))
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(
+                        reach <= SPLIT_CORNER_REACH_TEXELS * grid.texel,
+                        "split texel ({i},{j}) sits {} texels from any corner, ring {:?}",
+                        reach / grid.texel,
+                        hull.ring
+                    );
+                }
+            }
+        }
+    }
+
+    /// The descent is a loop, not a search: every block hangs off exactly one
+    /// texel, and none of them sits deeper than the cap the read unrolls to.
+    #[test]
+    fn no_block_sits_deeper_than_the_level_cap() {
+        for hull in sweep_hulls() {
+            let Some(grid) = bake_from(&hull) else {
+                continue;
+            };
+            let mut reached = vec![false; grid.children.len()];
+            let mut stack: Vec<(BakeTexel, u32)> = (0..grid.height)
+                .flat_map(|j| (0..grid.width).map(move |i| (i, j)))
+                .map(|(i, j)| (grid.value(i, j), 0))
+                .collect();
+            while let Some((texel, level)) = stack.pop() {
+                let Some(block) = texel.split_block() else {
+                    continue;
+                };
+                assert!(
+                    level < BAKE_SPLIT_MAX_LEVELS,
+                    "a block sits at level {}, past the cap",
+                    level + 1
+                );
+                assert!(!reached[block], "block {block} hangs off two texels");
+                reached[block] = true;
+                for child in grid.children[block] {
+                    stack.push((child, level + 1));
+                }
+            }
+            assert!(
+                reached.iter().all(|&seen| seen),
+                "a block nothing points at, ring {:?}",
+                hull.ring
+            );
+        }
+    }
+
+    /// `SPLIT` is apart from `NO_ARC` and every table index, and a shift that
+    /// re-expresses footpoints leaves a split texel exactly as it was.
+    #[test]
+    fn a_split_pointer_is_its_own_sentinel_and_a_shift_leaves_it_alone() {
+        assert_ne!(SPLIT, NO_ARC, "the two sentinels have to be told apart");
+        assert!(
+            SPLIT.to_f64() < 0.0 && NO_ARC.to_f64() < 0.0,
+            "no table index can read as either sentinel"
+        );
+
+        let mut split_texels = 0;
+        for hull in heavy_brush_hulls() {
+            let Some(grid) = bake_from(&hull) else {
+                continue;
+            };
+            for j in 0..grid.height {
+                for i in 0..grid.width {
+                    let texel = grid.value(i, j);
+                    let Some(block) = texel.split_block() else {
+                        continue;
+                    };
+                    split_texels += 1;
+                    assert!(block < grid.children.len(), "the pointer names a block");
+                    assert_eq!(texel.foot[1], f16::ZERO, "the spare channel stays zero");
+                    for shift in [DVec2::new(1.0, 0.0), DVec2::new(-1.0, 1.0)] {
+                        assert_eq!(
+                            texel.shifted(shift),
+                            texel,
+                            "a shift rewrote the pointer at ({i},{j})"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(split_texels > 0, "the sweep has to reach split texels");
+    }
+
+    /// Past an arc's span the corner stops supporting and the straight edge
+    /// it runs into takes over: the candidate reads that edge's own line.
+    #[test]
+    fn beyond_an_arcs_span_a_candidate_reads_the_adjoining_edge() {
+        let heavy = SWEEP_BRUSHES[SWEEP_BRUSHES.len() - 1];
+        let mut checked = 0;
+        for (name, ring) in fits_rings() {
+            let hull = hull_with(ring, heavy);
+            let (pieces, elements) = resolve(&hull);
+            let grid = bake(&pieces, &elements).expect("bakes");
+            let slack = half_float_slack(&grid);
+            let deepest = deepest_texel_centre(&grid);
+
+            for (index, arc) in grid.arcs.iter().enumerate() {
+                let Some((i, j)) = texel_naming(&grid, index) else {
+                    continue;
+                };
+                let (centre, radius) = arc_in_world(&grid, arc);
+                for endpoint in [arc.start as f64, arc.end as f64] {
+                    let dir = DVec2::new(endpoint.cos(), endpoint.sin());
+                    let corner = centre + dir * radius;
+                    let Some((a, inward)) = edge_at(&elements, corner, deepest, grid.texel) else {
+                        continue;
+                    };
+                    // Just outside the span on that side, so the nearer
+                    // endpoint is the one the edge meets.
+                    let past = if endpoint == arc.start as f64 {
+                        endpoint - 0.2
+                    } else {
+                        endpoint + 0.2
+                    };
+                    let away = DVec2::new(past.cos(), past.sin());
+                    for reach in [0.2, 0.6, 0.95] {
+                        let p = centre + away * radius * reach;
+                        let want = (p - a).dot(inward);
+                        let got = candidate_support(&grid, i, j, p).expect("an arc texel supports");
+                        assert!(
+                            (got - want).abs() <= slack,
+                            "{name}: past the span at {p} the candidate reads {got}, \
+                             the adjoining edge {want}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            checked > 0,
+            "the sweep has to reach arcs with straight neighbours"
+        );
+    }
+
+    /// The straight element touching `corner`, as a point on its line and the
+    /// unit normal pointing at `deepest` — the ink's side.
+    fn edge_at(
+        elements: &[OutlineElement],
+        corner: DVec2,
+        deepest: DVec2,
+        texel: f64,
+    ) -> Option<(DVec2, DVec2)> {
+        for element in elements {
+            let OutlineElement::Seg { a, b } = *element else {
+                continue;
+            };
+            if element_closest(corner, element).distance(corner) > 1e-6 * texel {
+                continue;
+            }
+            let (a, b) = (DVec2::from(a), DVec2::from(b));
+            let along = (b - a).normalize();
+            let normal = DVec2::new(-along.y, along.x);
+            let inward = if (deepest - a).dot(normal) < 0.0 {
+                -normal
+            } else {
+                normal
+            };
+            return Some((a, inward));
+        }
+        None
+    }
+
+    /// Centre of the grid's deepest texel — a point safely inside the ink.
+    fn deepest_texel_centre(grid: &BakeGrid) -> DVec2 {
+        let mut best = grid.texel_centre(0, 0);
+        let mut deepest = f64::NEG_INFINITY;
+        for j in 0..grid.height {
+            for i in 0..grid.width {
+                let depth = grid.value(i, j).depth.to_f64();
+                if depth > deepest {
+                    deepest = depth;
+                    best = grid.texel_centre(i, j);
+                }
+            }
+        }
+        best
+    }
+
+    /// Any texel storing arc index `index`.
+    fn texel_naming(grid: &BakeGrid, index: usize) -> Option<(u32, u32)> {
+        (0..grid.height)
+            .flat_map(|j| (0..grid.width).map(move |i| (i, j)))
+            .find(|&(i, j)| grid.value(i, j).arc.to_f64() == index as f64)
+    }
+
+    /// A stored index names the corner the texel's own footpoint sits on, and
+    /// nothing else names a corner at all.
+    #[test]
+    fn an_arc_index_names_the_corner_the_footpoint_sits_on() {
+        for hull in heavy_brush_hulls() {
+            let (_, elements) = resolve(&hull);
+            let Some(grid) = bake_from(&hull) else {
+                continue;
+            };
+            let mut on_arcs = 0;
+            // Children carry indices of their own, so the walk covers every
+            // texel a read can land on, not just the grid's own.
+            for (texel, centre, size) in leaves(&grid) {
+                let stored = texel.arc.to_f64();
+                let foot = texel_footpoint(&texel, centre, size);
+                let (_, element) = outline_closest_indexed(foot, &elements);
+                let on_arc = matches!(elements[element], OutlineElement::Arc { .. });
+                if stored < 0.0 {
+                    assert_eq!(stored, NO_ARC.to_f64(), "a leaf is NO_ARC or an index");
+                    continue;
+                }
+                on_arcs += 1;
+                assert!(
+                    (stored as usize) < grid.arcs.len(),
+                    "the texel at {centre} indexes past the arc table"
+                );
+                assert!(
+                    on_arc,
+                    "the texel at {centre} names an arc but points at an edge"
+                );
+                let arc = grid.arcs[stored as usize];
+                let (arc_centre, radius) = arc_in_world(&grid, &arc);
+                assert!(
+                    (foot.distance(arc_centre) - radius).abs() <= half_float_slack(&grid),
+                    "the texel at {centre} has a footpoint off the corner it names"
+                );
+                assert!(radius > 0.0, "a recorded corner curves around its ink");
+            }
+            assert!(on_arcs > 0, "a heavy brush rounds every corner");
+        }
+    }
+
+    /// One hull's grid, or `None` where it has no ink to bake.
+    fn bake_from(hull: &Hull) -> Option<BakeGrid> {
+        let (pieces, elements) = resolve(hull);
+        bake(&pieces, &elements)
+    }
+
+    #[test]
+    fn the_arc_record_layout_is_pinned() {
+        assert_eq!(
+            size_of::<BakeArc>(),
+            32,
+            "centre (8B), radius/start/end (12B), pad to a 16-byte multiple"
+        );
+        assert_eq!(size_of::<BakeArc>() % 16, 0, "a storage buffer stride");
+        assert_eq!(std::mem::offset_of!(BakeArc, centre), 0);
+        assert_eq!(std::mem::offset_of!(BakeArc, radius), 8);
+        assert_eq!(std::mem::offset_of!(BakeArc, start), 12);
+        assert_eq!(std::mem::offset_of!(BakeArc, end), 16);
+    }
+
     /// Whether `p` and all four texels it reads from take their nearest
     /// boundary point off a straight segment.
     fn flat_all_round(grid: &BakeGrid, p: DVec2, elements: &[OutlineElement]) -> bool {
@@ -851,13 +1931,7 @@ mod tests {
                 OutlineElement::Arc { .. } => false,
             })
         };
-        let local = (p - grid.origin) / grid.texel - DVec2::splat(0.5);
-        let pick = |v: f64, n: u32| {
-            let low = (v.floor() as i64).clamp(0, (n - 1) as i64);
-            (low as u32, (low + 1).clamp(0, (n - 1) as i64) as u32)
-        };
-        let (i0, i1) = pick(local.x, grid.width);
-        let (j0, j1) = pick(local.y, grid.height);
+        let (i0, i1, j0, j1) = surrounding_texels(grid, p);
         flat(p)
             && [(i0, j0), (i1, j0), (i0, j1), (i1, j1)]
                 .into_iter()
@@ -874,15 +1948,13 @@ mod tests {
             // A stored footpoint is a real boundary point, so its own
             // distance to the outline is zero up to the transform's slack.
             let slack = BAKE_CANDIDATE_ERROR_BOUND_TEXELS * grid.texel;
-            for j in 0..grid.height {
-                for i in 0..grid.width {
-                    let foot = grid.footpoint(i, j);
-                    let off = outline_distance(foot, &elements);
-                    assert!(
-                        off <= slack,
-                        "texel ({i},{j}) footpoint sits {off} off the outline"
-                    );
-                }
+            for (texel, centre, size) in leaves(&grid) {
+                let foot = texel_footpoint(&texel, centre, size);
+                let off = outline_distance(foot, &elements);
+                assert!(
+                    off <= slack,
+                    "the texel at {centre} has a footpoint {off} off the outline"
+                );
             }
         }
     }
@@ -1178,11 +2250,12 @@ mod tests {
         );
     }
 
-    /// Four reads of one bake side by side, for the shapes whose corners
+    /// Five reads of one shape side by side, for the shapes whose corners
     /// strain a grid most. Panels left to right: dot read (nearest footpoint,
-    /// no direction), bilinear (the depth channel interpolated),
-    /// perpendicular (the shipping read), analytic (the truth). Ignored: it
-    /// writes images to look at.
+    /// no direction), bilinear (the depth channel interpolated, at its own
+    /// density so a scalar field gets a fair showing), perpendicular with the
+    /// arc table off (tangent lines only), perpendicular as it ships,
+    /// analytic (the truth). Ignored: it writes images to look at.
     #[test]
     #[ignore]
     fn the_reads_render_beside_the_analytic_field() {
@@ -1191,30 +2264,62 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("comparison directory");
 
         let wanted = ["sliver", "mixed", "hexagon"];
-        println!("panels left to right: dot | bilinear | perpendicular | analytic");
+        let brush = SWEEP_BRUSHES[SWEEP_BRUSHES.len() - HEAVY_BRUSHES];
+        println!(
+            "panels left to right: dot | bilinear ({COMPARISON_BILINEAR_TEXELS_PER_DEPTH} \
+             texels per depth) | lines only | perpendicular | analytic"
+        );
         println!("max depth error against the analytic panel, whole panel (inked part only)");
-        println!("shape                     dot            bilinear       perpendicular");
+        println!(
+            "shape        {:<22} {:<22} {:<22} perpendicular",
+            "dot", "bilinear", "lines only"
+        );
         for (name, ring) in fits_rings() {
             if !wanted.contains(&name) {
                 continue;
             }
-            let hull = hull_with(ring, 12.0);
+            let hull = hull_with(ring, brush);
             let (pieces, elements) = resolve(&hull);
             let grid = bake(&pieces, &elements).expect("bakes");
+            let plan = plan(&pieces, &elements, COMPARISON_BILINEAR_TEXELS_PER_DEPTH)
+                .expect("the bilinear panel plans");
+            let fine = bake_at(
+                &pieces,
+                &elements,
+                plan.origin,
+                plan.texel,
+                plan.width,
+                plan.height,
+                plan.depth,
+                true,
+            );
+            let flat = bake_at(
+                &pieces,
+                &elements,
+                grid.origin,
+                grid.texel,
+                grid.width,
+                grid.height,
+                grid.depth,
+                false,
+            );
 
-            let (image, errors, inside) = comparison_image(&grid, &pieces, &elements);
+            let (image, errors, inside) = comparison_image(&grid, &fine, &flat, &pieces, &elements);
             let ppm = dir.join(format!("{name}.ppm"));
             std::fs::write(&ppm, image).expect("write ppm");
             let png = to_png(&ppm);
             let cell = |whole: f64, inked: f64| format!("{whole:.5} ({inked:.5})");
             println!(
-                "{name:<12} {:<15} {:<15} {:<15} {} ({}x{} texels)",
+                "{name:<12} {:<22} {:<22} {:<22} {:<22} {} ({}x{} texels, bilinear {}x{})",
                 cell(errors[0], inside[0]),
                 cell(errors[1], inside[1]),
                 cell(errors[2], inside[2]),
+                cell(errors[3], inside[3]),
                 png.display(),
                 grid.width,
-                grid.height
+                grid.height,
+                fine.width,
+                fine.height
             );
         }
     }
@@ -1239,23 +2344,31 @@ mod tests {
     /// Pixels of black between neighbouring panels.
     const COMPARISON_GAP: u32 = 8;
 
-    /// One shape's four-panel comparison PPM and the worst normalised depth
-    /// error of the first three panels against the fourth — over the whole
+    /// Texels per depth the bilinear panel bakes at: the density a plain
+    /// scalar field needs to compete.
+    const COMPARISON_BILINEAR_TEXELS_PER_DEPTH: f64 = 24.0;
+
+    /// One shape's five-panel comparison PPM and the worst normalised depth
+    /// error of the first four panels against the fifth — over the whole
     /// panel, and over the inked part alone, which is all the shader keeps.
     fn comparison_image(
         grid: &BakeGrid,
+        fine: &BakeGrid,
+        flat: &BakeGrid,
         pieces: &[Piece],
         elements: &[OutlineElement],
-    ) -> (Vec<u8>, [f64; 3], [f64; 3]) {
+    ) -> (Vec<u8>, [f64; 4], [f64; 4]) {
         let n = COMPARISON_PIXELS;
         let gap = COMPARISON_GAP;
-        let width = 4 * n + 3 * gap;
+        let panel_count = 5;
+        let width = panel_count * n + (panel_count - 1) * gap;
         let span = DVec2::new(grid.width as f64, grid.height as f64) * grid.texel;
         let step = span / n as f64;
+        let lines_only = without_arcs(flat);
 
-        let mut panels = vec![vec![[0u8; 3]; (n * n) as usize]; 4];
-        let mut errors = [0.0f64; 3];
-        let mut inside = [0.0f64; 3];
+        let mut panels = vec![vec![[0u8; 3]; (n * n) as usize]; panel_count as usize];
+        let mut errors = [0.0f64; 4];
+        let mut inside = [0.0f64; 4];
         for row in 0..n {
             for column in 0..n {
                 let p = grid.origin
@@ -1266,7 +2379,8 @@ mod tests {
                 let want = analytic_distance(p, pieces, elements) / grid.depth;
                 let reads = [
                     dot_candidate_distance(grid, p) / grid.depth,
-                    bilinear_depth(grid, p),
+                    bilinear_depth(fine, p),
+                    candidate_depth(&lines_only, p),
                     candidate_depth(grid, p),
                 ];
                 let idx = (row * n + column) as usize;
@@ -1278,7 +2392,7 @@ mod tests {
                     }
                     panels[panel][idx] = ramp(*read);
                 }
-                panels[3][idx] = ramp(want);
+                panels[4][idx] = ramp(want);
             }
         }
 
@@ -1297,6 +2411,23 @@ mod tests {
         (out, errors, inside)
     }
 
+    /// The same grid with every arc index cleared, so the read is tangent
+    /// lines only. Takes an unsplit bake, whose texels all carry a footpoint.
+    fn without_arcs(grid: &BakeGrid) -> BakeGrid {
+        BakeGrid {
+            values: grid
+                .values
+                .iter()
+                .map(|texel| BakeTexel {
+                    arc: NO_ARC,
+                    ..*texel
+                })
+                .collect(),
+            arcs: Vec::new(),
+            ..grid.clone()
+        }
+    }
+
     /// Probe-and-double sizing: bake coarse, probe the dot read against the
     /// analytic distance, double until the tolerance is met. The timing
     /// baseline the fixed density is measured against.
@@ -1312,6 +2443,7 @@ mod tests {
                 plan.width,
                 plan.height,
                 plan.depth,
+                true,
             );
             let error = probe_points(&grid)
                 .into_iter()
@@ -1330,7 +2462,7 @@ mod tests {
     /// The dot read: the nearest of the four surrounding footpoints, signed
     /// by which side of it the query sits. A comparison panel.
     fn dot_candidate_distance(grid: &BakeGrid, p: DVec2) -> f64 {
-        let (i0, i1, j0, j1) = surrounding(grid, p);
+        let (i0, i1, j0, j1) = surrounding_texels(grid, p);
         let mut best = f64::INFINITY;
         let mut inside = false;
         for (i, j) in [(i0, j0), (i1, j0), (i0, j1), (i1, j1)] {
@@ -1354,7 +2486,7 @@ mod tests {
     /// The depth channel read as a plain scalar field, bilinear between
     /// texel centres. A comparison panel.
     fn bilinear_depth(grid: &BakeGrid, p: DVec2) -> f64 {
-        let (i0, i1, j0, j1) = surrounding(grid, p);
+        let (i0, i1, j0, j1) = surrounding_texels(grid, p);
         let local = (p - grid.origin) / grid.texel - DVec2::splat(0.5);
         let fx = (local.x - i0 as f64).clamp(0.0, 1.0);
         let fy = (local.y - j0 as f64).clamp(0.0, 1.0);
@@ -1362,18 +2494,6 @@ mod tests {
         let bottom = at(i0, j0) + (at(i1, j0) - at(i0, j0)) * fx;
         let top = at(i0, j1) + (at(i1, j1) - at(i0, j1)) * fx;
         bottom + (top - bottom) * fy
-    }
-
-    /// The four texel indices any read of `p` draws on.
-    fn surrounding(grid: &BakeGrid, p: DVec2) -> (u32, u32, u32, u32) {
-        let local = (p - grid.origin) / grid.texel - DVec2::splat(0.5);
-        let pick = |v: f64, n: u32| {
-            let low = (v.floor() as i64).clamp(0, (n - 1) as i64);
-            (low as u32, (low + 1).clamp(0, (n - 1) as i64) as u32)
-        };
-        let (i0, i1) = pick(local.x, grid.width);
-        let (j0, j1) = pick(local.y, grid.height);
-        (i0, i1, j0, j1)
     }
 
     /// Normalised depth to colour: cool outside, warm inside, with a dark
