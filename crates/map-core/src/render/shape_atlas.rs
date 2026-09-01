@@ -1,9 +1,11 @@
-//! Bake atlas: one shared f16 texture holding every shape's distance grid at
-//! its own resolution. The allocator hands out gutter-ringed slots and takes
-//! them back on eviction; `ShapeAtlas` owns the texture the slots live in.
+//! Bake atlas: one shared RGBA16Float texture holding every shape's footpoint
+//! grid at its own resolution — R the signed depth, G/B the footpoint offset,
+//! A spare. The allocator hands out gutter-ringed slots and takes them back on
+//! eviction; `ShapeAtlas` owns the texture the slots live in.
 
 use std::collections::HashMap;
 
+use glam::DVec2;
 use half::f16;
 use wgpu::{
     Device, Extent3d, Origin3d, Queue, TexelCopyBufferLayout, TexelCopyTextureInfo, Texture,
@@ -15,17 +17,25 @@ use super::shape_bake::BakeGrid;
 /// Texels per side of the shared bake atlas.
 pub(super) const ATLAS_SIZE: u32 = 2048;
 
-/// Texels of gutter around every region, each replicating the content edge
-/// beside it. A linear tap reaches at most half a texel past the coordinate
-/// it is given, so one ring keeps a neighbour's values out of every tap.
+/// Texels of gutter around every region, replicating the content edge. The
+/// read loads the four texels around a pixel, so one ring covers every load
+/// a pixel inside the region can make.
 pub(super) const ATLAS_GUTTER: u32 = 1;
 
 /// Slot sizes round up to a multiple of this, so a freed slot is reusable by
 /// any region of the same rounded size instead of only an identical one.
 pub(super) const ATLAS_SLOT_GRANULARITY: u32 = 8;
 
-/// Atlas texel format: half floats, matching what the bake stores.
-pub(super) const BAKE_ATLAS_FORMAT: TextureFormat = TextureFormat::R16Float;
+/// Longest content axis the atlas can place: the texture's own side, less the
+/// gutter each edge needs. The bake's axis ceiling, so a grid is never sized
+/// past what `allocate` would take.
+pub(super) const ATLAS_MAX_REGION_AXIS: u32 = ATLAS_SIZE - 2 * ATLAS_GUTTER;
+
+/// Atlas texel format: four half floats, matching what the bake stores.
+pub(super) const BAKE_ATLAS_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+
+/// Bytes one atlas texel occupies — four halves.
+const ATLAS_TEXEL_BYTES: u32 = 8;
 
 /// One shape's placed bake: `x`/`y`/`width`/`height` are the content itself,
 /// gutter excluded; the slot it sits in carries the gutter on every side and
@@ -49,29 +59,29 @@ impl AtlasRegion {
         (self.slot_x, self.slot_y, self.slot_w, self.slot_h)
     }
 
-    /// The region as normalised atlas coordinates: sampling at
-    /// `origin + t * size` for `t` in 0..1 walks the content's first texel
-    /// centre to its last, so a filtered tap never leaves the region.
-    pub fn uv(&self) -> BakeUv {
-        let size = ATLAS_SIZE as f32;
-        BakeUv {
-            origin_u: (self.x as f32 + 0.5) / size,
-            origin_v: (self.y as f32 + 0.5) / size,
-            size_u: self.width.saturating_sub(1) as f32 / size,
-            size_v: self.height.saturating_sub(1) as f32 / size,
+    /// The region's content rect in atlas texel coordinates, as the shader
+    /// receives it.
+    pub fn placement(&self) -> BakePlacement {
+        BakePlacement {
+            origin_x: self.x,
+            origin_y: self.y,
+            width: self.width,
+            height: self.height,
         }
     }
 }
 
-/// A region's atlas placement as the shader reads it. Flat scalars, matching
-/// the WGSL mirror byte-for-byte.
+/// A region's atlas placement as the shader reads it: the content rect in
+/// atlas texels, for integer loads rather than a sampler. A load may stray one
+/// texel outside this rect and still read the region's own field — that is
+/// what the gutter is. Flat scalars, matching the WGSL mirror byte-for-byte.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
-pub(super) struct BakeUv {
-    pub origin_u: f32,
-    pub origin_v: f32,
-    pub size_u: f32,
-    pub size_v: f32,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub(super) struct BakePlacement {
+    pub origin_x: u32,
+    pub origin_y: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// One shelf of equal-height slots, filled left to right.
@@ -89,6 +99,18 @@ struct Shelf {
 pub(super) struct AtlasAllocator {
     shelves: Vec<Shelf>,
     free: HashMap<(u32, u32), Vec<(u32, u32)>>,
+    live: AtlasOccupancy,
+}
+
+/// What the atlas currently holds: regions live, the content texels in them,
+/// the texels their slots reserve once gutter and rounding are counted, and
+/// the whole texture's capacity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct AtlasOccupancy {
+    pub regions: usize,
+    pub content_texels: u64,
+    pub slot_texels: u64,
+    pub capacity_texels: u64,
 }
 
 impl AtlasAllocator {
@@ -96,7 +118,16 @@ impl AtlasAllocator {
         Self {
             shelves: Vec::new(),
             free: HashMap::new(),
+            live: AtlasOccupancy {
+                capacity_texels: ATLAS_SIZE as u64 * ATLAS_SIZE as u64,
+                ..Default::default()
+            },
         }
+    }
+
+    /// What the allocator has handed out and not taken back.
+    pub fn occupancy(&self) -> AtlasOccupancy {
+        self.live
     }
 
     /// Places a `width` x `height` content region, gutter included in what it
@@ -114,6 +145,10 @@ impl AtlasAllocator {
             .get_mut(&(slot_w, slot_h))
             .and_then(Vec::pop)
             .or_else(|| self.place_on_a_shelf(slot_w, slot_h))?;
+
+        self.live.regions += 1;
+        self.live.content_texels += width as u64 * height as u64;
+        self.live.slot_texels += slot_w as u64 * slot_h as u64;
 
         Some(AtlasRegion {
             x: origin.0 + ATLAS_GUTTER,
@@ -133,6 +168,9 @@ impl AtlasAllocator {
             .entry((region.slot_w, region.slot_h))
             .or_default()
             .push((region.slot_x, region.slot_y));
+        self.live.regions -= 1;
+        self.live.content_texels -= region.width as u64 * region.height as u64;
+        self.live.slot_texels -= region.slot_w as u64 * region.slot_h as u64;
     }
 
     /// Advances an existing shelf of matching height, or opens a new one
@@ -165,18 +203,20 @@ fn round_up(value: u32) -> u32 {
     value.div_ceil(ATLAS_SLOT_GRANULARITY) * ATLAS_SLOT_GRANULARITY
 }
 
-/// `grid`'s values as the block actually written to the atlas: the content
-/// ringed by `ATLAS_GUTTER` texels repeating the nearest edge value, so a tap
-/// straying off the content's edge still reads the region's own field.
-pub(super) fn padded_block(grid: &BakeGrid) -> Vec<f16> {
+/// `grid`'s texels as the block written to the atlas: the content ringed by
+/// `ATLAS_GUTTER` texels repeating the nearest edge texel. A gutter texel
+/// keeps its source's depth but re-expresses the footpoint against its own
+/// centre, so every atlas texel reads the same way: own centre plus offset.
+pub(super) fn padded_block(grid: &BakeGrid) -> Vec<[f16; 4]> {
     let gutter = ATLAS_GUTTER as i64;
     let (w, h) = (grid.width as i64, grid.height as i64);
     let mut block = Vec::with_capacity(((w + 2 * gutter) * (h + 2 * gutter)) as usize);
     for row in 0..h + 2 * gutter {
         for column in 0..w + 2 * gutter {
-            let i = (column - gutter).clamp(0, w - 1) as u32;
-            let j = (row - gutter).clamp(0, h - 1) as u32;
-            block.push(grid.value(i, j));
+            let (want_i, want_j) = (column - gutter, row - gutter);
+            let (i, j) = (want_i.clamp(0, w - 1), want_j.clamp(0, h - 1));
+            let shift = DVec2::new((want_i - i) as f64, (want_j - j) as f64);
+            block.push(grid.value(i as u32, j as u32).shifted(shift).channels());
         }
     }
     block
@@ -224,11 +264,16 @@ impl ShapeAtlas {
         self.allocator.free(region);
     }
 
+    pub fn occupancy(&self) -> AtlasOccupancy {
+        self.allocator.occupancy()
+    }
+
     /// Writes `grid` into `region`, gutter and all.
     pub fn upload(&self, queue: &Queue, region: &AtlasRegion, grid: &BakeGrid) {
         let bytes: Vec<u8> = padded_block(grid)
             .iter()
-            .flat_map(|value| value.to_bits().to_le_bytes())
+            .flat_map(|texel| texel.map(|channel| channel.to_bits().to_le_bytes()))
+            .flatten()
             .collect();
         let (slot_x, slot_y, _, _) = region.slot();
         let width = grid.width + 2 * ATLAS_GUTTER;
@@ -247,7 +292,7 @@ impl ShapeAtlas {
             &bytes,
             TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(width * 2),
+                bytes_per_row: Some(width * ATLAS_TEXEL_BYTES),
                 rows_per_image: Some(height),
             },
             Extent3d {
@@ -262,11 +307,17 @@ impl ShapeAtlas {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::DVec2;
+    use crate::render::shape_bake::BakeTexel;
 
     fn grid(width: u32, height: u32) -> BakeGrid {
         let values = (0..width * height)
-            .map(|i| f16::from_f32(i as f32 / 16.0))
+            .map(|i| BakeTexel {
+                depth: f16::from_f32(i as f32 / 16.0),
+                foot: [
+                    f16::from_f32(i as f32 / 8.0 - 1.0),
+                    f16::from_f32(2.0 - i as f32 / 4.0),
+                ],
+            })
             .collect();
         BakeGrid {
             width,
@@ -318,8 +369,8 @@ mod tests {
     #[test]
     fn a_gutter_ring_separates_every_pair_of_content_rects() {
         // Content rects grown by the gutter on all sides are still disjoint,
-        // so a filtered tap that strays a texel off one region's content can
-        // only land in that region's own gutter.
+        // so a load that strays a texel off one region's content can only
+        // land in that region's own gutter.
         let mut allocator = AtlasAllocator::new();
         let placed: Vec<AtlasRegion> = (0..64u32)
             .map(|i| allocator.allocate(8 + i % 24, 8 + (i * 5) % 24).unwrap())
@@ -363,11 +414,18 @@ mod tests {
         let mut allocator = AtlasAllocator::new();
         assert!(allocator.allocate(ATLAS_SIZE, 8).is_none());
         assert!(allocator.allocate(8, ATLAS_SIZE).is_none());
-        assert!(
-            allocator
-                .allocate(ATLAS_SIZE - 2 * ATLAS_GUTTER, 8)
-                .is_some()
-        );
+        assert!(allocator.allocate(ATLAS_MAX_REGION_AXIS, 8).is_some());
+    }
+
+    #[test]
+    fn the_axis_ceiling_is_the_longest_region_the_atlas_takes() {
+        // What the bake sizes against: one texel more on either axis and the
+        // slot no longer fits, gutter and rounding included.
+        let fresh = |w, h| AtlasAllocator::new().allocate(w, h).is_some();
+        assert!(fresh(ATLAS_MAX_REGION_AXIS, 8));
+        assert!(fresh(8, ATLAS_MAX_REGION_AXIS));
+        assert!(!fresh(ATLAS_MAX_REGION_AXIS + 1, 8));
+        assert!(!fresh(8, ATLAS_MAX_REGION_AXIS + 1));
     }
 
     #[test]
@@ -383,47 +441,102 @@ mod tests {
             for i in 0..width {
                 let ci = (i as i64 - ATLAS_GUTTER as i64).clamp(0, grid.width as i64 - 1) as u32;
                 let cj = (j as i64 - ATLAS_GUTTER as i64).clamp(0, grid.height as i64 - 1) as u32;
+                let source = grid.value(ci, cj);
                 assert_eq!(
-                    at(i, j),
-                    grid.value(ci, cj),
-                    "padded ({i},{j}) mirrors content ({ci},{cj})"
+                    at(i, j)[0],
+                    source.depth,
+                    "padded ({i},{j}) takes the depth of content ({ci},{cj})"
+                );
+                assert_eq!(at(i, j)[3], f16::ZERO, "the spare channel stays zero");
+            }
+        }
+    }
+
+    #[test]
+    fn a_gutter_texel_still_names_its_sources_boundary_point() {
+        // A replicated offset is rebased to the gutter texel's own centre, so
+        // reconstructing from there lands on the source texel's boundary point.
+        let grid = grid(5, 3);
+        let block = padded_block(&grid);
+        let width = grid.width + 2 * ATLAS_GUTTER;
+        let height = grid.height + 2 * ATLAS_GUTTER;
+        let gutter = ATLAS_GUTTER as i64;
+
+        for j in 0..height as i64 {
+            for i in 0..width as i64 {
+                let (ci, cj) = (
+                    (i - gutter).clamp(0, grid.width as i64 - 1),
+                    (j - gutter).clamp(0, grid.height as i64 - 1),
+                );
+                let texel = block[(j * width as i64 + i) as usize];
+                let centre = grid.origin
+                    + DVec2::new((i - gutter) as f64 + 0.5, (j - gutter) as f64 + 0.5) * grid.texel;
+                let foot = centre + DVec2::new(texel[1].to_f64(), texel[2].to_f64()) * grid.texel;
+                assert!(
+                    foot.distance(grid.footpoint(ci as u32, cj as u32)) < 1e-2,
+                    "padded ({i},{j}) points at {foot}, not content ({ci},{cj})'s footpoint"
                 );
             }
         }
     }
 
     #[test]
-    fn the_uv_rect_stays_inside_the_regions_own_texels() {
+    fn the_placement_names_the_regions_own_texels() {
         let mut allocator = AtlasAllocator::new();
         let region = allocator.allocate(32, 16).unwrap();
-        let uv = region.uv();
-        let size = ATLAS_SIZE as f32;
+        let placement = region.placement();
 
-        // t = 0 and t = 1 land on the first and last content texel centres.
-        assert!((uv.origin_u * size - (region.x as f32 + 0.5)).abs() < 1e-3);
-        assert!(
-            ((uv.origin_u + uv.size_u) * size - (region.x + region.width - 1) as f32 - 0.5).abs()
-                < 1e-3
+        assert_eq!(placement.origin_x, region.x);
+        assert_eq!(placement.origin_y, region.y);
+        assert_eq!(placement.width, region.width);
+        assert_eq!(placement.height, region.height);
+        // One texel outside the content rect is still this region's gutter.
+        assert!(placement.origin_x >= ATLAS_GUTTER && placement.origin_y >= ATLAS_GUTTER);
+        assert!(placement.origin_x + placement.width + ATLAS_GUTTER <= ATLAS_SIZE);
+        assert!(placement.origin_y + placement.height + ATLAS_GUTTER <= ATLAS_SIZE);
+    }
+
+    #[test]
+    fn occupancy_tracks_what_is_placed_and_what_is_returned() {
+        let mut allocator = AtlasAllocator::new();
+        assert_eq!(
+            allocator.occupancy().capacity_texels,
+            ATLAS_SIZE as u64 * ATLAS_SIZE as u64
         );
-        assert!((uv.origin_v * size - (region.y as f32 + 0.5)).abs() < 1e-3);
+
+        let (w, h) = (30u32, 12u32);
+        let first = allocator.allocate(w, h).unwrap();
+        let second = allocator.allocate(w, h).unwrap();
+        let live = allocator.occupancy();
+        assert_eq!(live.regions, 2);
+        assert_eq!(live.content_texels, 2 * (w as u64 * h as u64));
+        let slot = first.slot();
+        assert_eq!(live.slot_texels, 2 * (slot.2 as u64 * slot.3 as u64));
         assert!(
-            ((uv.origin_v + uv.size_v) * size - (region.y + region.height - 1) as f32 - 0.5).abs()
-                < 1e-3
+            live.slot_texels > live.content_texels,
+            "gutter and rounding are what the slots cost over the content"
         );
+
+        allocator.free(&first);
+        allocator.free(&second);
+        let empty = allocator.occupancy();
+        assert_eq!(empty.regions, 0);
+        assert_eq!(empty.content_texels, 0);
+        assert_eq!(empty.slot_texels, 0);
     }
 
     #[test]
     fn atlas_layouts_are_pinned() {
-        assert_eq!(size_of::<BakeUv>(), 16, "origin (8B) + size (8B)");
-        assert_eq!(std::mem::offset_of!(BakeUv, origin_u), 0);
-        assert_eq!(std::mem::offset_of!(BakeUv, origin_v), 4);
-        assert_eq!(std::mem::offset_of!(BakeUv, size_u), 8);
-        assert_eq!(std::mem::offset_of!(BakeUv, size_v), 12);
+        assert_eq!(size_of::<BakePlacement>(), 16, "origin (8B) + size (8B)");
+        assert_eq!(std::mem::offset_of!(BakePlacement, origin_x), 0);
+        assert_eq!(std::mem::offset_of!(BakePlacement, origin_y), 4);
+        assert_eq!(std::mem::offset_of!(BakePlacement, width), 8);
+        assert_eq!(std::mem::offset_of!(BakePlacement, height), 12);
 
         assert_eq!(
             BAKE_ATLAS_FORMAT.target_pixel_byte_cost(),
-            Some(2),
-            "one f16 per texel, matching what the bake stores"
+            Some(ATLAS_TEXEL_BYTES),
+            "four f16 channels per texel: depth, footpoint x/y, spare"
         );
     }
 }

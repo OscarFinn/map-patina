@@ -1,10 +1,9 @@
-//! Signed-distance bake: one shape's resolved ink rasterised to its own
-//! small grid of distances — 0 on the rim, 1 at the deepest point, negative
-//! outside up to the pad. Pure CPU; `shape_atlas` places the result.
-//!
-//! Method: an inside/outside mask from the ink's own coverage, exact
-//! distances in a band around the outline, and a vector distance transform
-//! carrying those seeds' sub-texel footpoints across the rest of the grid.
+//! Footpoint bake: one shape's ink rasterised to its own small grid, each
+//! texel holding the signed depth at its centre (0 rim, 1 deepest, negative
+//! outside) and the nearest boundary point as an offset from that centre.
+//! Pure CPU; `shape_atlas` places the result, `candidate_distance` is how it
+//! is read back. Sized at the fixed `BAKE_TEXELS_PER_DEPTH`, which the
+//! test-side `verify` module checks against the analytic distance.
 
 use std::f64::consts::TAU;
 
@@ -14,20 +13,37 @@ use half::f16;
 use super::hull_outline::{OutlineElement, Piece, outline, stroke_pieces, trace_and_brush};
 use super::hull_path::trace_path;
 use super::hulls::Hull;
+use super::shape_atlas::ATLAS_MAX_REGION_AXIS;
 
-/// Texels the bake resolves a shape's own depth (rim to deepest point) into.
-/// Sets the texel size; every other grid dimension follows from it.
-pub(super) const BAKE_TEXELS_PER_DEPTH: f64 = 24.0;
+/// Texels per depth every bake is sized at. Low because the perpendicular
+/// read reconstructs a straight wall exactly however coarse the grid is;
+/// density only buys accuracy where the boundary curves.
+pub(super) const BAKE_TEXELS_PER_DEPTH: f64 = 4.0;
 
-/// Hard cap on either axis of one bake grid, in texels. A shape wide enough
-/// to exceed it is baked at a coarser texel instead.
-pub(super) const BAKE_RESOLUTION_CAP: u32 = 128;
+/// Reconstruction error the fixed density has to stay inside, as a fraction
+/// of the shape's own depth — the CI verifier's pass mark.
+pub(super) const BAKE_ERROR_TOLERANCE_DEPTH_FRACTION: f64 = 0.03;
+
+/// Hard cap on one grid's total texels, whatever its aspect. Bites before the
+/// atlas axis ceiling on anything squarish.
+pub(super) const BAKE_TEXEL_BUDGET: u32 = 8_192;
+
+/// Reconstruction error the candidate read cannot exceed anywhere, in texels:
+/// the nearest of the four surrounding texels is within half a diagonal of
+/// the query point, and its footpoint is a real boundary point.
+pub(super) const BAKE_CANDIDATE_ERROR_BOUND_TEXELS: f64 = 2.0;
+
+/// Shortest footpoint offset, in texels, still used as a direction: the
+/// smallest magnitude a half float tells apart from zero. A short offset is
+/// as trustworthy as a long one (half floats keep relative precision), so
+/// only an exactly-zero offset names no direction and takes the fallback.
+pub(super) const BAKE_FOOTPOINT_DIRECTION_MIN_TEXELS: f64 = 5.96e-8;
 
 /// Margin baked outside the ink's own bounding box, as a fraction of the
 /// shape's depth. Near zero: packed shapes leave outside-rim reach moot.
 pub(super) const BAKE_OUTER_PAD_DEPTH_FRACTION: f64 = 0.02;
 
-/// Texels either side of the outline that carry an exact distance; the
+/// Texels either side of the outline that carry an exact footpoint; the
 /// distance transform fills everything beyond.
 pub(super) const BAKE_EXACT_BAND_TEXELS: f64 = 3.0;
 
@@ -35,9 +51,40 @@ pub(super) const BAKE_EXACT_BAND_TEXELS: f64 = 3.0;
 /// in f64.
 const UNREACHED: f64 = 1e9;
 
-/// One shape's baked distance field: signed distance to the outline
-/// normalised by `depth` (0 rim, 1 deepest, negative outside), `values`
-/// row-major over `width` x `height` square texels from `origin`.
+/// One texel of a bake. `depth` is the signed distance at the texel's centre
+/// normalised by the shape's depth; `foot` is the nearest boundary point as
+/// an offset from that same centre, in texel units. Both are texel-local, so
+/// moving a grid changes neither.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct BakeTexel {
+    pub depth: f16,
+    pub foot: [f16; 2],
+}
+
+impl BakeTexel {
+    /// The texel's three stored halves plus the spare channel, in the atlas's
+    /// RGBA order.
+    pub fn channels(&self) -> [f16; 4] {
+        [self.depth, self.foot[0], self.foot[1], f16::ZERO]
+    }
+
+    /// The same texel with its footpoint re-expressed against a centre
+    /// `shift` texels away — what the atlas gutter stores when it replicates
+    /// a content texel, so every atlas texel reads against its own centre.
+    pub fn shifted(&self, shift: DVec2) -> Self {
+        BakeTexel {
+            depth: self.depth,
+            foot: [
+                f16::from_f64(self.foot[0].to_f64() - shift.x),
+                f16::from_f64(self.foot[1].to_f64() - shift.y),
+            ],
+        }
+    }
+}
+
+/// One shape's baked field: `values` row-major over `width` x `height` square
+/// texels from `origin`, each holding a depth normalised by `depth` and a
+/// footpoint offset.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct BakeGrid {
     pub width: u32,
@@ -45,18 +92,25 @@ pub(super) struct BakeGrid {
     pub origin: DVec2,
     pub texel: f64,
     pub depth: f64,
-    pub values: Vec<f16>,
+    pub values: Vec<BakeTexel>,
 }
 
 impl BakeGrid {
-    /// The stored value at texel `(i, j)`, row-major.
-    pub fn value(&self, i: u32, j: u32) -> f16 {
+    /// The stored texel at `(i, j)`, row-major.
+    pub fn value(&self, i: u32, j: u32) -> BakeTexel {
         self.values[(j * self.width + i) as usize]
     }
 
     /// Centre of texel `(i, j)`, in the frame `origin` is expressed in.
     pub fn texel_centre(&self, i: u32, j: u32) -> DVec2 {
         self.origin + DVec2::new(i as f64 + 0.5, j as f64 + 0.5) * self.texel
+    }
+
+    /// The boundary point texel `(i, j)` names, back in the grid's frame.
+    pub fn footpoint(&self, i: u32, j: u32) -> DVec2 {
+        let texel = self.value(i, j);
+        let offset = DVec2::new(texel.foot[0].to_f64(), texel.foot[1].to_f64());
+        self.texel_centre(i, j) + offset * self.texel
     }
 }
 
@@ -72,13 +126,10 @@ pub(super) fn resolve(hull: &Hull) -> (Vec<Piece>, Vec<OutlineElement>) {
     )
 }
 
-/// Bakes `pieces`/`outline` (the same resolution, from `resolve`) into a
-/// grid of depth-normalised signed distances. `None` for a shape with no ink
-/// or no depth of its own — nothing to normalise against.
-///
-/// The values measure the shape's own form, so moving a baked grid is a
-/// move of `origin` alone — `shape_cache` rebases on exactly that.
-pub(super) fn bake(pieces: &[Piece], elements: &[OutlineElement]) -> Option<BakeGrid> {
+/// The bbox, depth and texel size one shape bakes at, before any texels are
+/// filled. `None` for a shape with no ink or no depth of its own — nothing to
+/// normalise against.
+fn plan(pieces: &[Piece], elements: &[OutlineElement], density: f64) -> Option<BakePlan> {
     if pieces.is_empty() || elements.is_empty() {
         return None;
     }
@@ -87,20 +138,87 @@ pub(super) fn bake(pieces: &[Piece], elements: &[OutlineElement]) -> Option<Bake
     if depth <= 0.0 || !depth.is_finite() {
         return None;
     }
-
     let pad = depth * BAKE_OUTER_PAD_DEPTH_FRACTION;
     let origin = min - DVec2::splat(pad);
     let span = (max + DVec2::splat(pad)) - origin;
+    let (texel, width, height, limited) = resolution(depth, span, density);
+    Some(BakePlan {
+        origin,
+        texel,
+        width,
+        height,
+        depth,
+        limited,
+    })
+}
 
-    let cap = BAKE_RESOLUTION_CAP as f64;
-    let mut texel = depth / BAKE_TEXELS_PER_DEPTH;
+/// One shape's grid before it is filled: where it sits, how fine it is, and
+/// whether a ceiling coarsened it below the density asked for.
+struct BakePlan {
+    origin: DVec2,
+    texel: f64,
+    width: u32,
+    height: u32,
+    depth: f64,
+    limited: bool,
+}
+
+/// Bakes `pieces`/`elements` (one `resolve` result) at `BAKE_TEXELS_PER_DEPTH`.
+/// `None` for a shape with no ink or no depth. Every value is measured
+/// against its own texel's centre, so moving a grid is a move of `origin`
+/// alone — what `shape_cache` rebases on.
+pub(super) fn bake(pieces: &[Piece], elements: &[OutlineElement]) -> Option<BakeGrid> {
+    let plan = plan(pieces, elements, BAKE_TEXELS_PER_DEPTH)?;
+    Some(bake_at(
+        pieces,
+        elements,
+        plan.origin,
+        plan.texel,
+        plan.width,
+        plan.height,
+        plan.depth,
+    ))
+}
+
+/// Texel size and grid dimensions for `density`, coarsened where the atlas
+/// axis or the texel budget says so; the flag reports that coarsening. Both
+/// axes share one texel size, so an elongated shape stays elongated.
+fn resolution(depth: f64, span: DVec2, density: f64) -> (f64, u32, u32, bool) {
+    let ideal = depth / density;
+    let mut texel = ideal;
+
+    let axis = ATLAS_MAX_REGION_AXIS as f64;
     let widest = span.x.max(span.y);
-    if widest / texel > cap {
-        texel = widest / cap;
+    if widest / texel > axis {
+        texel = widest / axis;
     }
-    let width = (span.x / texel).ceil().clamp(1.0, cap) as u32;
-    let height = (span.y / texel).ceil().clamp(1.0, cap) as u32;
 
+    let dims = |texel: f64| {
+        (
+            (span.x / texel).ceil().clamp(1.0, axis) as u32,
+            (span.y / texel).ceil().clamp(1.0, axis) as u32,
+        )
+    };
+    let (mut width, mut height) = dims(texel);
+    while width * height > BAKE_TEXEL_BUDGET {
+        let over = (width as f64 * height as f64) / BAKE_TEXEL_BUDGET as f64;
+        texel *= over.sqrt().max(1.0 + 1e-6);
+        (width, height) = dims(texel);
+    }
+
+    (texel, width, height, texel > ideal * (1.0 + 1e-12))
+}
+
+/// One bake at a fixed resolution: mask, exact band, transform, store.
+fn bake_at(
+    pieces: &[Piece],
+    elements: &[OutlineElement],
+    origin: DVec2,
+    texel: f64,
+    width: u32,
+    height: u32,
+    depth: f64,
+) -> BakeGrid {
     let (w, h) = (width as usize, height as usize);
     let count = w * h;
     let centre = |i: usize, j: usize| origin + DVec2::new(i as f64 + 0.5, j as f64 + 0.5) * texel;
@@ -177,17 +295,173 @@ pub(super) fn bake(pieces: &[Piece], elements: &[OutlineElement]) -> Option<Bake
             exact[idx]
         };
         let signed = if mask[idx] { distance } else { -distance };
-        values.push(f16::from_f64(signed / depth));
+        values.push(BakeTexel {
+            depth: f16::from_f64(signed / depth),
+            foot: [f16::from_f64(offset[idx].x), f16::from_f64(offset[idx].y)],
+        });
     }
 
-    Some(BakeGrid {
+    BakeGrid {
         width,
         height,
         origin,
         texel,
         depth,
         values,
-    })
+    }
+}
+
+/// The read: a bake back into a signed distance at `p`, positive inside, in
+/// the grid's own units. The shape shader mirrors this exactly.
+///
+/// A stored offset meets the boundary at a right angle, so each of the four
+/// texels around `p` names a wall: its footpoint, with the offset as normal.
+/// A candidate's value is `p`'s signed perpendicular distance to that wall
+/// (the texel's depth sign says which way is inward), and the four combine
+/// by minimum. A straight wall gives four copies of one line, a crease the
+/// min of two: both exact at any density. A rounded corner gives tangent
+/// lines, which overstate depth by a second-order amount.
+///
+/// A texel whose offset is too short to normalise sits on the boundary
+/// itself and falls back to plain distance, unsigned; any directional
+/// candidate outranks it, since mixing the two bends a wall near the rim.
+pub(super) fn candidate_distance(grid: &BakeGrid, p: DVec2) -> f64 {
+    let local = (p - grid.origin) / grid.texel - DVec2::splat(0.5);
+    let last = |n: u32| (n - 1) as i64;
+    let pick = |v: f64, n: u32| -> (u32, u32) {
+        let low = (v.floor() as i64).clamp(0, last(n));
+        (low as u32, (low + 1).clamp(0, last(n)) as u32)
+    };
+    let (i0, i1) = pick(local.x, grid.width);
+    let (j0, j1) = pick(local.y, grid.height);
+
+    let mut perpendicular = f64::INFINITY;
+    let mut fallback = f64::INFINITY;
+    for (i, j) in [(i0, j0), (i1, j0), (i0, j1), (i1, j1)] {
+        let texel = grid.value(i, j);
+        let offset = DVec2::new(texel.foot[0].to_f64(), texel.foot[1].to_f64());
+        let centre = grid.texel_centre(i, j);
+        let foot = centre + offset * grid.texel;
+        let inward_sign = if texel.depth.to_f64() < 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+
+        if offset.length() >= BAKE_FOOTPOINT_DIRECTION_MIN_TEXELS {
+            let inward = offset.normalize() * inward_sign;
+            perpendicular = perpendicular.min((p - foot).dot(inward));
+        } else {
+            fallback = fallback.min(p.distance(foot));
+        }
+    }
+    if perpendicular.is_finite() {
+        perpendicular
+    } else {
+        fallback
+    }
+}
+
+/// The verifier: probes the read against the analytic distance, and finds
+/// the coarsest density a shape gets away with. Test-side only.
+#[cfg(test)]
+mod verify {
+    use super::*;
+
+    /// Texels per depth the probing loop starts from, before any doubling.
+    pub(in crate::render) const BAKE_START_TEXELS_PER_DEPTH: f64 = 1.0;
+
+    /// What the probing loop settled on, alongside the grid it produced.
+    #[derive(Clone, Debug)]
+    pub(in crate::render) struct BakeOutcome {
+        pub grid: BakeGrid,
+        /// Bakes the loop ran, the accepted one included.
+        pub attempts: u32,
+        /// Worst probe error of the accepted grid, in world units.
+        pub error: f64,
+        /// A ceiling, not the tolerance, ended the loop.
+        pub limited: bool,
+    }
+
+    /// Bakes at the coarsest density meeting the tolerance, doubling from
+    /// `BAKE_START_TEXELS_PER_DEPTH` — the measurement that says how low the
+    /// fixed density can go.
+    pub(in crate::render) fn bake_measured(
+        pieces: &[Piece],
+        elements: &[OutlineElement],
+    ) -> Option<BakeOutcome> {
+        let mut density = BAKE_START_TEXELS_PER_DEPTH;
+        let mut attempts = 0;
+        loop {
+            let plan = plan(pieces, elements, density)?;
+            let tolerance = plan.depth * BAKE_ERROR_TOLERANCE_DEPTH_FRACTION;
+            let grid = bake_at(
+                pieces,
+                elements,
+                plan.origin,
+                plan.texel,
+                plan.width,
+                plan.height,
+                plan.depth,
+            );
+            let error = probe_error(&grid, pieces, elements);
+            attempts += 1;
+            if error <= tolerance || plan.limited {
+                return Some(BakeOutcome {
+                    grid,
+                    attempts,
+                    error,
+                    limited: plan.limited,
+                });
+            }
+            density *= 2.0;
+        }
+    }
+
+    /// The points a bake is verified at: every texel centre, and every point
+    /// midway between four of them — the furthest a query can sit from all
+    /// four candidates it will be reconstructed from.
+    pub(in crate::render) fn probe_points(grid: &BakeGrid) -> Vec<DVec2> {
+        let mut points = Vec::with_capacity((grid.width * grid.height) as usize * 2);
+        for j in 0..grid.height {
+            for i in 0..grid.width {
+                points.push(grid.texel_centre(i, j));
+                if i + 1 < grid.width && j + 1 < grid.height {
+                    points.push(grid.texel_centre(i, j) + DVec2::splat(0.5 * grid.texel));
+                }
+            }
+        }
+        points
+    }
+
+    /// Worst gap between the candidate read and the analytic distance over
+    /// the probe lattice, in world units.
+    pub(in crate::render) fn probe_error(
+        grid: &BakeGrid,
+        pieces: &[Piece],
+        elements: &[OutlineElement],
+    ) -> f64 {
+        probe_points(grid)
+            .into_iter()
+            .map(|p| (candidate_distance(grid, p) - analytic_distance(p, pieces, elements)).abs())
+            .fold(0.0, f64::max)
+    }
+
+    /// `candidate_distance` normalised the way the stored depth channel is.
+    pub(in crate::render) fn candidate_depth(grid: &BakeGrid, p: DVec2) -> f64 {
+        candidate_distance(grid, p) / grid.depth
+    }
+
+    /// The answer the bake approximates: the exact distance to the outline,
+    /// signed by the ink's own coverage.
+    pub(in crate::render) fn analytic_distance(
+        p: DVec2,
+        pieces: &[Piece],
+        elements: &[OutlineElement],
+    ) -> f64 {
+        let d = outline_distance(p, elements);
+        if coverage(p, pieces) > 0.0 { d } else { -d }
+    }
 }
 
 /// Two-pass vector distance transform (forward then backward, eight
@@ -434,57 +708,180 @@ pub(super) fn outline_distance(p: DVec2, elements: &[OutlineElement]) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use super::verify::*;
     use super::*;
     use crate::render::hull_outline::HullFit;
     use crate::render::hulls::HullAlign;
-    use crate::render::shape_test_shapes::{fits_rings, hull_with, sweep_rings};
-
-    /// Texels of slack allowed between a baked value and the analytic
-    /// distance at the same point. The seeds carry sub-texel footpoints, so
-    /// the transform's own slack is the only error left.
-    const TOLERANCE_TEXELS: f64 = 1.0;
+    use crate::render::shape_atlas::{ATLAS_MAX_REGION_AXIS, AtlasAllocator};
+    use crate::render::shape_cache::ShapeCache;
+    use crate::render::shape_test_shapes::{fits_rings, hull_with, square_ring, sweep_rings};
+    use std::io::Write;
+    use std::time::Instant;
 
     fn baked(hull: &Hull) -> BakeGrid {
         let (pieces, elements) = resolve(hull);
         bake(&pieces, &elements).expect("a hull with ink and depth bakes")
     }
 
-    /// The analytic answer the bake approximates: signed by the ink's own
-    /// coverage, magnitude the exact distance to the outline.
-    fn analytic(p: DVec2, pieces: &[Piece], elements: &[OutlineElement]) -> f64 {
-        let d = outline_distance(p, elements);
-        if coverage(p, pieces) > 0.0 { d } else { -d }
+    /// Every hull the bake tests sweep: both ring families, brushes from
+    /// hairline to heavy (wide corner arcs strain the read), both fits.
+    fn sweep_hulls() -> Vec<Hull> {
+        let mut rings: Vec<Vec<[f64; 2]>> = sweep_rings();
+        rings.extend(fits_rings().into_iter().map(|(_, ring)| ring));
+        let mut hulls = Vec::new();
+        for ring in rings {
+            for &brush in &[0.5, 2.0, 6.0, 12.0, 20.0] {
+                for fit in [HullFit::Adjusting, HullFit::Consistent] {
+                    hulls.push(Hull {
+                        fit,
+                        ..hull_with(ring.clone(), brush)
+                    });
+                }
+            }
+        }
+        hulls
+    }
+
+    /// The probe sweep over every shape family at `BAKE_TEXELS_PER_DEPTH`
+    /// itself: the fixed density is a chosen number, and this holds it to
+    /// the tolerance.
+    #[test]
+    fn the_fixed_density_meets_the_tolerance_across_the_shape_families() {
+        for hull in sweep_hulls() {
+            let (pieces, elements) = resolve(&hull);
+            let Some(grid) = bake(&pieces, &elements) else {
+                continue;
+            };
+            let tolerance = grid.depth * BAKE_ERROR_TOLERANCE_DEPTH_FRACTION;
+            let error = probe_error(&grid, &pieces, &elements);
+            assert!(
+                error <= tolerance,
+                "probe error {error} exceeds the tolerance {tolerance} (ring {:?})",
+                hull.ring
+            );
+        }
     }
 
     #[test]
-    fn bake_matches_the_analytic_distance_within_texel_tolerance() {
-        let mut rings: Vec<Vec<[f64; 2]>> = sweep_rings();
-        rings.extend(fits_rings().into_iter().map(|(_, ring)| ring));
-
-        for ring in rings {
-            for &brush in &[0.5, 2.0, 6.0] {
-                for fit in [HullFit::Adjusting, HullFit::Consistent] {
-                    let hull = Hull {
-                        fit,
-                        ..hull_with(ring.clone(), brush)
-                    };
-                    let (pieces, elements) = resolve(&hull);
-                    let Some(grid) = bake(&pieces, &elements) else {
-                        continue;
-                    };
-                    let tolerance = TOLERANCE_TEXELS * grid.texel;
-                    for j in 0..grid.height {
-                        for i in 0..grid.width {
-                            let p = grid.texel_centre(i, j);
-                            let want = analytic(p, &pieces, &elements);
-                            let got = grid.value(i, j).to_f64() * grid.depth;
-                            assert!(
-                                (got - want).abs() <= tolerance,
-                                "texel ({i},{j}) baked {got} vs analytic {want}, \
-                                 tolerance {tolerance}, brush {brush}, ring {ring:?}"
-                            );
-                        }
+    fn the_candidate_read_stays_inside_its_hard_bound_between_texel_centres() {
+        for hull in sweep_hulls() {
+            let (pieces, elements) = resolve(&hull);
+            let Some(grid) = bake(&pieces, &elements) else {
+                continue;
+            };
+            let bound = BAKE_CANDIDATE_ERROR_BOUND_TEXELS * grid.texel;
+            for j in 0..grid.height {
+                for i in 0..grid.width {
+                    for offset in [DVec2::new(0.25, 0.75), DVec2::new(0.7, 0.35)] {
+                        let p = grid.texel_centre(i, j) + offset * grid.texel;
+                        let want = analytic_distance(p, &pieces, &elements);
+                        let got = candidate_distance(&grid, p);
+                        assert!(
+                            (got - want).abs() <= bound,
+                            "between centres at ({i},{j})+{offset}: {got} vs {want}, \
+                             bound {bound}, ring {:?}",
+                            hull.ring
+                        );
                     }
+                }
+            }
+        }
+    }
+
+    /// Where the boundary is straight the read is exact: only the half
+    /// floats holding the offset stand between it and the analytic distance.
+    #[test]
+    fn a_straight_wall_reconstructs_exactly_at_any_depth() {
+        for ring in [
+            square_ring(40.0),
+            vec![[0.0, 0.0], [180.0, 0.0], [180.0, 40.0], [0.0, 40.0]],
+        ] {
+            let hull = hull_with(ring.clone(), 6.0);
+            let (pieces, elements) = resolve(&hull);
+            let grid = bake(&pieces, &elements).expect("bakes");
+
+            // f16 keeps 11 mantissa bits, so a stored offset is that fraction
+            // off; a candidate's lever arm reaches a few texels, which is the
+            // whole slack a flat wall gets.
+            let exact = 32.0 * 2f64.powi(-11) * grid.texel;
+            assert!(
+                exact < 0.05 * BAKE_CANDIDATE_ERROR_BOUND_TEXELS * grid.texel,
+                "exactness has to be far tighter than the general bound"
+            );
+
+            let mut checked = 0;
+            for j in 0..grid.height {
+                for i in 0..grid.width {
+                    for offset in [
+                        DVec2::ZERO,
+                        DVec2::new(0.25, 0.75),
+                        DVec2::new(0.7, 0.35),
+                        DVec2::splat(0.5),
+                    ] {
+                        let p = grid.texel_centre(i, j) + offset * grid.texel;
+                        // Only where every candidate sees the same kind of
+                        // wall: a rounded corner is second-order by design.
+                        if !flat_all_round(&grid, p, &elements) {
+                            continue;
+                        }
+                        checked += 1;
+                        let want = analytic_distance(p, &pieces, &elements);
+                        let got = candidate_distance(&grid, p);
+                        assert!(
+                            (got - want).abs() <= exact,
+                            "flat wall at ({i},{j})+{offset}: {got} vs {want}, \
+                             slack {exact}, ring {ring:?}"
+                        );
+                    }
+                }
+            }
+            assert!(checked > 100, "the sweep has to reach flat wall points");
+        }
+    }
+
+    /// Whether `p` and all four texels it reads from take their nearest
+    /// boundary point off a straight segment.
+    fn flat_all_round(grid: &BakeGrid, p: DVec2, elements: &[OutlineElement]) -> bool {
+        let flat = |q: DVec2| {
+            let foot = outline_closest(q, elements);
+            elements.iter().any(|element| match element {
+                OutlineElement::Seg { .. } => {
+                    element_closest(q, element).distance(foot) < 1e-9 * grid.texel.max(1.0)
+                }
+                OutlineElement::Arc { .. } => false,
+            })
+        };
+        let local = (p - grid.origin) / grid.texel - DVec2::splat(0.5);
+        let pick = |v: f64, n: u32| {
+            let low = (v.floor() as i64).clamp(0, (n - 1) as i64);
+            (low as u32, (low + 1).clamp(0, (n - 1) as i64) as u32)
+        };
+        let (i0, i1) = pick(local.x, grid.width);
+        let (j0, j1) = pick(local.y, grid.height);
+        flat(p)
+            && [(i0, j0), (i1, j0), (i0, j1), (i1, j1)]
+                .into_iter()
+                .all(|(i, j)| flat(grid.texel_centre(i, j)))
+    }
+
+    #[test]
+    fn a_footpoint_names_a_point_on_the_outline() {
+        for hull in sweep_hulls() {
+            let (pieces, elements) = resolve(&hull);
+            let Some(grid) = bake(&pieces, &elements) else {
+                continue;
+            };
+            // A stored footpoint is a real boundary point, so its own
+            // distance to the outline is zero up to the transform's slack.
+            let slack = BAKE_CANDIDATE_ERROR_BOUND_TEXELS * grid.texel;
+            for j in 0..grid.height {
+                for i in 0..grid.width {
+                    let foot = grid.footpoint(i, j);
+                    let off = outline_distance(foot, &elements);
+                    assert!(
+                        off <= slack,
+                        "texel ({i},{j}) footpoint sits {off} off the outline"
+                    );
                 }
             }
         }
@@ -496,7 +893,7 @@ mod tests {
             let hull = hull_with(ring, 8.0);
             let (pieces, elements) = resolve(&hull);
             let grid = baked(&hull);
-            let slack = TOLERANCE_TEXELS * grid.texel / grid.depth;
+            let slack = BAKE_CANDIDATE_ERROR_BOUND_TEXELS * grid.texel / grid.depth;
 
             // The depth estimate is the value 1.0 stands for, so a texel at
             // the estimate's own sample point must read 1.0.
@@ -508,7 +905,7 @@ mod tests {
             let peak = grid
                 .values
                 .iter()
-                .fold(f64::NEG_INFINITY, |acc, v| acc.max(v.to_f64()));
+                .fold(f64::NEG_INFINITY, |acc, v| acc.max(v.depth.to_f64()));
             assert!(
                 peak > 1.0 - 2.0 * slack,
                 "{name}: deepest baked value {peak} should reach 1.0"
@@ -518,7 +915,7 @@ mod tests {
             // a negative one is not.
             for j in 0..grid.height {
                 for i in 0..grid.width {
-                    let value = grid.value(i, j).to_f64();
+                    let value = grid.value(i, j).depth.to_f64();
                     if value == 0.0 {
                         continue;
                     }
@@ -551,41 +948,81 @@ mod tests {
     }
 
     #[test]
-    fn texel_size_follows_the_depth_rule_until_the_cap_bites() {
-        // A compact shape: the depth rule alone decides the texel.
-        let compact = hull_with(sweep_rings()[0].clone(), 1.0);
-        let grid = baked(&compact);
-        assert!(
-            (grid.texel - grid.depth / BAKE_TEXELS_PER_DEPTH).abs() < 1e-12,
-            "the depth rule sets the texel while the grid fits the cap"
-        );
-        assert!(grid.width <= BAKE_RESOLUTION_CAP && grid.height <= BAKE_RESOLUTION_CAP);
+    fn every_bake_sits_at_the_fixed_density_or_a_ceiling() {
+        for hull in sweep_hulls() {
+            let (pieces, elements) = resolve(&hull);
+            let Some(grid) = bake(&pieces, &elements) else {
+                continue;
+            };
+            assert!(
+                grid.width <= ATLAS_MAX_REGION_AXIS && grid.height <= ATLAS_MAX_REGION_AXIS,
+                "{}x{} must fit the atlas axis",
+                grid.width,
+                grid.height
+            );
+            assert!(
+                grid.width * grid.height <= BAKE_TEXEL_BUDGET,
+                "{}x{} must respect the texel budget",
+                grid.width,
+                grid.height
+            );
+            // The density is fixed, so the texel is the depth divided by it —
+            // coarser only where a ceiling forced it.
+            let wanted = grid.depth / BAKE_TEXELS_PER_DEPTH;
+            assert!(
+                grid.texel >= wanted - 1e-9,
+                "texel {} is finer than the fixed density asks for",
+                grid.texel
+            );
+        }
+    }
 
-        // A long thin shape: its span over the depth rule's texel would run
-        // far past the cap, so the texel grows instead.
+    #[test]
+    fn an_elongated_shape_spends_its_budget_along_its_long_axis() {
+        // Nothing squares a grid off any more: the two axes are sized from
+        // one shared texel size, so a long thin shape stays long and thin.
+        for (name, ring) in fits_rings() {
+            let hull = hull_with(ring, 12.0);
+            let (pieces, elements) = resolve(&hull);
+            let (min, max) = bbox(&pieces).expect("ink has a bbox");
+            let grid = bake(&pieces, &elements).expect("bakes");
+            let span = max - min;
+            let aspect = span.x.max(span.y) / span.x.min(span.y);
+            let grid_aspect =
+                (grid.width.max(grid.height) as f64) / (grid.width.min(grid.height) as f64);
+            assert!(
+                grid_aspect >= aspect * 0.5,
+                "{name}: span aspect {aspect:.2} but grid {}x{} is {grid_aspect:.2}",
+                grid.width,
+                grid.height
+            );
+        }
+    }
+
+    #[test]
+    fn a_shape_too_wide_for_the_ceilings_is_coarsened_not_refined() {
+        // Span far past the budget at the fixed density: the texel grows to
+        // fit, and both ceilings still hold.
         let sliver = hull_with(
             vec![[0.0, 0.0], [4000.0, 0.0], [4000.0, 10.0], [0.0, 10.0]],
             2.0,
         );
-        let grid = baked(&sliver);
-        assert!(
-            grid.width <= BAKE_RESOLUTION_CAP && grid.height <= BAKE_RESOLUTION_CAP,
-            "{}x{} must respect the cap",
-            grid.width,
-            grid.height
-        );
+        let (pieces, elements) = resolve(&sliver);
+        let grid = bake(&pieces, &elements).expect("the sliver bakes");
+        assert!(grid.width <= ATLAS_MAX_REGION_AXIS);
+        assert!(grid.height <= ATLAS_MAX_REGION_AXIS);
+        assert!(grid.width * grid.height <= BAKE_TEXEL_BUDGET);
         assert!(
             grid.texel > grid.depth / BAKE_TEXELS_PER_DEPTH,
-            "the cap coarsened the texel"
+            "the ceilings coarsened the texel"
         );
     }
 
     #[test]
     fn bake_content_only_moves_the_grid_not_its_values() {
         // The same form somewhere else: the grid follows, its values do not.
-        // (The two builds re-resolve the geometry at different magnitudes,
-        // so they agree to the field's own precision, not bit for bit —
-        // `shape_cache` translates a built grid instead, which is exact.)
+        // Two separate builds agree to the field's precision, not bit for
+        // bit; `shape_cache` translates a built grid, which is exact.
         let ring = fits_rings()[1].1.clone();
         let here = hull_with(ring.clone(), 6.0);
         let delta = DVec2::new(1234.5, -678.25);
@@ -602,11 +1039,26 @@ mod tests {
         assert!((a.depth - b.depth).abs() < 1e-9 * a.depth);
         assert!((b.origin - (a.origin + delta)).length() < 1e-6);
 
-        let tolerance = TOLERANCE_TEXELS * a.texel / a.depth;
+        let depth_slack = BAKE_CANDIDATE_ERROR_BOUND_TEXELS * a.texel / a.depth;
         for (index, (left, right)) in a.values.iter().zip(&b.values).enumerate() {
             assert!(
-                (left.to_f64() - right.to_f64()).abs() <= tolerance,
-                "texel {index}: {left} here, {right} there"
+                (left.depth.to_f64() - right.depth.to_f64()).abs() <= depth_slack,
+                "texel {index} depth: {} here, {} there",
+                left.depth,
+                right.depth
+            );
+        }
+
+        // Two boundary points can be near enough equidistant for the builds
+        // to name different footpoints, so the reconstruction is what is
+        // compared, not the offset.
+        let bound = BAKE_CANDIDATE_ERROR_BOUND_TEXELS * a.texel;
+        for p in probe_points(&a) {
+            let here = candidate_distance(&a, p);
+            let there = candidate_distance(&b, p + delta);
+            assert!(
+                (here - there).abs() <= bound,
+                "candidate read at {p}: {here} here, {there} there"
             );
         }
     }
@@ -626,5 +1078,321 @@ mod tests {
             bake(&pieces, &elements).is_none(),
             "a zero-brush capsule has no depth to normalise against"
         );
+    }
+
+    /// The verifier's doubling ladder over the whole sweep: the coarsest
+    /// density each shape gets away with, and the margin the fixed density
+    /// leaves it. Ignored: it prints rather than asserts.
+    #[test]
+    #[ignore]
+    fn the_density_each_shape_family_needs() {
+        let mut worst_needed = 0.0f64;
+        let mut worst_margin = 0.0f64;
+        println!("points  brush  fit          needed  fixed grid   fixed error/depth");
+        for hull in sweep_hulls() {
+            let (pieces, elements) = resolve(&hull);
+            let (Some(outcome), Some(fixed)) =
+                (bake_measured(&pieces, &elements), bake(&pieces, &elements))
+            else {
+                continue;
+            };
+            let needed = outcome.grid.depth / outcome.grid.texel;
+            let margin = probe_error(&fixed, &pieces, &elements) / fixed.depth;
+            worst_needed = worst_needed.max(needed);
+            worst_margin = worst_margin.max(margin);
+            println!(
+                "{:>6}  {:>5}  {:<11?} {:>6.2}  {:>4}x{:<4}   {:>17.5}",
+                hull.ring.len(),
+                hull.brush,
+                hull.fit,
+                needed,
+                fixed.width,
+                fixed.height,
+                margin
+            );
+        }
+        println!(
+            "coarsest density any shape needs: {worst_needed:.2} \
+             (fixed at {BAKE_TEXELS_PER_DEPTH}); worst error/depth at the fixed \
+             density: {worst_margin:.5} against a tolerance of \
+             {BAKE_ERROR_TOLERANCE_DEPTH_FRACTION}"
+        );
+    }
+
+    /// Bake cost per shape, plus what the atlas and the cache end up holding.
+    /// Ignored: it prints rather than asserts.
+    #[test]
+    #[ignore]
+    fn bake_timings_and_occupancy() {
+        let mut allocator = AtlasAllocator::new();
+        let mut cache = ShapeCache::new();
+        let mut hulls = Vec::new();
+
+        // Fixed-density bakes beside probe-and-double bakes of the same push.
+        println!("shape                 texels    texel      error/depth   micros  probing");
+        for (name, ring) in fits_rings() {
+            for &brush in &[2.0, 20.0] {
+                let hull = hull_with(ring.clone(), brush);
+                let (pieces, elements) = resolve(&hull);
+                let runs = 50;
+                let grid = bake(&pieces, &elements).expect("bakes");
+                let start = Instant::now();
+                for _ in 0..runs {
+                    bake(&pieces, &elements).expect("bakes");
+                }
+                let micros = start.elapsed().as_secs_f64() * 1e6 / runs as f64;
+                let start = Instant::now();
+                for _ in 0..runs {
+                    probing_bake(&pieces, &elements).expect("bakes");
+                }
+                let probing = start.elapsed().as_secs_f64() * 1e6 / runs as f64;
+                let error = probe_error(&grid, &pieces, &elements);
+                println!(
+                    "{:<18} {:>4}x{:<4} {:>9.3} {:>13.5} {:>8.0} {:>9.0}",
+                    format!("{name} brush {brush}"),
+                    grid.width,
+                    grid.height,
+                    grid.texel,
+                    error / grid.depth,
+                    micros,
+                    probing
+                );
+                hulls.push(hull);
+            }
+        }
+
+        cache.reconcile(&hulls, &mut allocator);
+        let atlas = allocator.occupancy();
+        let stats = cache.stats();
+        println!(
+            "atlas: {} regions, {} content texels, {} slot texels, {} capacity ({:.3}% slotted)",
+            atlas.regions,
+            atlas.content_texels,
+            atlas.slot_texels,
+            atlas.capacity_texels,
+            100.0 * atlas.slot_texels as f64 / atlas.capacity_texels as f64
+        );
+        println!(
+            "cache: {} shapes, {} grid texels",
+            stats.shapes, stats.grid_texels
+        );
+    }
+
+    /// Four reads of one bake side by side, for the shapes whose corners
+    /// strain a grid most. Panels left to right: dot read (nearest footpoint,
+    /// no direction), bilinear (the depth channel interpolated),
+    /// perpendicular (the shipping read), analytic (the truth). Ignored: it
+    /// writes images to look at.
+    #[test]
+    #[ignore]
+    fn the_reads_render_beside_the_analytic_field() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/shape_bake_comparison");
+        std::fs::create_dir_all(&dir).expect("comparison directory");
+
+        let wanted = ["sliver", "mixed", "hexagon"];
+        println!("panels left to right: dot | bilinear | perpendicular | analytic");
+        println!("max depth error against the analytic panel, whole panel (inked part only)");
+        println!("shape                     dot            bilinear       perpendicular");
+        for (name, ring) in fits_rings() {
+            if !wanted.contains(&name) {
+                continue;
+            }
+            let hull = hull_with(ring, 12.0);
+            let (pieces, elements) = resolve(&hull);
+            let grid = bake(&pieces, &elements).expect("bakes");
+
+            let (image, errors, inside) = comparison_image(&grid, &pieces, &elements);
+            let ppm = dir.join(format!("{name}.ppm"));
+            std::fs::write(&ppm, image).expect("write ppm");
+            let png = to_png(&ppm);
+            let cell = |whole: f64, inked: f64| format!("{whole:.5} ({inked:.5})");
+            println!(
+                "{name:<12} {:<15} {:<15} {:<15} {} ({}x{} texels)",
+                cell(errors[0], inside[0]),
+                cell(errors[1], inside[1]),
+                cell(errors[2], inside[2]),
+                png.display(),
+                grid.width,
+                grid.height
+            );
+        }
+    }
+
+    /// The PPM beside it as a PNG, if `ffmpeg` is on the path — the file
+    /// anything but a graphics tool will open. Falls back to naming the PPM.
+    fn to_png(ppm: &std::path::Path) -> std::path::PathBuf {
+        let png = ppm.with_extension("png");
+        let converted = std::process::Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-i"])
+            .arg(ppm)
+            .arg(&png)
+            .status()
+            .is_ok_and(|status| status.success());
+        if converted { png } else { ppm.to_path_buf() }
+    }
+
+    /// Pixels per side of one panel in the comparison image — far finer than
+    /// any bake grid, so the reconstruction is seen between texels.
+    const COMPARISON_PIXELS: u32 = 512;
+
+    /// Pixels of black between neighbouring panels.
+    const COMPARISON_GAP: u32 = 8;
+
+    /// One shape's four-panel comparison PPM and the worst normalised depth
+    /// error of the first three panels against the fourth — over the whole
+    /// panel, and over the inked part alone, which is all the shader keeps.
+    fn comparison_image(
+        grid: &BakeGrid,
+        pieces: &[Piece],
+        elements: &[OutlineElement],
+    ) -> (Vec<u8>, [f64; 3], [f64; 3]) {
+        let n = COMPARISON_PIXELS;
+        let gap = COMPARISON_GAP;
+        let width = 4 * n + 3 * gap;
+        let span = DVec2::new(grid.width as f64, grid.height as f64) * grid.texel;
+        let step = span / n as f64;
+
+        let mut panels = vec![vec![[0u8; 3]; (n * n) as usize]; 4];
+        let mut errors = [0.0f64; 3];
+        let mut inside = [0.0f64; 3];
+        for row in 0..n {
+            for column in 0..n {
+                let p = grid.origin
+                    + DVec2::new(
+                        (column as f64 + 0.5) * step.x,
+                        ((n - 1 - row) as f64 + 0.5) * step.y,
+                    );
+                let want = analytic_distance(p, pieces, elements) / grid.depth;
+                let reads = [
+                    dot_candidate_distance(grid, p) / grid.depth,
+                    bilinear_depth(grid, p),
+                    candidate_depth(grid, p),
+                ];
+                let idx = (row * n + column) as usize;
+                for (panel, read) in reads.iter().enumerate() {
+                    let error = (read - want).abs();
+                    errors[panel] = errors[panel].max(error);
+                    if want > 0.0 {
+                        inside[panel] = inside[panel].max(error);
+                    }
+                    panels[panel][idx] = ramp(*read);
+                }
+                panels[3][idx] = ramp(want);
+            }
+        }
+
+        let mut out = Vec::new();
+        write!(out, "P6\n{width} {n}\n255\n").expect("ppm header");
+        for row in 0..n {
+            for (panel, pixels) in panels.iter().enumerate() {
+                if panel > 0 {
+                    out.extend(std::iter::repeat_n(0u8, (gap * 3) as usize));
+                }
+                for column in 0..n {
+                    out.extend_from_slice(&pixels[(row * n + column) as usize]);
+                }
+            }
+        }
+        (out, errors, inside)
+    }
+
+    /// Probe-and-double sizing: bake coarse, probe the dot read against the
+    /// analytic distance, double until the tolerance is met. The timing
+    /// baseline the fixed density is measured against.
+    fn probing_bake(pieces: &[Piece], elements: &[OutlineElement]) -> Option<BakeGrid> {
+        let mut density = 6.0;
+        loop {
+            let plan = plan(pieces, elements, density)?;
+            let grid = bake_at(
+                pieces,
+                elements,
+                plan.origin,
+                plan.texel,
+                plan.width,
+                plan.height,
+                plan.depth,
+            );
+            let error = probe_points(&grid)
+                .into_iter()
+                .map(|p| {
+                    (dot_candidate_distance(&grid, p) - analytic_distance(p, pieces, elements))
+                        .abs()
+                })
+                .fold(0.0, f64::max);
+            if error <= plan.depth * BAKE_ERROR_TOLERANCE_DEPTH_FRACTION || plan.limited {
+                return Some(grid);
+            }
+            density *= 2.0;
+        }
+    }
+
+    /// The dot read: the nearest of the four surrounding footpoints, signed
+    /// by which side of it the query sits. A comparison panel.
+    fn dot_candidate_distance(grid: &BakeGrid, p: DVec2) -> f64 {
+        let (i0, i1, j0, j1) = surrounding(grid, p);
+        let mut best = f64::INFINITY;
+        let mut inside = false;
+        for (i, j) in [(i0, j0), (i1, j0), (i0, j1), (i1, j1)] {
+            let foot = grid.footpoint(i, j);
+            let distance = p.distance(foot);
+            if distance < best {
+                best = distance;
+                let stored = grid.value(i, j).depth.to_f64();
+                let inward =
+                    (grid.texel_centre(i, j) - foot) * if stored < 0.0 { -1.0 } else { 1.0 };
+                inside = if inward.length_squared() <= 0.0 {
+                    stored >= 0.0
+                } else {
+                    (p - foot).dot(inward) >= 0.0
+                };
+            }
+        }
+        if inside { best } else { -best }
+    }
+
+    /// The depth channel read as a plain scalar field, bilinear between
+    /// texel centres. A comparison panel.
+    fn bilinear_depth(grid: &BakeGrid, p: DVec2) -> f64 {
+        let (i0, i1, j0, j1) = surrounding(grid, p);
+        let local = (p - grid.origin) / grid.texel - DVec2::splat(0.5);
+        let fx = (local.x - i0 as f64).clamp(0.0, 1.0);
+        let fy = (local.y - j0 as f64).clamp(0.0, 1.0);
+        let at = |i: u32, j: u32| grid.value(i, j).depth.to_f64();
+        let bottom = at(i0, j0) + (at(i1, j0) - at(i0, j0)) * fx;
+        let top = at(i0, j1) + (at(i1, j1) - at(i0, j1)) * fx;
+        bottom + (top - bottom) * fy
+    }
+
+    /// The four texel indices any read of `p` draws on.
+    fn surrounding(grid: &BakeGrid, p: DVec2) -> (u32, u32, u32, u32) {
+        let local = (p - grid.origin) / grid.texel - DVec2::splat(0.5);
+        let pick = |v: f64, n: u32| {
+            let low = (v.floor() as i64).clamp(0, (n - 1) as i64);
+            (low as u32, (low + 1).clamp(0, (n - 1) as i64) as u32)
+        };
+        let (i0, i1) = pick(local.x, grid.width);
+        let (j0, j1) = pick(local.y, grid.height);
+        (i0, i1, j0, j1)
+    }
+
+    /// Normalised depth to colour: cool outside, warm inside, with a dark
+    /// iso-ring every eighth of the depth so a bent contour shows up.
+    fn ramp(depth: f64) -> [u8; 3] {
+        let ring = ((depth * 8.0).fract().abs() < 0.06) && depth > 0.0;
+        if ring {
+            return [20, 20, 24];
+        }
+        if depth < 0.0 {
+            let t = (-depth * 6.0).clamp(0.0, 1.0);
+            [
+                (40.0 * (1.0 - t)) as u8,
+                0,
+                (170.0 * (1.0 - t) + 40.0) as u8,
+            ]
+        } else {
+            let t = depth.clamp(0.0, 1.0);
+            [(60.0 + 195.0 * t) as u8, (30.0 + 180.0 * t) as u8, 60]
+        }
     }
 }

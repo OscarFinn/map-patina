@@ -100,6 +100,13 @@ fn translate(cached: &mut CachedShape, delta: DVec2) {
     cached.grid.origin += delta;
 }
 
+/// How much bake the retained set is holding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ShapeCacheStats {
+    pub shapes: usize,
+    pub grid_texels: u64,
+}
+
 /// Per-shape build products retained across pushes: an unchanged shape is
 /// never re-traced or re-baked, and the shared reference only moves once
 /// incoming content has travelled past `SHAPE_REBASE_DISTANCE_M`.
@@ -139,6 +146,18 @@ impl ShapeCache {
     /// them, so they are not retained and are retried on the next push.
     pub fn unplaced(&self) -> usize {
         self.unplaced
+    }
+
+    /// What the retained set costs the atlas.
+    pub fn stats(&self) -> ShapeCacheStats {
+        ShapeCacheStats {
+            shapes: self.cache.len(),
+            grid_texels: self
+                .cache
+                .values()
+                .map(|c| c.grid.width as u64 * c.grid.height as u64)
+                .sum(),
+        }
     }
 
     /// Updates the retained set for `shapes` and returns their keys in the
@@ -273,8 +292,13 @@ mod tests {
         cache.cache[&ShapeKey::from(shape)].build_id
     }
 
+    /// Every stored half of a grid, depth and footpoint alike — what a
+    /// translation must leave alone.
     fn bits(grid: &BakeGrid) -> Vec<u16> {
-        grid.values.iter().map(|v| v.to_bits()).collect()
+        grid.values
+            .iter()
+            .flat_map(|v| v.channels().map(|channel| channel.to_bits()))
+            .collect()
     }
 
     #[test]
@@ -445,6 +469,32 @@ mod tests {
                 "an outline element drifted"
             );
         }
+    }
+
+    #[test]
+    fn stats_count_the_retained_shapes_and_their_texels() {
+        let a = square_at(0.0, 0.0, 1.0, 0.2);
+        let b = square_at(5.0, 0.0, 1.0, 0.2);
+        let mut allocator = AtlasAllocator::new();
+        let mut cache = ShapeCache::new();
+        cache.reconcile(&[a.clone(), b.clone()], &mut allocator);
+
+        let stats = cache.stats();
+        assert_eq!(stats.shapes, 2);
+        let expected: u64 = [&a, &b]
+            .iter()
+            .map(|shape| {
+                let grid = &cache.cache[&ShapeKey::from(*shape)].grid;
+                grid.width as u64 * grid.height as u64
+            })
+            .sum();
+        assert_eq!(stats.grid_texels, expected);
+
+        // The atlas's own count is the same content, gutter aside.
+        assert_eq!(allocator.occupancy().content_texels, expected);
+
+        cache.reconcile(&[], &mut allocator);
+        assert_eq!(cache.stats(), ShapeCacheStats::default());
     }
 
     #[test]
