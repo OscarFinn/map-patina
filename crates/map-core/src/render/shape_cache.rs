@@ -1,0 +1,465 @@
+//! Retained shape build products, keyed by a shape's own geometry: outline,
+//! bake grid, atlas region, depth and bbox. Departed content is evicted and
+//! its region freed, arrivals are traced and baked, and a rebase only
+//! translates what is already built — distances do not move with a shape, so
+//! a bake is never redone for one.
+
+use std::collections::{HashMap, HashSet};
+
+use glam::DVec2;
+
+use crate::camera::{world_units_per_metre, world_y_to_lat};
+
+use super::hull_outline::{HullFit, OutlineElement};
+use super::hulls::{Hull, HullAlign, centroid};
+use super::shape_atlas::{AtlasAllocator, AtlasRegion};
+use super::shape_bake::{BakeGrid, bake, bbox, resolve};
+
+/// Real ground distance (metres) the retained set's reference rebases past.
+/// f32 keeps about 24 bits of mantissa, so a coordinate this far out rounds
+/// by 1000.0 * 6e-8 ≈ 0.06mm — invisible at any zoom this engine draws.
+const SHAPE_REBASE_DISTANCE_M: f64 = 1_000.0;
+
+/// `SHAPE_REBASE_DISTANCE_M` in world units at `reference`'s own latitude —
+/// Web Mercator's scale is not uniform, so the same ground distance spans
+/// more world units nearer the poles.
+fn rebase_threshold(reference: DVec2) -> f64 {
+    SHAPE_REBASE_DISTANCE_M * world_units_per_metre(world_y_to_lat(reference.y))
+}
+
+/// Bit-exact content key for one shape's geometry: the ring and the
+/// morphology dials, floats compared by bit pattern. Style is absent by
+/// design — nothing in a style changes the distance field.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(super) struct ShapeKey {
+    ring: Vec<(u64, u64)>,
+    brush: u64,
+    align: u8,
+    fit: u8,
+    spread: u64,
+}
+
+impl From<&Hull> for ShapeKey {
+    fn from(hull: &Hull) -> Self {
+        ShapeKey {
+            ring: hull
+                .ring
+                .iter()
+                .map(|&[x, y]| (x.to_bits(), y.to_bits()))
+                .collect(),
+            brush: hull.brush.to_bits(),
+            align: match hull.align {
+                HullAlign::Inside => 0,
+                HullAlign::Centre => 1,
+                HullAlign::Outside => 2,
+            },
+            fit: match hull.fit {
+                HullFit::Adjusting => 0,
+                HullFit::Consistent => 1,
+            },
+            spread: hull.spread.to_bits(),
+        }
+    }
+}
+
+/// One retained shape's build products, every coordinate relative to
+/// `ShapeCache`'s current reference. `build_id` only matters to tests: it
+/// steps whenever this entry is built, so reuse across a push is checkable.
+#[derive(Clone)]
+pub(super) struct CachedShape {
+    pub outline: Vec<OutlineElement>,
+    pub bbox_min: DVec2,
+    pub bbox_max: DVec2,
+    pub depth: f64,
+    pub grid: BakeGrid,
+    pub region: AtlasRegion,
+    #[cfg(test)]
+    build_id: u64,
+}
+
+/// Shifts one entry's stored geometry by `delta`. The grid's values are
+/// untouched: a bake measures distance to the shape's own outline, which a
+/// translation cannot change — only where the grid sits moves.
+fn translate(cached: &mut CachedShape, delta: DVec2) {
+    for element in &mut cached.outline {
+        match element {
+            OutlineElement::Seg { a, b } => {
+                a[0] += delta.x;
+                a[1] += delta.y;
+                b[0] += delta.x;
+                b[1] += delta.y;
+            }
+            OutlineElement::Arc { centre, .. } => {
+                centre[0] += delta.x;
+                centre[1] += delta.y;
+            }
+        }
+    }
+    cached.bbox_min += delta;
+    cached.bbox_max += delta;
+    cached.grid.origin += delta;
+}
+
+/// Per-shape build products retained across pushes: an unchanged shape is
+/// never re-traced or re-baked, and the shared reference only moves once
+/// incoming content has travelled past `SHAPE_REBASE_DISTANCE_M`.
+pub(super) struct ShapeCache {
+    reference: Option<DVec2>,
+    cache: HashMap<ShapeKey, CachedShape>,
+    pending: Vec<ShapeKey>,
+    unplaced: usize,
+    #[cfg(test)]
+    next_build_id: u64,
+}
+
+impl ShapeCache {
+    pub fn new() -> Self {
+        Self {
+            reference: None,
+            cache: HashMap::new(),
+            pending: Vec::new(),
+            unplaced: 0,
+            #[cfg(test)]
+            next_build_id: 0,
+        }
+    }
+
+    /// The reference every retained entry's geometry sits relative to —
+    /// `DVec2::ZERO` before the first non-empty push.
+    pub fn reference(&self) -> DVec2 {
+        self.reference.unwrap_or(DVec2::ZERO)
+    }
+
+    /// This push's entry for `key`, if it is retained.
+    pub fn get(&self, key: &ShapeKey) -> Option<&CachedShape> {
+        self.cache.get(key)
+    }
+
+    /// Shapes this push could not place: the atlas had no slot left for
+    /// them, so they are not retained and are retried on the next push.
+    pub fn unplaced(&self) -> usize {
+        self.unplaced
+    }
+
+    /// Updates the retained set for `shapes` and returns their keys in the
+    /// pushed order (the paint order). An empty push drops every entry and
+    /// frees every region; the reference stays warm.
+    pub fn reconcile(&mut self, shapes: &[Hull], allocator: &mut AtlasAllocator) -> Vec<ShapeKey> {
+        self.unplaced = 0;
+        if shapes.is_empty() {
+            for (_, cached) in self.cache.drain() {
+                allocator.free(&cached.region);
+            }
+            return Vec::new();
+        }
+
+        let keys: Vec<ShapeKey> = shapes.iter().map(ShapeKey::from).collect();
+        self.evict_departed(&keys, allocator);
+        self.rebase_if_past_threshold(shapes);
+        self.build_arrivals(shapes, &keys, allocator);
+        keys.into_iter()
+            .filter(|k| self.cache.contains_key(k))
+            .collect()
+    }
+
+    /// Entries baked since the last `clear_pending` — the atlas regions still
+    /// holding stale texels.
+    pub fn pending_uploads(&self) -> impl Iterator<Item = (AtlasRegion, &BakeGrid)> {
+        self.pending
+            .iter()
+            .filter_map(|key| self.cache.get(key).map(|c| (c.region, &c.grid)))
+    }
+
+    pub fn clear_pending(&mut self) {
+        self.pending.clear();
+    }
+
+    /// Drops every entry whose key is absent from `keys`, returning its atlas
+    /// region to the allocator. A shape whose geometry changed carries a new
+    /// key, so its old entry reads as departed.
+    fn evict_departed(&mut self, keys: &[ShapeKey], allocator: &mut AtlasAllocator) {
+        let live: HashSet<&ShapeKey> = keys.iter().collect();
+        let departed: Vec<ShapeKey> = self
+            .cache
+            .keys()
+            .filter(|key| !live.contains(key))
+            .cloned()
+            .collect();
+        for key in departed {
+            if let Some(cached) = self.cache.remove(&key) {
+                allocator.free(&cached.region);
+            }
+        }
+        self.pending.retain(|key| live.contains(key));
+    }
+
+    /// First non-empty push: adopts the content's own centroid. Afterwards:
+    /// translates every retained entry by the delta, but only once the
+    /// centroid has drifted past `rebase_threshold`.
+    fn rebase_if_past_threshold(&mut self, shapes: &[Hull]) {
+        let candidate = centroid(shapes);
+        let Some(current) = self.reference else {
+            self.reference = Some(candidate);
+            return;
+        };
+        if candidate.distance(current) > rebase_threshold(current) {
+            let delta = current - candidate;
+            for cached in self.cache.values_mut() {
+                translate(cached, delta);
+            }
+            self.reference = Some(candidate);
+        }
+    }
+
+    /// Traces, bakes and places exactly the shapes whose key is not already
+    /// retained. A shape with no ink is skipped; one the atlas cannot place
+    /// is counted in `unplaced` and left uncached.
+    fn build_arrivals(
+        &mut self,
+        shapes: &[Hull],
+        keys: &[ShapeKey],
+        allocator: &mut AtlasAllocator,
+    ) {
+        let reference = self.reference();
+        for (shape, key) in shapes.iter().zip(keys) {
+            if self.cache.contains_key(key) {
+                continue;
+            }
+            let local = Hull {
+                ring: shape
+                    .ring
+                    .iter()
+                    .map(|&[x, y]| [x - reference.x, y - reference.y])
+                    .collect(),
+                ..shape.clone()
+            };
+            let (pieces, outline) = resolve(&local);
+            let (Some((bbox_min, bbox_max)), Some(grid)) = (bbox(&pieces), bake(&pieces, &outline))
+            else {
+                continue;
+            };
+            let Some(region) = allocator.allocate(grid.width, grid.height) else {
+                self.unplaced += 1;
+                continue;
+            };
+            #[cfg(test)]
+            {
+                self.next_build_id += 1;
+            }
+            self.cache.insert(
+                key.clone(),
+                CachedShape {
+                    outline,
+                    bbox_min,
+                    bbox_max,
+                    depth: grid.depth,
+                    grid,
+                    region,
+                    #[cfg(test)]
+                    build_id: self.next_build_id,
+                },
+            );
+            self.pending.push(key.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::shape_test_shapes::{fits_rings, hull_with, square_at};
+
+    fn build_id_of(cache: &ShapeCache, shape: &Hull) -> u64 {
+        cache.cache[&ShapeKey::from(shape)].build_id
+    }
+
+    fn bits(grid: &BakeGrid) -> Vec<u16> {
+        grid.values.iter().map(|v| v.to_bits()).collect()
+    }
+
+    #[test]
+    fn only_arrivals_are_traced_and_baked() {
+        let a = square_at(0.0, 0.0, 1.0, 0.2);
+        let b = square_at(5.0, 0.0, 1.0, 0.2);
+        let mut allocator = AtlasAllocator::new();
+        let mut cache = ShapeCache::new();
+        cache.reconcile(&[a.clone(), b.clone()], &mut allocator);
+        let (a_build, b_build) = (build_id_of(&cache, &a), build_id_of(&cache, &b));
+        assert_ne!(a_build, b_build, "each shape gets its own build");
+
+        let c = square_at(-5.0, 0.0, 1.0, 0.2);
+        cache.reconcile(&[a.clone(), b.clone(), c.clone()], &mut allocator);
+        assert_eq!(build_id_of(&cache, &a), a_build, "a reused, not rebuilt");
+        assert_eq!(build_id_of(&cache, &b), b_build, "b reused, not rebuilt");
+        assert!(cache.cache.contains_key(&ShapeKey::from(&c)), "c is new");
+    }
+
+    #[test]
+    fn a_departed_shape_frees_its_atlas_region() {
+        let a = square_at(0.0, 0.0, 1.0, 0.2);
+        let b = square_at(5.0, 0.0, 1.0, 0.2);
+        let mut allocator = AtlasAllocator::new();
+        let mut cache = ShapeCache::new();
+        cache.reconcile(&[a.clone(), b.clone()], &mut allocator);
+        let b_slot = cache.cache[&ShapeKey::from(&b)].region.slot();
+
+        cache.reconcile(std::slice::from_ref(&a), &mut allocator);
+        assert_eq!(cache.cache.len(), 1, "b's entry is gone");
+
+        // The freed slot is the one the next region of that size takes.
+        let c = square_at(9.0, 0.0, 1.0, 0.2);
+        cache.reconcile(&[a, c.clone()], &mut allocator);
+        assert_eq!(
+            cache.cache[&ShapeKey::from(&c)].region.slot(),
+            b_slot,
+            "the departed shape's slot was reused"
+        );
+    }
+
+    #[test]
+    fn an_empty_push_drops_everything_and_frees_every_region() {
+        let a = square_at(0.0, 0.0, 1.0, 0.2);
+        let mut allocator = AtlasAllocator::new();
+        let mut cache = ShapeCache::new();
+        cache.reconcile(std::slice::from_ref(&a), &mut allocator);
+        let slot = cache.cache[&ShapeKey::from(&a)].region.slot();
+
+        assert!(cache.reconcile(&[], &mut allocator).is_empty());
+        assert!(cache.cache.is_empty());
+        cache.reconcile(std::slice::from_ref(&a), &mut allocator);
+        assert_eq!(cache.cache[&ShapeKey::from(&a)].region.slot(), slot);
+    }
+
+    #[test]
+    fn changed_geometry_reads_as_a_departure_then_an_arrival() {
+        let a = square_at(0.0, 0.0, 1.0, 0.2);
+        let mut allocator = AtlasAllocator::new();
+        let mut cache = ShapeCache::new();
+        cache.reconcile(std::slice::from_ref(&a), &mut allocator);
+        let old_key = ShapeKey::from(&a);
+        let old_build = build_id_of(&cache, &a);
+
+        let changed = square_at(0.0, 0.0, 1.0, 0.3);
+        cache.reconcile(std::slice::from_ref(&changed), &mut allocator);
+        assert!(!cache.cache.contains_key(&old_key), "old content departed");
+        assert_ne!(build_id_of(&cache, &changed), old_build, "a fresh build");
+    }
+
+    #[test]
+    fn style_alone_never_costs_a_rebake() {
+        let a = square_at(0.0, 0.0, 1.0, 0.2);
+        let mut allocator = AtlasAllocator::new();
+        let mut cache = ShapeCache::new();
+        cache.reconcile(std::slice::from_ref(&a), &mut allocator);
+        let build = build_id_of(&cache, &a);
+
+        let restyled = Hull {
+            style: a.style.wrapping_add(1),
+            rings: a.rings + 2.0,
+            ..a.clone()
+        };
+        cache.reconcile(std::slice::from_ref(&restyled), &mut allocator);
+        assert_eq!(
+            build_id_of(&cache, &restyled),
+            build,
+            "the distance field does not depend on style"
+        );
+    }
+
+    #[test]
+    fn rebase_fires_past_the_threshold_and_not_before() {
+        let base_y = 0.5;
+        let mut allocator = AtlasAllocator::new();
+        let mut cache = ShapeCache::new();
+        cache.reconcile(&[square_at(0.0, base_y, 1e-6, 1e-7)], &mut allocator);
+        let reference = cache.reference();
+        let threshold = rebase_threshold(reference);
+
+        cache.reconcile(
+            &[square_at(threshold * 0.9, base_y, 1e-6, 1e-7)],
+            &mut allocator,
+        );
+        assert_eq!(cache.reference(), reference, "under threshold: no rebase");
+
+        cache.reconcile(
+            &[square_at(threshold * 2.0, base_y, 1e-6, 1e-7)],
+            &mut allocator,
+        );
+        assert_ne!(cache.reference(), reference, "past threshold: rebase fires");
+    }
+
+    #[test]
+    fn a_rebase_translates_the_grid_and_leaves_its_bytes_identical() {
+        let ring = fits_rings()[2].1.clone();
+        let scale = 1e-5; // a hexagon small enough to sit in one map region
+        let background = hull_with(
+            ring.iter()
+                .map(|&[x, y]| [0.5 + x * scale, 0.5 + y * scale])
+                .collect(),
+            80.0 * scale,
+        );
+        let mut allocator = AtlasAllocator::new();
+        let mut cache = ShapeCache::new();
+        cache.reconcile(std::slice::from_ref(&background), &mut allocator);
+
+        let key = ShapeKey::from(&background);
+        let before = cache.cache[&key].clone();
+        let old_reference = cache.reference();
+        let threshold = rebase_threshold(old_reference);
+
+        let moved = square_at(threshold * 3.0, 0.5, 1e-6, 1e-7);
+        cache.reconcile(&[background.clone(), moved], &mut allocator);
+        let new_reference = cache.reference();
+        assert_ne!(new_reference, old_reference, "the push must rebase");
+
+        let after = &cache.cache[&key];
+        assert_eq!(after.build_id, before.build_id, "translated, not rebuilt");
+        assert_eq!(
+            bits(&after.grid),
+            bits(&before.grid),
+            "bake bytes untouched"
+        );
+        assert_eq!(after.region, before.region, "the atlas region is untouched");
+        assert_eq!(after.grid.texel, before.grid.texel);
+        assert_eq!(after.depth, before.depth);
+
+        // Every translated coordinate names the same world position it did.
+        let world = |local: DVec2, reference: DVec2| local + reference;
+        assert!(
+            world(before.grid.origin, old_reference)
+                .distance(world(after.grid.origin, new_reference))
+                < 1e-12,
+            "the grid stayed where the shape is"
+        );
+        assert!(
+            world(before.bbox_min, old_reference).distance(world(after.bbox_min, new_reference))
+                < 1e-12
+        );
+        for (a, b) in before.outline.iter().zip(&after.outline) {
+            let anchor = |e: &OutlineElement| match *e {
+                OutlineElement::Seg { a, .. } => DVec2::from(a),
+                OutlineElement::Arc { centre, .. } => DVec2::from(centre),
+            };
+            assert!(
+                world(anchor(a), old_reference).distance(world(anchor(b), new_reference)) < 1e-12,
+                "an outline element drifted"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_uploads_cover_arrivals_only() {
+        let a = square_at(0.0, 0.0, 1.0, 0.2);
+        let b = square_at(5.0, 0.0, 1.0, 0.2);
+        let mut allocator = AtlasAllocator::new();
+        let mut cache = ShapeCache::new();
+        cache.reconcile(std::slice::from_ref(&a), &mut allocator);
+        assert_eq!(cache.pending_uploads().count(), 1);
+        cache.clear_pending();
+
+        cache.reconcile(&[a, b.clone()], &mut allocator);
+        let pending: Vec<AtlasRegion> = cache.pending_uploads().map(|(r, _)| r).collect();
+        assert_eq!(pending.len(), 1, "only the arrival needs writing");
+        assert_eq!(pending[0], cache.cache[&ShapeKey::from(&b)].region);
+    }
+}

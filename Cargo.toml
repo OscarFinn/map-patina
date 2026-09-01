@@ -10,6 +10,9 @@ edition = "2024"
 map-core = { path = "crates/map-core" }
 bytemuck = { version = "1.25.2", features = ["derive"] }
 glam = { version = "0.33.2", features = ["bytemuck"] }
+# f16 storage for the shape bake atlas: the CPU-side half of what the atlas
+# texture holds, so grids are built in the format they upload in.
+half = "2.7.1"
 log = "0.4.33"
 wgpu = "30.0.0"
 raw-window-handle = "0.6.2"

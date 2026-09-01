@@ -37,6 +37,15 @@ mod hull_path;
 mod hull_ramp;
 mod hulls;
 mod mesh;
+// The shape path's build-time half. Nothing draws from it yet.
+#[allow(dead_code)]
+mod shape_atlas;
+#[allow(dead_code)]
+mod shape_bake;
+#[allow(dead_code)]
+mod shape_cache;
+#[cfg(test)]
+mod shape_test_shapes;
 mod strength_field;
 mod tile_cache;
 

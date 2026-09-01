@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 bytemuck.workspace = true
 glam.workspace = true
+half.workspace = true
 log.workspace = true
 wgpu.workspace = true
 
