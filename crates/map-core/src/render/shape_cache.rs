@@ -11,10 +11,30 @@ use glam::DVec2;
 
 use crate::camera::{world_units_per_metre, world_y_to_lat};
 
-use super::hull_outline::{HullFit, OutlineElement};
-use super::hulls::{Hull, HullAlign, centroid};
 use super::shape_atlas::{AtlasAllocator, AtlasRegion, child_strip_size};
 use super::shape_bake::{BAKE_TEXELS_ACROSS, BakeGrid, bake, bbox, resolve};
+use super::shape_outline::{HullFit, OutlineElement};
+use super::shapes::{HullAlign, ShapeGeometry};
+
+/// Centroid of every ring point across `shapes` — the shared f64 reference
+/// the retained set's coordinates are built relative to. `DVec2::ZERO` for an
+/// empty set (meaningless there: nothing is built). Mirrors
+/// `strength_field`'s cell-set centroid.
+fn centroid(shapes: &[ShapeGeometry]) -> DVec2 {
+    let mut sum = DVec2::ZERO;
+    let mut count = 0usize;
+    for shape in shapes {
+        for &[x, y] in &shape.ring {
+            sum += DVec2::new(x, y);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        DVec2::ZERO
+    } else {
+        sum / count as f64
+    }
+}
 
 /// Real ground distance (metres) the retained set's reference rebases past.
 /// f32 keeps about 24 bits of mantissa, so a coordinate this far out rounds
@@ -40,25 +60,25 @@ pub(super) struct ShapeKey {
     spread: u64,
 }
 
-impl From<&Hull> for ShapeKey {
-    fn from(hull: &Hull) -> Self {
+impl From<&ShapeGeometry> for ShapeKey {
+    fn from(geometry: &ShapeGeometry) -> Self {
         ShapeKey {
-            ring: hull
+            ring: geometry
                 .ring
                 .iter()
                 .map(|&[x, y]| (x.to_bits(), y.to_bits()))
                 .collect(),
-            brush: hull.brush.to_bits(),
-            align: match hull.align {
+            brush: geometry.brush.to_bits(),
+            align: match geometry.align {
                 HullAlign::Inside => 0,
                 HullAlign::Centre => 1,
                 HullAlign::Outside => 2,
             },
-            fit: match hull.fit {
+            fit: match geometry.fit {
                 HullFit::Adjusting => 0,
                 HullFit::Consistent => 1,
             },
-            spread: hull.spread.to_bits(),
+            spread: geometry.spread.to_bits(),
         }
     }
 }
@@ -209,7 +229,11 @@ impl ShapeCache {
     /// Updates the retained set for `shapes` and returns their keys in the
     /// pushed order (the paint order). An empty push drops every entry and
     /// frees every region; the reference stays warm.
-    pub fn reconcile(&mut self, shapes: &[Hull], allocator: &mut AtlasAllocator) -> Vec<ShapeKey> {
+    pub fn reconcile(
+        &mut self,
+        shapes: &[ShapeGeometry],
+        allocator: &mut AtlasAllocator,
+    ) -> Vec<ShapeKey> {
         self.unplaced = 0;
         self.build = ShapeBuildStats::default();
         if shapes.is_empty() {
@@ -264,7 +288,7 @@ impl ShapeCache {
     /// First non-empty push: adopts the content's own centroid. Afterwards:
     /// translates every retained entry by the delta, but only once the
     /// centroid has drifted past `rebase_threshold`.
-    fn rebase_if_past_threshold(&mut self, shapes: &[Hull]) {
+    fn rebase_if_past_threshold(&mut self, shapes: &[ShapeGeometry]) {
         let candidate = centroid(shapes);
         let Some(current) = self.reference else {
             self.reference = Some(candidate);
@@ -284,7 +308,7 @@ impl ShapeCache {
     /// is counted in `unplaced` and left uncached.
     fn build_arrivals(
         &mut self,
-        shapes: &[Hull],
+        shapes: &[ShapeGeometry],
         keys: &[ShapeKey],
         allocator: &mut AtlasAllocator,
     ) {
@@ -294,7 +318,7 @@ impl ShapeCache {
                 continue;
             }
             let started = Instant::now();
-            let local = Hull {
+            let local = ShapeGeometry {
                 ring: shape
                     .ring
                     .iter()
@@ -357,7 +381,7 @@ mod tests {
     use super::*;
     use crate::render::shape_test_shapes::{hull_with, square_at};
 
-    fn build_id_of(cache: &ShapeCache, shape: &Hull) -> u64 {
+    fn build_id_of(cache: &ShapeCache, shape: &ShapeGeometry) -> u64 {
         cache.cache[&ShapeKey::from(shape)].build_id
     }
 
@@ -365,7 +389,7 @@ mod tests {
     /// texel, so its bake splits there and carries a child strip. `half` is
     /// the square's half-side, so its bbox area is `(2*half)²` — the same
     /// area-based estimate `resolution` uses for its own texel size.
-    fn beveled_square_at(cx: f64, cy: f64, half: f64) -> Hull {
+    fn beveled_square_at(cx: f64, cy: f64, half: f64) -> ShapeGeometry {
         let texel = 2.0 * half / BAKE_TEXELS_ACROSS as f64;
         let bevel = texel / 3.0;
         let brush = bevel / 3.0;
@@ -461,27 +485,6 @@ mod tests {
         cache.reconcile(std::slice::from_ref(&changed), &mut allocator);
         assert!(!cache.cache.contains_key(&old_key), "old content departed");
         assert_ne!(build_id_of(&cache, &changed), old_build, "a fresh build");
-    }
-
-    #[test]
-    fn style_alone_never_costs_a_rebake() {
-        let a = square_at(0.0, 0.0, 1.0, 0.2);
-        let mut allocator = AtlasAllocator::new();
-        let mut cache = ShapeCache::new();
-        cache.reconcile(std::slice::from_ref(&a), &mut allocator);
-        let build = build_id_of(&cache, &a);
-
-        let restyled = Hull {
-            style: a.style.wrapping_add(1),
-            rings: a.rings + 2.0,
-            ..a.clone()
-        };
-        cache.reconcile(std::slice::from_ref(&restyled), &mut allocator);
-        assert_eq!(
-            build_id_of(&cache, &restyled),
-            build,
-            "the distance field does not depend on style"
-        );
     }
 
     #[test]

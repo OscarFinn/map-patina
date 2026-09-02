@@ -189,6 +189,55 @@ void main() {
     });
   });
 
+  group('shape equality', () {
+    MapShape build() =>
+        MapShape.polygon(const [
+              LngLat(0, 51.5),
+              LngLat(0.001, 51.5),
+              LngLat(0.001, 51.501),
+            ])
+            .adjust(brush: const Length.metres(30), align: ShapeAlign.centre)
+            .fills([Fill.solid(const Color(0xFF3366CC))])
+            .strokes([
+              Stroke(
+                width: const Length.pixels(2),
+                color: const Color(0xFFFFFFFF),
+              ),
+            ])
+            .opacity(0.5);
+
+    test('two shapes built the same way are equal', () {
+      expect(build(), build());
+      expect(build().hashCode, build().hashCode);
+    });
+
+    test('a changed ring breaks equality', () {
+      final moved = MapShape.polygon(const [
+        LngLat(0, 51.5),
+        LngLat(0.001, 51.5),
+        LngLat(0.002, 51.501),
+      ]);
+
+      expect(
+        MapShape.polygon(const [
+          LngLat(0, 51.5),
+          LngLat(0.001, 51.5),
+          LngLat(0.001, 51.501),
+        ]),
+        isNot(moved),
+      );
+    });
+
+    test('a changed dial, style or opacity each break equality', () {
+      expect(build(), isNot(build().adjust(spread: 1.5)));
+      expect(
+        build(),
+        isNot(build().fills([Fill.solid(const Color(0xFF000000))])),
+      );
+      expect(build(), isNot(build().opacity(0.25)));
+    });
+  });
+
   group('wire ids', () {
     test('every enum writes the byte map_set_shapes reads', () {
       expect(LengthUnit.values.map((v) => v.wire), [0, 1]);

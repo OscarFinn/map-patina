@@ -44,7 +44,6 @@ import 'dart:typed_data' show Float32List, Uint8List;
 import 'dart:ui' show Color;
 
 import 'bindings.dart';
-import 'hulls.dart';
 import 'location.dart';
 import 'patina.dart';
 import 'style.dart';
@@ -327,18 +326,6 @@ class RecordingMapBindings implements MapBindings {
   @override
   int mapSetPatinaCells(int engine, List<PatinaCell> cells) {
     _record('mapSetPatinaCells', {'engine': engine, 'cells': cells});
-    return MapStatus.ok;
-  }
-
-  @override
-  int mapSetHulls(int engine, List<Hull> hulls) {
-    _record('mapSetHulls', {'engine': engine, 'hulls': hulls});
-    return MapStatus.ok;
-  }
-
-  @override
-  int mapSetHullStyles(int engine, List<HullStyle> styles) {
-    _record('mapSetHullStyles', {'engine': engine, 'styles': styles});
     return MapStatus.ok;
   }
 

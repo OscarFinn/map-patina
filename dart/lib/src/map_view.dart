@@ -18,7 +18,6 @@ import 'package:flutter/widgets.dart';
 
 import 'bindings.dart';
 import 'fit.dart';
-import 'hulls.dart';
 import 'location.dart';
 import 'patina.dart';
 import 'shape_buffer.dart';
@@ -243,20 +242,10 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // app has never called setPatinaCells: empty is correct.
   List<PatinaCell>? _lastSetCells;
 
-  // Last hull set the app set, reapplied on engineCreated -- a recreated
-  // engine boots with an empty (cleared) set. Null means the app has never
-  // called setHulls: empty is correct. Independent lifetime from
-  // _lastSetCells (see setHulls/setPatinaCells).
-  List<Hull>? _lastSetHulls;
-
-  // Last hull style table the app set, reapplied on engineCreated -- a
-  // recreated engine boots with the built-in default table. Null means the
-  // app has never called setHullStyles: the default is correct.
-  List<HullStyle>? _lastSetHullStyles;
-
   // Last shape set the app set, reapplied on engineCreated -- a recreated
   // engine boots with an empty set. Null means the app has never called
-  // setShapes: empty is correct.
+  // setShapes: empty is correct. Independent lifetime from _lastSetCells
+  // (see setShapes/setPatinaCells).
   List<MapShape>? _lastSetShapes;
 
   // Last location fix the app set, reapplied on engineCreated -- a
@@ -391,10 +380,6 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
         if (theme != null) _writeTheme(theme);
         final cells = _lastSetCells;
         if (cells != null) _writePatinaCells(cells);
-        final hulls = _lastSetHulls;
-        if (hulls != null) _writeHulls(hulls);
-        final hullStyles = _lastSetHullStyles;
-        if (hullStyles != null) _writeHullStyles(hullStyles);
         final shapes = _lastSetShapes;
         if (shapes != null) _writeShapes(shapes);
         final location = _lastSetLocation;
@@ -743,45 +728,6 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
 
   // No engine, no-op -- callers already guard on _enginePtr where that
   // distinction matters (matches _writeStyle).
-  void _writeHulls(List<Hull> hulls) {
-    final engine = _enginePtr;
-    if (engine == null) return;
-    final status = MapBindings.instance.mapSetHulls(engine, hulls);
-    if (status != MapStatus.ok) {
-      debugPrint(
-        'MapPatina: map_set_hulls failed: ${MapBindings.instance.lastError()}',
-      );
-    }
-  }
-
-  /// Replaces the map's hull set wholesale. Remembered and reapplied across
-  /// engine recreation -- see [_lastSetHulls]. An empty list clears the
-  /// set. Independent lifetime from [setPatinaCells].
-  void setHulls(List<Hull> hulls) {
-    _lastSetHulls = hulls;
-    if (_enginePtr == null) return;
-    _writeHulls(hulls);
-    // A hull-set write only shows once a frame renders -- same wake guard
-    // as setStyle/setCamera/setInsets.
-    _requestWake('hulls');
-  }
-
-  // No engine, no-op -- callers already guard on _enginePtr where that
-  // distinction matters (matches _writeStyle).
-  void _writeHullStyles(List<HullStyle> styles) {
-    final engine = _enginePtr;
-    if (engine == null) return;
-    final status = MapBindings.instance.mapSetHullStyles(engine, styles);
-    if (status != MapStatus.ok) {
-      debugPrint(
-        'MapPatina: map_set_hull_styles failed: '
-        '${MapBindings.instance.lastError()}',
-      );
-    }
-  }
-
-  // No engine, no-op -- callers already guard on _enginePtr where that
-  // distinction matters (matches _writeStyle).
   void _writeShapes(List<MapShape> shapes) {
     final engine = _enginePtr;
     if (engine == null) return;
@@ -797,8 +743,8 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   }
 
   /// Replaces the map's shape set wholesale -- see [MapShape]. Remembered and
-  /// reapplied across engine recreation, like [setHulls]. An empty list clears
-  /// the set.
+  /// reapplied across engine recreation -- see [_lastSetShapes]. An empty list
+  /// clears the set. Independent lifetime from [setPatinaCells].
   void setShapes(List<MapShape> shapes) {
     _lastSetShapes = shapes;
     if (_enginePtr == null) return;
@@ -806,20 +752,6 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
     // A shape-set write only shows once a frame renders -- same wake guard
     // as setStyle/setCamera/setInsets.
     _requestWake('shapes');
-  }
-
-  /// Replaces the map's hull style table wholesale. Each [HullStyle] carries
-  /// an edge colour (also the style's master opacity), an interior colour,
-  /// and a gradient curve -- see [HullStyle]. Remembered and reapplied
-  /// across engine recreation -- see [_lastSetHullStyles]. An empty list
-  /// resets to the engine's built-in default.
-  void setHullStyles(List<HullStyle> styles) {
-    _lastSetHullStyles = styles;
-    if (_enginePtr == null) return;
-    _writeHullStyles(styles);
-    // A style-table write only shows once a frame renders -- same wake
-    // guard as setStyle/setCamera/setInsets.
-    _requestWake('hull_styles');
   }
 
   // No engine, no-op -- callers already guard on _enginePtr where that
@@ -1090,7 +1022,7 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
       // tick's, never the last one's.
       final view = _viewBuffer.read(engine, _view.value);
       if (view != null) {
-        // A wake with nothing to move (e.g. a hull push) still re-reads an
+        // A wake with nothing to move (e.g. a shape push) still re-reads an
         // unchanged camera; the buffer hands back the previous value
         // untouched then, so listeners don't fire with no movement. The
         // settled channel below is exempt -- each settle must fire even at

@@ -30,13 +30,8 @@
 mod accuracy_circle;
 mod gpu_tile;
 mod gpu_timing;
-mod hull_debug;
-mod hull_fill;
-mod hull_outline;
-mod hull_path;
-mod hull_ramp;
-mod hulls;
 mod mesh;
+mod ramp;
 mod shape_atlas;
 // The CPU-side read (`candidate_distance` and everything under it) is what
 // the shape shader mirrors and what the bake's own tests measure against; the
@@ -44,7 +39,9 @@ mod shape_atlas;
 #[allow(dead_code)]
 mod shape_bake;
 mod shape_cache;
+mod shape_outline;
 mod shape_pass;
+mod shape_path;
 #[cfg(test)]
 mod shape_test_shapes;
 mod shapes;
@@ -83,12 +80,11 @@ use tile_cache::TileCache;
 
 pub use accuracy_circle::LocationPuck;
 pub use gpu_timing::{GpuPassTimings, GpuTimestampSupport};
-pub use hull_outline::HullFit;
-pub use hull_ramp::{HullCurve, HullHueDirection, HullStyleEntry};
-pub use hulls::{Hull, HullAlign};
+pub use ramp::{HullCurve, HullHueDirection};
 pub use shape_atlas::AtlasOccupancy;
 pub use shape_cache::ShapeCacheStats;
-pub use shapes::{Fill, Length, Shape, ShapeGeometry, Stroke, StrokeAlign, StyleStack};
+pub use shape_outline::HullFit;
+pub use shapes::{Fill, HullAlign, Length, Shape, ShapeGeometry, Stroke, StrokeAlign, StyleStack};
 pub use strength_field::PatinaCell;
 pub use tile_cache::Activity;
 
@@ -101,7 +97,7 @@ const CLEAR_COLOR: wgpu::Color = wgpu::Color {
     a: 1.0,
 };
 
-/// Bytes of immediate data the fill/line/mask/strength/hull pipelines carry:
+/// Bytes of immediate data the fill/line/mask/strength pipelines carry:
 /// one f32 4x4 matrix (the per-tile placement transform, see the module
 /// doc). Comfortably under every backend's guaranteed minimum (Vulkan/DX12:
 /// >=128B, Metal: 4096B).
@@ -128,18 +124,6 @@ const LUT_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 
 /// LUT width: one column per strength value.
 const LUT_WIDTH: u32 = 256;
-
-/// Hull style ramp texture format: Srgb, so `textureLoad` returns linear
-/// RGB — colours cross the FFI boundary sRGB-encoded, decoded here at
-/// sample time (the LUT's own convention). Alpha passes through untouched.
-const HULL_STYLES_FORMAT: TextureFormat = TextureFormat::Rgba8UnormSrgb;
-
-/// Ramp texture width: one texel per edge-distance (t) step
-/// (`hull_ramp::bake_ramp`'s column count).
-const HULL_STYLES_WIDTH: u32 = 256;
-/// Ramp texture height: one row per `Hull::style` index
-/// (`hull_ramp::bake_ramp`'s row count).
-const HULL_STYLES_HEIGHT: u32 = 256;
 
 /// Tile-ownership stencil attachment format: 8-bit stencil, no depth. Every
 /// pipeline drawn in the tile pass shares this format in its `depth_stencil`
@@ -341,19 +325,6 @@ pub struct Engine {
     /// `None`.
     patina_anchor: DVec2,
 
-    /// Per-hull fill geometry retained across `set_hulls` pushes, plus the
-    /// rolling f64 anchor it's built relative to — see `hull_fill`'s module
-    /// doc. The anchor is meaningless (`DVec2::ZERO`) while `hull_fill_set`
-    /// is `None`.
-    hull_retained: hull_fill::RetainedHulls,
-    hull_fill_bgl: wgpu::BindGroupLayout,
-    hull_fill_pipeline: RenderPipeline,
-    /// Current hull set's piece-fill GPU resources, `None` when empty
-    /// (`set_hulls`).
-    hull_fill_set: Option<hull_fill::HullFillSet>,
-    /// Last `set_hulls` call's hull list, kept for `hulls()`.
-    hulls: Vec<Hull>,
-
     /// The shape path: one shared bake atlas, the retained per-shape build
     /// products keyed on geometry, the style rows keyed on fills, and this
     /// push's draw resources (`None` while nothing is pushed).
@@ -369,25 +340,6 @@ pub struct Engine {
     /// count without the caller resupplying it.
     last_shapes: Vec<Shape>,
     last_stacks: Vec<StyleStack>,
-
-    hull_debug_pipeline: RenderPipeline,
-    /// Current hull set's dev debug-outline geometry (vertex buffer, count)
-    /// — rebuilt only in `set_hulls`, not per frame. `None` for an empty
-    /// hull set.
-    hull_debug_lines: Option<(Buffer, u32)>,
-    /// Hull debug-outline overlay toggle, off by default — dev diagnostic
-    /// (`set_hull_debug_outlines`), never exposed through FFI.
-    hull_debug_enabled: bool,
-    /// Hull style table, indexed by `Hull::style` — the CPU-side source
-    /// `write_hull_ramp_texture` bakes (`hull_ramp::bake_ramp`) and uploads
-    /// to `hull_styles_texture`, which the tile shaders sample. Defaults to
-    /// `hulls::DEFAULT_HULL_STYLES`.
-    hull_styles: Vec<HullStyleEntry>,
-    /// Ramp texture the tile shaders sample: 256(t) x 256(style),
-    /// `HULL_STYLES_FORMAT`. Rewritten wholesale by `write_hull_ramp_texture`;
-    /// not resize-dependent, unlike the strength target.
-    hull_styles_texture: Texture,
-    hull_styles_bind_group: BindGroup,
 
     checkerboard_pipeline: RenderPipeline,
     checkerboard_vertex_buffer: Buffer,
@@ -486,9 +438,6 @@ pub struct Engine {
 struct Pipelines {
     strength_bgl: wgpu::BindGroupLayout,
     strength_pipeline: RenderPipeline,
-    hull_fill_bgl: wgpu::BindGroupLayout,
-    hull_fill_pipeline: RenderPipeline,
-    hull_debug_pipeline: RenderPipeline,
 
     shape_atlas: shape_atlas::ShapeAtlas,
     style_row_texture: style_rows::StyleRowTexture,
@@ -518,9 +467,6 @@ struct Pipelines {
     lut_texture: Texture,
     lut_bind_group: BindGroup,
     palette_srgb_target: bool,
-
-    hull_styles_texture: Texture,
-    hull_styles_bind_group: BindGroup,
 
     line_pipeline: RenderPipeline,
     line_widths_buffer: Buffer,
@@ -592,10 +538,6 @@ async fn request_adapter_and_device(
 fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
     let strength_bgl = strength_field::bind_group_layout(device);
     let strength_pipeline = strength_field::build_pipeline(device);
-    let hull_fill_bgl = hull_fill::bind_group_layout(device);
-    let hull_fill_pipeline = hull_fill::build_pipeline(device, &hull_fill_bgl);
-    let hull_debug_pipeline = hull_debug::build_pipeline(device, color_format);
-
     let shape_atlas = shape_atlas::ShapeAtlas::new(device);
     let style_row_texture = style_rows::StyleRowTexture::new(device);
     let shape_pass_bgl = shape_pass::bind_group_layout(device);
@@ -696,10 +638,7 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
 
     let fill_shader = device.create_shader_module(ShaderModuleDescriptor {
         label: Some("Tile Fill Shader"),
-        source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!(concat!(
-            env!("OUT_DIR"),
-            "/tile_fill.wgsl"
-        )))),
+        source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("tile_fill.wgsl"))),
     });
     let palette_srgb_target = color_format.is_srgb();
     let lut_texture = device.create_texture(&TextureDescriptor {
@@ -739,52 +678,11 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
         }],
     });
 
-    // Hull style ramp: same LUT pattern (fragment-only texture, no
-    // sampler), one row per `Hull::style` index, one column per
-    // edge-distance (t) step — baked CPU-side (`hull_ramp::bake_ramp`), the
-    // shader just samples it.
-    let hull_styles_texture = device.create_texture(&TextureDescriptor {
-        label: Some("Hull Styles Texture"),
-        size: Extent3d {
-            width: HULL_STYLES_WIDTH,
-            height: HULL_STYLES_HEIGHT,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: TextureDimension::D2,
-        format: HULL_STYLES_FORMAT,
-        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    let hull_styles_view = hull_styles_texture.create_view(&Default::default());
-    let hull_styles_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-        label: Some("Hull Styles Bind Group Layout"),
-        entries: &[BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: TextureSampleType::Float { filterable: false },
-                view_dimension: TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        }],
-    });
-    let hull_styles_bind_group = device.create_bind_group(&BindGroupDescriptor {
-        label: Some("Hull Styles Bind Group"),
-        layout: &hull_styles_bgl,
-        entries: &[BindGroupEntry {
-            binding: 0,
-            resource: BindingResource::TextureView(&hull_styles_view),
-        }],
-    });
-
     let fill_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
         label: Some("Tile Fill Pipeline"),
         layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Tile Fill Pipeline Layout"),
-            bind_group_layouts: &[Some(&lut_bgl), Some(&strength_bgl), Some(&hull_styles_bgl)],
+            bind_group_layouts: &[Some(&lut_bgl), Some(&strength_bgl)],
             immediate_size: TILE_TRANSFORM_IMMEDIATE_BYTES,
         })),
         vertex: VertexState {
@@ -854,21 +752,13 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
 
     let line_shader = device.create_shader_module(ShaderModuleDescriptor {
         label: Some("Tile Line Shader"),
-        source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!(concat!(
-            env!("OUT_DIR"),
-            "/tile_line.wgsl"
-        )))),
+        source: ShaderSource::Wgsl(std::borrow::Cow::Borrowed(include_str!("tile_line.wgsl"))),
     });
     let line_pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
         label: Some("Tile Line Pipeline"),
         layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Tile Line Pipeline Layout"),
-            bind_group_layouts: &[
-                Some(&line_widths_bgl),
-                Some(&lut_bgl),
-                Some(&strength_bgl),
-                Some(&hull_styles_bgl),
-            ],
+            bind_group_layouts: &[Some(&line_widths_bgl), Some(&lut_bgl), Some(&strength_bgl)],
             immediate_size: TILE_TRANSFORM_IMMEDIATE_BYTES,
         })),
         vertex: VertexState {
@@ -1021,9 +911,6 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
     Pipelines {
         strength_bgl,
         strength_pipeline,
-        hull_fill_bgl,
-        hull_fill_pipeline,
-        hull_debug_pipeline,
 
         shape_atlas,
         style_row_texture,
@@ -1054,22 +941,10 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
         lut_bind_group,
         palette_srgb_target,
 
-        hull_styles_texture,
-        hull_styles_bind_group,
-
         line_pipeline,
         line_widths_buffer,
         line_widths_bind_group,
     }
-}
-
-/// One `set_hulls` call's own CPU build cost, split by phase — a caller
-/// with a perf sink reports these directly rather than timing the FFI call
-/// from outside, which couldn't tell the two apart.
-pub struct HullBuildTimings {
-    pub fill_build: Duration,
-    /// `None` when the debug overlay is disabled: nothing was built.
-    pub debug_build: Option<Duration>,
 }
 
 /// One `set_shapes` call's own cost and what the shape path is holding
@@ -1114,8 +989,8 @@ pub struct ShapePushStats {
 /// One `render`/`render_offscreen` call's stage breakdown — the input a
 /// perf sink needs to split a slow frame into a cause, since the call's own
 /// total (map-ffi's `map_render` dur_us) can't tell tile upload, pass
-/// encoding, and present/poll apart. `Engine` doesn't log anywhere itself,
-/// like `HullBuildTimings`; a caller reads `Engine::last_frame_timings`
+/// encoding, and present/poll apart. `Engine` doesn't log anywhere itself;
+/// a caller reads `Engine::last_frame_timings`
 /// after the call and reports it to its own sink (`map-ffi`'s
 /// `PATINA_PERF`). No marker field: markers are a Flutter-side overlay
 /// (`map_project_points`), never drawn inside this engine.
@@ -1135,17 +1010,13 @@ pub struct FrameTimings {
     pub tile_upload_count: usize,
     /// `encode_pass`'s patina (strength-field) draw.
     pub strength_pass: Duration,
-    /// `encode_pass`'s hull-fill draw — same wgpu render pass as
-    /// `strength_pass` (disjoint channels of one target, see the module
-    /// doc), timed separately since the two are conceptually different work.
-    pub hull_pass: Duration,
     /// `encode_pass`'s "Tile Pass": checkerboard + mask pre-pass + every
     /// drawn tile's fill/line draws + band overlay — the basemap content, one
     /// wgpu pass for stencil-ownership reasons (see the module doc). The
-    /// accuracy circle and the hull debug outlines are in the shape pass.
+    /// accuracy circle is in the shape pass.
     pub basemap_pass: Duration,
-    /// `encode_pass`'s "Shape Pass": the shape draw, then the accuracy circle
-    /// and the hull debug outlines, which stay topmost.
+    /// `encode_pass`'s "Shape Pass": the shape draw, then the accuracy
+    /// circle, which stays topmost.
     pub shape_pass: Duration,
     /// `get_current_texture` wait, surface route only — stays zero for the
     /// lifetime of an offscreen `Engine` (never on that path).
@@ -1301,12 +1172,6 @@ impl Engine {
             patina_mesh: None,
             patina_anchor: DVec2::ZERO,
 
-            hull_retained: hull_fill::RetainedHulls::new(),
-            hull_fill_bgl: pipelines.hull_fill_bgl,
-            hull_fill_pipeline: pipelines.hull_fill_pipeline,
-            hull_fill_set: None,
-            hulls: Vec::new(),
-
             shape_atlas: pipelines.shape_atlas,
             shape_cache: shape_cache::ShapeCache::new(),
             style_rows: style_rows::StyleRows::new(pipelines.palette_srgb_target),
@@ -1316,13 +1181,6 @@ impl Engine {
             shape_pass_set: None,
             last_shapes: Vec::new(),
             last_stacks: Vec::new(),
-
-            hull_debug_pipeline: pipelines.hull_debug_pipeline,
-            hull_debug_lines: None,
-            hull_debug_enabled: false,
-            hull_styles: hulls::DEFAULT_HULL_STYLES.to_vec(),
-            hull_styles_texture: pipelines.hull_styles_texture,
-            hull_styles_bind_group: pipelines.hull_styles_bind_group,
 
             checkerboard_pipeline: pipelines.checkerboard_pipeline,
             checkerboard_vertex_buffer: pipelines.checkerboard_vertex_buffer,
@@ -1374,7 +1232,6 @@ impl Engine {
             last_gpu_pass_timings: None,
         };
         engine.rebake_lut();
-        engine.write_hull_ramp_texture();
         engine
     }
 
@@ -1498,58 +1355,16 @@ impl Engine {
         self.patina_anchor = anchor;
     }
 
-    /// Replaces the engine's hull set — content-keyed retention
-    /// (`hull_fill::RetainedHulls`) reuses any hull whose full field set
-    /// (including its ring) is unchanged, tessellates only what's new, and
-    /// frees what's gone, independent lifetime from the patina cell set
-    /// (`set_patina_cells`). An empty slice clears it (G/B/A then just read
-    /// back the strength pass's clear). `hulls`' rings are trusted as-is,
-    /// validated before the FFI boundary (or, in the desktop harness, by
-    /// the caller). Returns this call's own CPU build cost (fill vs. debug)
-    /// — `Engine` doesn't log anywhere itself; a caller with its own perf
-    /// sink (`map-ffi`'s `PATINA_PERF`) reports it.
-    pub fn set_hulls(&mut self, hulls: &[Hull]) -> HullBuildTimings {
-        let fill_start = Instant::now();
-        self.hull_fill_set = self
-            .hull_retained
-            .push(&self.device, hulls, &self.hull_fill_bgl);
-        self.hulls = hulls.to_vec();
-        let fill_build = fill_start.elapsed();
-
-        let debug_build = if self.hull_debug_enabled {
-            let start = Instant::now();
-            self.hull_debug_lines =
-                hull_debug::build_lines(&self.device, hulls, self.hull_retained.reference());
-            Some(start.elapsed())
-        } else {
-            self.hull_debug_lines = None;
-            None
-        };
-
-        HullBuildTimings {
-            fill_build,
-            debug_build,
-        }
-    }
-
-    /// Last `set_hulls` call's hull list. Dev/diagnostic surface — no
-    /// product-API stability guarantee.
-    pub fn hulls(&self) -> &[Hull] {
-        &self.hulls
-    }
-
     /// Replaces the engine's shape set. Geometry keys the retained bake and a
     /// stack's fills key its style row, so an unchanged shape is never rebuilt
     /// and a departed one frees its regions. An empty slice clears everything.
-    /// Independent of `set_hulls`. Returns the push's cost for a perf sink.
+    /// Returns the push's cost for a perf sink.
     pub fn set_shapes(&mut self, shapes: &[Shape], stacks: &[StyleStack]) -> ShapePushStats {
         self.last_shapes = shapes.to_vec();
         self.last_stacks = stacks.to_vec();
 
-        let geometry: Vec<Hull> = shapes
-            .iter()
-            .map(|shape| Hull::from(&shape.geometry))
-            .collect();
+        let geometry: Vec<ShapeGeometry> =
+            shapes.iter().map(|shape| shape.geometry.clone()).collect();
         let keys: Vec<shape_cache::ShapeKey> = geometry.iter().map(Into::into).collect();
         self.shape_cache
             .reconcile(&geometry, self.shape_atlas.allocator());
@@ -1687,69 +1502,6 @@ impl Engine {
         self.location_visible = visible;
     }
 
-    /// Sets the dev hull debug-outline overlay on/off (default off): three
-    /// bright line loops per hull (data ring, moved polygon, natural
-    /// outline) over the normal render, for eyeballing the shader's fill
-    /// edge against an independent boundary. Building the lines costs real
-    /// work, so `set_hulls` only does it while this is on; turning it on
-    /// here builds them immediately for the current hull set rather than
-    /// waiting for the next `set_hulls` call. Dev diagnostic — never
-    /// exposed through FFI.
-    pub fn set_hull_debug_outlines(&mut self, enabled: bool) {
-        self.hull_debug_enabled = enabled;
-        if enabled && self.hull_debug_lines.is_none() {
-            self.hull_debug_lines =
-                hull_debug::build_lines(&self.device, &self.hulls, self.hull_retained.reference());
-        }
-    }
-
-    /// Replaces the hull style table wholesale, one `HullStyleEntry` per
-    /// index (indexed by `Hull::style`). An empty slice resets to the
-    /// built-in default (`hulls::DEFAULT_HULL_STYLES`) rather than
-    /// clearing to nothing — unlike `set_hulls`/`set_patina_cells`, an
-    /// empty table has no useful meaning. Bakes and rewrites
-    /// `hull_styles_texture`, effective next frame. Returns the bake's own
-    /// wall time — `Engine` doesn't log anywhere itself; a caller with its
-    /// own perf sink (`map-ffi`'s `PATINA_PERF`) reports it.
-    pub fn set_hull_styles(&mut self, styles: &[HullStyleEntry]) -> Duration {
-        self.hull_styles = if styles.is_empty() {
-            hulls::DEFAULT_HULL_STYLES.to_vec()
-        } else {
-            styles.to_vec()
-        };
-        let start = Instant::now();
-        self.write_hull_ramp_texture();
-        start.elapsed()
-    }
-
-    /// Bakes `hull_styles` (`hull_ramp::bake_ramp`) and uploads the ramp to
-    /// `hull_styles_texture` wholesale, all 256x256 texels — rows beyond
-    /// `hull_styles.len()` bake all-zero, so an unset index reads alpha 0
-    /// (invisible, no special casing needed). Shared by `from_parts` (the
-    /// default table's initial bake) and `set_hull_styles`.
-    fn write_hull_ramp_texture(&self) {
-        let ramp = hull_ramp::bake_ramp(&self.hull_styles);
-        self.queue.write_texture(
-            TexelCopyTextureInfo {
-                texture: &self.hull_styles_texture,
-                mip_level: 0,
-                origin: Origin3d::ZERO,
-                aspect: TextureAspect::All,
-            },
-            &ramp,
-            TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(HULL_STYLES_WIDTH * 4),
-                rows_per_image: Some(HULL_STYLES_HEIGHT),
-            },
-            Extent3d {
-                width: HULL_STYLES_WIDTH,
-                height: HULL_STYLES_HEIGHT,
-                depth_or_array_layers: 1,
-            },
-        );
-    }
-
     /// Tile-load activity as of the last `prepare_frame`.
     pub fn content_activity(&self) -> Activity {
         self.content_activity
@@ -1775,11 +1527,7 @@ impl Engine {
             return;
         }
         if enabled && self.gpu_timing.is_none() {
-            self.gpu_timing = Some(GpuTiming::new(
-                &self.device,
-                &self.queue,
-                self.gpu_timestamp_support.inside_passes,
-            ));
+            self.gpu_timing = Some(GpuTiming::new(&self.device, &self.queue));
         }
         self.gpu_timing_enabled = enabled;
     }
@@ -2099,8 +1847,8 @@ impl Engine {
                 timestamp_writes: queries.zip(self.gpu_timing.as_ref()).map(|(q, t)| {
                     wgpu::RenderPassTimestampWrites {
                         query_set: t.query_set(),
-                        beginning_of_pass_write_index: Some(q.strength_hull_begin()),
-                        end_of_pass_write_index: Some(q.strength_hull_end()),
+                        beginning_of_pass_write_index: Some(q.strength_begin()),
+                        end_of_pass_write_index: Some(q.strength_end()),
                     }
                 }),
                 ..Default::default()
@@ -2116,37 +1864,6 @@ impl Engine {
                 pass.draw_indexed(0..mesh.index_count, 0, 0..1);
             }
             self.last_frame_timings.strength_pass = strength_start.elapsed();
-
-            // Splits this shared pass's GPU time into its strength half and
-            // its hull half. Only where the adapter can write a timestamp
-            // mid-pass at all (`TIMESTAMP_QUERY_INSIDE_PASSES`) — elsewhere
-            // the pass is reported combined, which the support line records.
-            if let Some(mid) = queries.and_then(|q| q.strength_hull_mid())
-                && let Some(timing) = self.gpu_timing.as_ref()
-            {
-                pass.write_timestamp(timing.query_set(), mid);
-            }
-
-            // Channel masks make cells/hulls draw order irrelevant between
-            // the two (disjoint write masks) — cells-then-hulls anyway.
-            let hull_start = Instant::now();
-            let hull_pass = self
-                .hull_fill_set
-                .as_ref()
-                .map(|set| (&self.hull_fill_pipeline, &set.bind_group, set.hull_count));
-            if let Some((pipeline, bind_group, hull_count)) = hull_pass {
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, Some(bind_group), &[]);
-                let transform = hulls::hull_transform(camera, self.hull_retained.reference());
-                pass.set_immediates(0, bytemuck::bytes_of(&transform));
-                pass.set_vertex_buffer(0, self.unit_quad_vertex_buffer.slice(..));
-                pass.set_index_buffer(
-                    self.unit_quad_index_buffer.slice(..),
-                    wgpu::IndexFormat::Uint32,
-                );
-                pass.draw_indexed(0..UNIT_QUAD_INDICES.len() as u32, 0, 0..hull_count);
-            }
-            self.last_frame_timings.hull_pass = hull_start.elapsed();
         }
         let basemap_start = Instant::now();
         {
@@ -2214,7 +1931,6 @@ impl Engine {
             pass.set_pipeline(&self.fill_pipeline);
             pass.set_bind_group(0, Some(&self.lut_bind_group), &[]);
             pass.set_bind_group(1, Some(&self.strength_bind_group), &[]);
-            pass.set_bind_group(2, Some(&self.hull_styles_bind_group), &[]);
             for &id in &setup.drawn {
                 let Some(gpu_tile) = self.tile_cache.get(id) else {
                     continue; // drawn only ever holds cached ids; defensive.
@@ -2234,7 +1950,6 @@ impl Engine {
             pass.set_bind_group(0, Some(&self.line_widths_bind_group), &[]);
             pass.set_bind_group(1, Some(&self.lut_bind_group), &[]);
             pass.set_bind_group(2, Some(&self.strength_bind_group), &[]);
-            pass.set_bind_group(3, Some(&self.hull_styles_bind_group), &[]);
             for &id in &setup.drawn {
                 let Some(gpu_tile) = self.tile_cache.get(id) else {
                     continue; // drawn only ever holds cached ids; defensive.
@@ -2330,7 +2045,7 @@ impl Engine {
             }
 
             // Accuracy circle: topmost real content, after every tile layer
-            // and every shape, so it never sits under patina/hulls. Fill then
+            // and every shape, so it never sits under them. Fill then
             // edge, same order the tile passes use for their own fill-then-
             // line content. Gated on location_visible: the dot widget's
             // attach/detach switch, independent of the puck vertex query.
@@ -2352,18 +2067,6 @@ impl Engine {
                 pass.set_immediates(0, bytemuck::bytes_of(&immediate));
                 pass.set_vertex_buffer(0, self.accuracy_circle_mesh.edge_vertex_buffer.slice(..));
                 pass.draw(0..self.accuracy_circle_mesh.edge_vertex_count, 0..1);
-            }
-
-            // Dev hull debug-outline overlay: last of all, so its line loops
-            // sit on top of the finished basemap and every shape.
-            if self.hull_debug_enabled
-                && let Some((buffer, count)) = &self.hull_debug_lines
-            {
-                pass.set_pipeline(&self.hull_debug_pipeline);
-                let transform = hulls::hull_transform(camera, self.hull_retained.reference());
-                pass.set_immediates(0, bytemuck::bytes_of(&transform));
-                pass.set_vertex_buffer(0, buffer.slice(..));
-                pass.draw(0..*count, 0..1);
             }
         }
         self.last_frame_timings.shape_pass = shape_start.elapsed();
@@ -2937,12 +2640,6 @@ mod offscreen_tests {
                 "a frame can never carry its own numbers: the resolve is a \
                  command buffer behind"
             );
-            assert_eq!(
-                timings.strength_us.is_some(),
-                support.inside_passes,
-                "the split appears exactly where the adapter can measure it"
-            );
-            assert_eq!(timings.hull_us.is_some(), support.inside_passes);
         }
     }
 
@@ -3017,128 +2714,6 @@ mod offscreen_tests {
         engine.set_patina_cells(&[PatinaCell {
             ring: vec![[0.5, 0.5], [0.501, 0.5], [0.501, 0.501]],
             strength: 255,
-        }]);
-        assert_eq!(engine.render_offscreen(&camera), Some(0));
-    }
-
-    #[test]
-    fn set_hulls_populates_then_clearing_empties_the_fill_resources() {
-        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
-        assert!(
-            engine.hull_fill_set.is_none(),
-            "starts with no fill resources"
-        );
-
-        let hull = Hull {
-            ring: vec![[0.0, 0.0], [0.001, 0.0], [0.001, 0.001], [0.0, 0.001]],
-            rings: 2.5,
-            style: 0,
-            brush: 0.0,
-            align: HullAlign::Inside,
-            fit: HullFit::Adjusting,
-            spread: 1.0,
-        };
-        engine.set_hulls(&[hull]);
-        assert!(
-            engine.hull_fill_set.is_some(),
-            "a real hull builds fill resources"
-        );
-
-        engine.set_hulls(&[]);
-        assert!(
-            engine.hull_fill_set.is_none(),
-            "an empty set clears the fill resources"
-        );
-    }
-
-    /// One convex hull, cheap to build repeatedly across these tests.
-    fn one_hull() -> Hull {
-        Hull {
-            ring: vec![[0.0, 0.0], [0.001, 0.0], [0.001, 0.001], [0.0, 0.001]],
-            rings: 1.0,
-            style: 0,
-            brush: 0.0,
-            align: HullAlign::Inside,
-            fit: HullFit::Adjusting,
-            spread: 1.0,
-        }
-    }
-
-    #[test]
-    fn set_hulls_builds_no_debug_lines_while_the_overlay_is_disabled() {
-        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
-        assert!(!engine.hull_debug_enabled, "disabled by default");
-
-        let timings = engine.set_hulls(&[one_hull()]);
-        assert!(
-            engine.hull_debug_lines.is_none(),
-            "no debug resources built while disabled"
-        );
-        assert!(
-            timings.debug_build.is_none(),
-            "no debug timing reported while disabled"
-        );
-    }
-
-    #[test]
-    fn set_hulls_builds_debug_lines_only_once_the_overlay_is_enabled() {
-        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
-        engine.set_hull_debug_outlines(true);
-        let timings = engine.set_hulls(&[one_hull()]);
-        assert!(
-            engine.hull_debug_lines.is_some(),
-            "debug resources built while enabled"
-        );
-        assert!(
-            timings.debug_build.is_some(),
-            "debug timing reported while enabled"
-        );
-    }
-
-    #[test]
-    fn toggling_debug_on_lazily_builds_lines_for_the_current_hull_set() {
-        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
-        engine.set_hulls(&[one_hull()]);
-        assert!(
-            engine.hull_debug_lines.is_none(),
-            "still disabled: nothing built yet"
-        );
-
-        engine.set_hull_debug_outlines(true);
-        assert!(
-            engine.hull_debug_lines.is_some(),
-            "toggling on builds lines for the hulls already pushed"
-        );
-    }
-
-    #[test]
-    fn toggling_debug_on_with_no_hulls_builds_nothing() {
-        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
-        engine.set_hull_debug_outlines(true);
-        assert!(
-            engine.hull_debug_lines.is_none(),
-            "nothing to draw yet, so nothing is built"
-        );
-    }
-
-    #[test]
-    fn render_offscreen_draws_fine_with_and_without_hulls() {
-        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
-        engine.set_offscreen_targets(dummy_targets(&engine, 1));
-        let camera = test_camera();
-
-        // Empty-set frame: the strength pass still runs (clear only), no
-        // hull resources yet.
-        assert_eq!(engine.render_offscreen(&camera), Some(0));
-
-        engine.set_hulls(&[Hull {
-            ring: vec![[0.5, 0.5], [0.501, 0.5], [0.501, 0.501], [0.5, 0.501]],
-            rings: 1.0,
-            style: 0,
-            brush: 0.0,
-            align: HullAlign::Inside,
-            fit: HullFit::Adjusting,
-            spread: 1.0,
         }]);
         assert_eq!(engine.render_offscreen(&camera), Some(0));
     }
@@ -3295,16 +2870,14 @@ mod offscreen_tests {
         );
         assert_eq!(engine.render_offscreen(&camera), Some(0));
 
-        // The accuracy circle and the debug outlines draw in this pass, so
-        // both encode against its attachments.
+        // The accuracy circle draws in this pass too, so it encodes against
+        // the same attachments.
         engine.set_location(Some(LocationPuck {
             world: DVec2::new(0.5, 0.5),
             radius_world: 1e-4,
             heading_deg: None,
         }));
         engine.set_location_visible(true);
-        engine.set_hulls(&[one_hull()]);
-        engine.set_hull_debug_outlines(true);
         assert_eq!(engine.render_offscreen(&camera), Some(0));
 
         engine.set_shapes(&[], &[]);
@@ -3427,21 +3000,20 @@ mod offscreen_tests {
                 );
                 assert_eq!(stats.instances, 1, "{name} at brush {brush} must draw");
 
-                let hull = Hull::from(&geometry);
                 let reference = engine.shape_cache.reference();
                 let cached = engine
                     .shape_cache
-                    .get(&shape_cache::ShapeKey::from(&hull))
+                    .get(&shape_cache::ShapeKey::from(&geometry))
                     .expect("the shape is retained");
                 let (depth, origin, texel) = (cached.depth, cached.grid.origin, cached.grid.texel);
                 let span = DVec2::new(cached.grid.width as f64, cached.grid.height as f64) * texel;
-                let local = Hull {
-                    ring: hull
+                let local = ShapeGeometry {
+                    ring: geometry
                         .ring
                         .iter()
                         .map(|&[x, y]| [x - reference.x, y - reference.y])
                         .collect(),
-                    ..hull.clone()
+                    ..geometry.clone()
                 };
                 let (pieces, elements) = shape_bake::resolve(&local);
 
@@ -3498,32 +3070,5 @@ mod offscreen_tests {
                 "{name}: worst depth error {error} exceeds the read's bound {bound}"
             );
         }
-    }
-
-    #[test]
-    fn set_hull_styles_empty_resets_to_the_default() {
-        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
-        assert_eq!(engine.hull_styles, hulls::DEFAULT_HULL_STYLES);
-
-        let custom = HullStyleEntry::new([1, 2, 3, 4], [5, 6, 7, 8], 0);
-        engine.set_hull_styles(&[custom]);
-        assert_eq!(engine.hull_styles, vec![custom]);
-
-        engine.set_hull_styles(&[]);
-        assert_eq!(engine.hull_styles, hulls::DEFAULT_HULL_STYLES);
-    }
-
-    #[test]
-    fn set_hull_styles_then_render_offscreen_succeeds() {
-        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
-        engine.set_offscreen_targets(dummy_targets(&engine, 1));
-        let camera = test_camera();
-
-        engine.set_hull_styles(&[
-            HullStyleEntry::new([10, 20, 30, 200], [40, 50, 60, 255], 0),
-            HullStyleEntry::new([40, 50, 60, 255], [10, 20, 30, 200], 1),
-        ]);
-
-        assert_eq!(engine.render_offscreen(&camera), Some(0));
     }
 }

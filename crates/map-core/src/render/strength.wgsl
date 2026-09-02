@@ -17,7 +17,6 @@ fn vs_main(@location(0) pos: vec2f, @location(1) strength: f32) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4f {
-    // R = strength; only R is written here (pipeline write mask) — G/B/A
-    // come from the hull fill pass (hull_fill.wgsl) into this same target.
+    // R = strength; only R is written here (pipeline write mask).
     return vec4f(in.strength, 0.0, 0.0, 0.0);
 }

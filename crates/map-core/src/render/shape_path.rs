@@ -15,7 +15,7 @@ pub(super) struct PathPoint {
     pub fitted: f64,
 }
 
-/// The line a hull's brush strokes: the data ring with every point moved
+/// The line a shape's brush strokes: the data ring with every point moved
 /// inward, in ring order, wound counter-clockwise.
 pub(super) type TracePath = Vec<PathPoint>;
 

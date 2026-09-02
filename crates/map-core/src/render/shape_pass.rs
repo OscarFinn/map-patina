@@ -4,7 +4,7 @@
 //! Per frame this encodes a single draw and nothing else.
 
 use bytemuck::Zeroable;
-use glam::{DVec2, Mat4};
+use glam::{DMat4, DVec2, Mat4, dvec3};
 use wgpu::util::DeviceExt;
 use wgpu::{
     BindGroup, BindGroupLayout, Buffer, BufferUsages, ColorTargetState, Device, FragmentState,
@@ -14,7 +14,14 @@ use wgpu::{
 
 use crate::camera::Camera;
 
-use super::hulls::hull_transform;
+/// Placement transform for the shape pass: camera matrix x reference
+/// translation — `strength_field::patina_transform`'s pattern, one shared
+/// anchor for the whole shape set instead of one per shape.
+fn shape_transform(camera: &Camera, anchor: DVec2) -> Mat4 {
+    let translation = DMat4::from_translation(dvec3(anchor.x, anchor.y, 0.0));
+    (camera.matrix() * translation).as_mat4()
+}
+
 use super::shape_bake::BakeArc;
 use super::shape_cache::CachedShape;
 use super::style_rows::StrokeRecord;
@@ -40,7 +47,7 @@ impl ShapeImmediate {
     /// reference's latitude.
     pub fn new(camera: &Camera, reference: DVec2, world_per_m: f64) -> Self {
         Self {
-            transform: hull_transform(camera, reference),
+            transform: shape_transform(camera, reference),
             world_per_px: (1.0 / camera.scale()) as f32,
             world_per_m: world_per_m as f32,
             pad: [0.0; 2],

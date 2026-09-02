@@ -1,14 +1,13 @@
 //! Harness-only synthetic shapes: fixed geometry around the camera centre,
 //! cycled by the `H` keybind (`app.rs`) straight through `Engine::set_shapes`,
-//! no FFI involved. One mode also pushes the scene to the old hull path,
-//! shifted west, so the two can be read side by side.
+//! no FFI involved.
 
 use glam::DVec2;
 
 use map_core::camera::{Camera, world_units_per_metre, world_y_to_lat};
 use map_core::render::{
-    Engine, Fill, Hull, HullAlign, HullCurve, HullFit, HullHueDirection, HullStyleEntry, Length,
-    Shape, ShapeGeometry, ShapePushStats, Stroke, StrokeAlign, StyleStack,
+    Engine, Fill, HullAlign, HullCurve, HullFit, HullHueDirection, Length, Shape, ShapeGeometry,
+    ShapePushStats, Stroke, StrokeAlign, StyleStack,
 };
 
 /// Regular-hull mode's ring radius, ground metres (~600m across).
@@ -69,7 +68,7 @@ const FITS_SLIVER_BULGE_M: f64 = 15.0;
 const GRADIENT_EDGE_HEX: &str = "#570b24";
 /// Entries 0-7's shared interior colour, sRGB `#RRGGBB` (`INTERIOR_ALPHA`).
 const GRADIENT_INTERIOR_HEX: &str = "#29ab93";
-/// Demo style table's entry count: one slot per whole ring, 0-7 — entries
+/// Demo stacks the shapes point at: one slot per whole ring, 0-7 — entries
 /// differ only by curve/span, not colour.
 const RAMP_ENTRIES: usize = 8;
 /// Entries 0-7's shared interior alpha — visible but translucent, so the
@@ -91,68 +90,26 @@ const GHOST_EDGE_RGB: &str = "#808080";
 /// Ghost entry's edge alpha — reduced master opacity.
 const GHOST_EDGE_ALPHA: u8 = 140;
 
-/// Maps a hull's fractional ring count to its demo style-table index: one
-/// entry per whole ring, clamped to range — a curve/span variant, not a
-/// colour (see `demo_styles`).
+/// Maps a shape's fractional ring count to its demo stack index: one entry
+/// per whole ring, clamped to range — a curve/span variant, not a colour
+/// (see `demo_stacks`).
 fn style_for_rings(rings: f32) -> u8 {
     rings.clamp(0.0, (RAMP_ENTRIES - 1) as f32) as u8
 }
 
-/// Parses a `#RRGGBB` string into raw sRGB wire bytes for `set_hull_styles`
-/// — the style texture is Srgb, decoded to linear on sample, so no encoding
-/// happens here. Panics on anything but 7 chars, a leading `#`, and 6 hex
-/// digits: a dev harness, fail loud rather than limp.
+/// Parses a `#RRGGBB` string into raw sRGB wire bytes — colours reach the
+/// engine sRGB-encoded. Panics on anything but 7 chars, a leading `#`, and 6
+/// hex digits: a dev harness, fail loud rather than limp.
 fn parse_hex_rgb(hex: &str) -> [u8; 3] {
     let digits = hex
         .strip_prefix('#')
         .filter(|d| d.len() == 6)
-        .unwrap_or_else(|| panic!("hull_demo: {hex:?} is not a '#RRGGBB' hex colour"));
+        .unwrap_or_else(|| panic!("shape_demo: {hex:?} is not a '#RRGGBB' hex colour"));
     let byte = |i: usize| {
         u8::from_str_radix(&digits[i..i + 2], 16)
-            .unwrap_or_else(|_| panic!("hull_demo: {hex:?} has non-hex digits"))
+            .unwrap_or_else(|_| panic!("shape_demo: {hex:?} has non-hex digits"))
     };
     [byte(0), byte(2), byte(4)]
-}
-
-/// Builds the demo style table: entries 0-7 share one gradient
-/// (`GRADIENT_EDGE_HEX` -> `GRADIENT_INTERIOR_HEX`) differing only by
-/// curve/span, for Gallery's side-by-side comparison; entry 8 is a ghost
-/// grey fading to alpha 0. Installed once per `Off` -> non-`Off` transition.
-fn demo_styles() -> Vec<HullStyleEntry> {
-    let edge_rgb = parse_hex_rgb(GRADIENT_EDGE_HEX);
-    let interior_rgb = parse_hex_rgb(GRADIENT_INTERIOR_HEX);
-    let mut styles: Vec<HullStyleEntry> = (0..RAMP_ENTRIES)
-        .map(|i| {
-            let curve = if i == POW_CURVE_ENTRY { 1 } else { 0 };
-            let entry = HullStyleEntry::new(
-                [edge_rgb[0], edge_rgb[1], edge_rgb[2], 255],
-                [
-                    interior_rgb[0],
-                    interior_rgb[1],
-                    interior_rgb[2],
-                    INTERIOR_ALPHA,
-                ],
-                curve,
-            );
-            let entry = if i == SPAN_ENTRY {
-                entry.with_span(SPAN_ENTRY_SPAN)
-            } else {
-                entry
-            };
-            if i == HUE_DIRECTION_ENTRY {
-                entry.with_hue_direction(2) // clockwise
-            } else {
-                entry
-            }
-        })
-        .collect();
-    let ghost_rgb = parse_hex_rgb(GHOST_EDGE_RGB);
-    styles.push(HullStyleEntry::new(
-        [ghost_rgb[0], ghost_rgb[1], ghost_rgb[2], GHOST_EDGE_ALPHA],
-        [ghost_rgb[0], ghost_rgb[1], ghost_rgb[2], 0],
-        0,
-    ));
-    styles
 }
 
 /// Rim stroke width in every demo stack, logical px.
@@ -164,12 +121,8 @@ const RING_STROKE_ALPHA: u8 = 180;
 /// Ring strokes a demo stack may carry: entry `i` gets `i % (this + 1)`, so
 /// the gallery shows none, one and two side by side.
 const DEMO_RING_STROKES: usize = 2;
-/// How far apart the side-by-side mode pushes the two paths, ground metres —
-/// old to the west, new to the east.
-const SIDE_BY_SIDE_OFFSET_M: f64 = 400.0;
 
-/// `H` keybind cycle state: off -> regular -> gallery -> fits -> side by
-/// side -> off.
+/// `H` keybind cycle state: off -> regular -> gallery -> fits -> off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Mode {
     #[default]
@@ -177,7 +130,6 @@ pub enum Mode {
     Regular,
     Gallery,
     Fits,
-    SideBySide,
 }
 
 impl Mode {
@@ -186,15 +138,14 @@ impl Mode {
             Mode::Off => Mode::Regular,
             Mode::Regular => Mode::Gallery,
             Mode::Gallery => Mode::Fits,
-            Mode::Fits => Mode::SideBySide,
-            Mode::SideBySide => Mode::Off,
+            Mode::Fits => Mode::Off,
         }
     }
 }
 
-/// The demo style stacks, one per hull style index: entries 0-7 share the
-/// gradient the old ramp table uses, differing by curve, span, hue direction
-/// and how many ring strokes sit inside the rim; entry 8 is the ghost.
+/// The demo style stacks, one per style index: entries 0-7 share one
+/// gradient, differing by curve, span, hue direction and how many ring
+/// strokes sit inside the rim; entry 8 is the ghost.
 fn demo_stacks() -> Vec<StyleStack> {
     let edge_rgb = parse_hex_rgb(GRADIENT_EDGE_HEX);
     let interior_rgb = parse_hex_rgb(GRADIENT_INTERIOR_HEX);
@@ -263,51 +214,10 @@ fn demo_stacks() -> Vec<StyleStack> {
     stacks
 }
 
-/// One demo hull as a shape: the same geometry dials, its style index
-/// pointing at `demo_stacks`, drawn at full opacity.
-fn shape_of(hull: &Hull) -> Shape {
-    Shape {
-        geometry: ShapeGeometry {
-            ring: hull.ring.clone(),
-            brush: hull.brush,
-            align: hull.align,
-            fit: hull.fit,
-            spread: hull.spread,
-        },
-        style: hull.style as u32,
-        opacity: 1.0,
-    }
-}
-
-/// Every ring point moved `east_m` metres east.
-fn shifted(hulls: &[Hull], east_m: f64, world_per_m: f64) -> Vec<Hull> {
-    let dx = east_m * world_per_m;
-    hulls
-        .iter()
-        .map(|hull| Hull {
-            ring: hull.ring.iter().map(|&[x, y]| [x + dx, y]).collect(),
-            ..hull.clone()
-        })
-        .collect()
-}
-
-/// Pushes `hulls` down whichever paths `mode` asks for: the shape path alone
-/// everywhere but `SideBySide`, which puts the old hull path west of it.
-/// Logs what the push cost — once here, never per frame.
-pub fn apply(engine: &mut Engine, mode: Mode, hulls: &[Hull], camera: &Camera) {
-    let world_per_m = world_units_per_metre(world_y_to_lat(camera.pose().centre.y));
-    let (old, new) = match mode {
-        Mode::Off => (Vec::new(), Vec::new()),
-        Mode::SideBySide => (
-            shifted(hulls, -SIDE_BY_SIDE_OFFSET_M, world_per_m),
-            shifted(hulls, SIDE_BY_SIDE_OFFSET_M, world_per_m),
-        ),
-        _ => (Vec::new(), hulls.to_vec()),
-    };
-
-    engine.set_hulls(&old);
-    let shapes: Vec<Shape> = new.iter().map(shape_of).collect();
-    log_push(&engine.set_shapes(&shapes, &demo_stacks()));
+/// Pushes `shapes` with the demo stacks. Logs what the push cost — once
+/// here, never per frame.
+pub fn apply(engine: &mut Engine, shapes: &[Shape]) {
+    log_push(&engine.set_shapes(shapes, &demo_stacks()));
 }
 
 /// One line per push: what was built, what it is holding, what it draws.
@@ -337,18 +247,20 @@ pub(crate) fn log_push(stats: &ShapePushStats) {
     );
 }
 
-/// One hull from its ring/rings/style plus the brush/align dials — this
-/// demo's scenes never touch spread/fit beyond the plain values every hull
-/// here uses.
-fn dial_hull(ring: Vec<[f64; 2]>, rings: f32, style: u8, brush: f64, align: HullAlign) -> Hull {
-    Hull {
-        ring,
-        rings,
-        style,
-        brush,
-        align,
-        fit: HullFit::Adjusting,
-        spread: 1.0,
+/// One demo shape from its ring plus the brush/align dials, its ring count
+/// picking the demo stack it paints with — this demo's scenes never touch
+/// spread/fit beyond the plain values every shape here uses.
+fn dial_shape(ring: Vec<[f64; 2]>, rings: f32, brush: f64, align: HullAlign) -> Shape {
+    Shape {
+        geometry: ShapeGeometry {
+            ring,
+            brush,
+            align,
+            fit: HullFit::Adjusting,
+            spread: 1.0,
+        },
+        style: style_for_rings(rings) as u32,
+        opacity: 1.0,
     }
 }
 
@@ -357,20 +269,16 @@ fn dial_hull(ring: Vec<[f64; 2]>, rings: f32, style: u8, brush: f64, align: Hull
 /// pose (so panning first recentres it). Returns the window-title suffix
 /// `app.rs` appends after `Patina Map` (empty for `Off`) and the scene as
 /// built, which the dial keys re-apply their overrides over.
-pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) -> (String, Vec<Hull>) {
-    let previous = *mode;
+pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) -> (String, Vec<Shape>) {
     *mode = mode.next();
-    if previous == Mode::Off && *mode != Mode::Off {
-        engine.set_hull_styles(&demo_styles());
-    }
-    log::info!("hull demo: {mode:?}");
+    log::info!("shape demo: {mode:?}");
     let centre = camera.pose().centre;
     let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
 
-    let hulls = match *mode {
+    let shapes = match *mode {
         Mode::Off => Vec::new(),
         // Bare ring: no brush. Align is moot at brush 0 (inside/centre agree).
-        Mode::Regular | Mode::SideBySide => vec![dial_hull(
+        Mode::Regular => vec![dial_shape(
             regular_ring(
                 centre,
                 world_per_m,
@@ -379,7 +287,6 @@ pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) -> (String, 
                 REGULAR_POINTS,
             ),
             REGULAR_RINGS,
-            style_for_rings(REGULAR_RINGS),
             0.0,
             HullAlign::Inside,
         )],
@@ -387,12 +294,12 @@ pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) -> (String, 
         Mode::Fits => fits_hulls(centre, world_per_m),
     };
 
-    apply(engine, *mode, &hulls, camera);
+    apply(engine, &shapes);
     let suffix = match *mode {
         Mode::Off => String::new(),
         _ => format!(" — H:{mode:?}"),
     };
-    (suffix, hulls)
+    (suffix, shapes)
 }
 
 /// One rounded-ish convex ring: `points` around a circle of `radius_m`,
@@ -420,7 +327,7 @@ fn regular_ring(
 /// in a `GALLERY_COLUMNS`-wide grid centred on `centre`. Ring counts are
 /// `i + 0.5` so `style_for_rings` floors each hull onto its own entry index
 /// in order — every style sits on screen at once for direct comparison.
-fn gallery_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
+fn gallery_hulls(centre: DVec2, world_per_m: f64) -> Vec<Shape> {
     let rows = RAMP_ENTRIES / GALLERY_COLUMNS;
     (0..RAMP_ENTRIES)
         .map(|i| {
@@ -432,7 +339,7 @@ fn gallery_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
             );
             let rings = i as f32 + 0.5;
             // Bare ring: no brush, same as Regular mode.
-            dial_hull(
+            dial_shape(
                 regular_ring(
                     centre,
                     world_per_m,
@@ -441,7 +348,6 @@ fn gallery_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
                     REGULAR_POINTS,
                 ),
                 rings,
-                style_for_rings(rings),
                 0.0,
                 HullAlign::Inside,
             )
@@ -515,22 +421,14 @@ fn fits_lobe_ring(centre: DVec2, world_per_m: f64, offset_m: DVec2) -> Vec<[f64;
 /// (`FITS_BRUSH_M`): MIXED (a spike and a blunt corner on one ring), LOBE (a
 /// fat body with one thin protruding lobe), HEXAGON (nothing pinches
 /// anywhere), SLIVER (a long thin kite, squashed flat at this brush).
-fn fits_hulls(centre: DVec2, world_per_m: f64) -> Vec<Hull> {
+fn fits_hulls(centre: DVec2, world_per_m: f64) -> Vec<Shape> {
     let row_x = |slot: f64| DVec2::new(slot * FITS_SPACING_M, 0.0);
     // The row's shared brush radius: inside align puts the trace offset at
     // the same value, `brush` — the level look every shape here compares
     // corner behaviour under.
     let brush = FITS_BRUSH_M * world_per_m;
 
-    let level = |ring: Vec<[f64; 2]>| {
-        dial_hull(
-            ring,
-            FITS_RINGS,
-            style_for_rings(FITS_RINGS),
-            brush,
-            HullAlign::Inside,
-        )
-    };
+    let level = |ring: Vec<[f64; 2]>| dial_shape(ring, FITS_RINGS, brush, HullAlign::Inside);
 
     vec![
         level(kite_ring(
@@ -578,7 +476,7 @@ mod tests {
     }
 
     /// `ring`'s own interior angle at vertex `i`, degrees — the test's own
-    /// geometry, independent of any hull-path machinery.
+    /// geometry, independent of any shape-path machinery.
     fn interior_angle_at(ring: &[[f64; 2]], i: usize) -> f64 {
         let n = ring.len();
         let pt = |p: [f64; 2]| DVec2::new(p[0], p[1]);
@@ -602,16 +500,15 @@ mod tests {
     }
 
     #[test]
-    fn mode_cycles_off_regular_gallery_fits_side_by_side_off() {
+    fn mode_cycles_off_regular_gallery_fits_off() {
         assert_eq!(Mode::Off.next(), Mode::Regular);
         assert_eq!(Mode::Regular.next(), Mode::Gallery);
         assert_eq!(Mode::Gallery.next(), Mode::Fits);
-        assert_eq!(Mode::Fits.next(), Mode::SideBySide);
-        assert_eq!(Mode::SideBySide.next(), Mode::Off);
+        assert_eq!(Mode::Fits.next(), Mode::Off);
     }
 
     #[test]
-    fn every_demo_hull_style_has_a_stack_and_a_rim_stroke() {
+    fn every_demo_style_index_has_a_stack_and_a_rim_stroke() {
         let stacks = demo_stacks();
         assert_eq!(stacks.len(), RAMP_ENTRIES + 1, "the ghost rides along");
         for (i, stack) in stacks.iter().enumerate().take(RAMP_ENTRIES) {
@@ -630,43 +527,12 @@ mod tests {
         let camera = test_camera();
         let centre = camera.pose().centre;
         let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
-        for hull in gallery_hulls(centre, world_per_m) {
+        for shape in gallery_hulls(centre, world_per_m) {
             assert!(
-                (hull.style as usize) < stacks.len(),
+                (shape.style as usize) < stacks.len(),
                 "gallery style {} has no stack",
-                hull.style
+                shape.style
             );
-        }
-    }
-
-    #[test]
-    fn side_by_side_moves_the_two_paths_apart_without_reshaping_either() {
-        let camera = test_camera();
-        let centre = camera.pose().centre;
-        let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
-        let hulls = vec![dial_hull(
-            regular_ring(
-                centre,
-                world_per_m,
-                DVec2::ZERO,
-                REGULAR_RADIUS_M,
-                REGULAR_POINTS,
-            ),
-            REGULAR_RINGS,
-            style_for_rings(REGULAR_RINGS),
-            0.0,
-            HullAlign::Inside,
-        )];
-
-        let west = shifted(&hulls, -SIDE_BY_SIDE_OFFSET_M, world_per_m);
-        let east = shifted(&hulls, SIDE_BY_SIDE_OFFSET_M, world_per_m);
-        let gap = 2.0 * SIDE_BY_SIDE_OFFSET_M * world_per_m;
-        for ((old, new), source) in west.iter().zip(&east).zip(&hulls) {
-            for ((a, b), c) in old.ring.iter().zip(&new.ring).zip(&source.ring) {
-                assert!((b[0] - a[0] - gap).abs() < 1e-15, "the shift is even");
-                assert_eq!((a[1], b[1]), (c[1], c[1]), "nothing moves north");
-            }
-            assert_eq!(old.brush, source.brush, "the dials ride along untouched");
         }
     }
 
@@ -695,11 +561,11 @@ mod tests {
         let camera = test_camera();
         let centre = camera.pose().centre;
         let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
-        let hulls = gallery_hulls(centre, world_per_m);
+        let shapes = gallery_hulls(centre, world_per_m);
 
-        assert_eq!(hulls.len(), RAMP_ENTRIES);
-        for (i, hull) in hulls.iter().enumerate() {
-            assert_eq!(hull.style, i as u8);
+        assert_eq!(shapes.len(), RAMP_ENTRIES);
+        for (i, shape) in shapes.iter().enumerate() {
+            assert_eq!(shape.style, i as u32);
         }
     }
 
@@ -725,13 +591,13 @@ mod tests {
         let camera = test_camera();
         let centre = camera.pose().centre;
         let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
-        let hulls = fits_hulls(centre, world_per_m);
+        let shapes = fits_hulls(centre, world_per_m);
 
-        assert_eq!(hulls.len(), 4);
+        assert_eq!(shapes.len(), 4);
         let brush = FITS_BRUSH_M * world_per_m;
-        for hull in &hulls {
-            assert_eq!(hull.brush, brush, "level brush");
-            assert_eq!(hull.align, HullAlign::Inside);
+        for shape in &shapes {
+            assert_eq!(shape.geometry.brush, brush, "level brush");
+            assert_eq!(shape.geometry.align, HullAlign::Inside);
         }
     }
 

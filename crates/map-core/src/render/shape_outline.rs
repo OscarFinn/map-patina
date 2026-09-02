@@ -5,8 +5,8 @@ use std::f64::consts::{PI, TAU};
 
 use glam::DVec2;
 
-use super::hull_path::TracePath;
-use super::hulls::{Hull, HullAlign};
+use super::shape_path::TracePath;
+use super::shapes::{HullAlign, ShapeGeometry};
 
 /// Relative tolerance for this module's degeneracy tests. Scaled by the
 /// path's bbox diagonal plus the brush radius, so a path with no extent of
@@ -64,22 +64,22 @@ impl Brush {
     }
 }
 
-/// The trace offset a hull's path is built at and the brush that strokes it,
+/// The trace offset a shape's path is built at and the brush that strokes it,
 /// read off its own dials: `brush` is the brush's own radius, `spread` its
 /// multiplier, `align` where the line runs. `Inside` offsets the trace by
 /// the brush and dilates nothing; `Centre` moves no point and dilates
 /// nothing; `Outside` moves no point and turns the brush into outward
 /// dilation instead.
-pub(super) fn trace_and_brush(hull: &Hull) -> (f64, Brush) {
-    let half = hull.brush.max(0.0);
-    match hull.align {
-        HullAlign::Inside => (half, Brush::new(half, hull.spread, 0.0)),
-        HullAlign::Centre => (0.0, Brush::new(half, hull.spread, 0.0)),
-        HullAlign::Outside => (0.0, Brush::new(half, hull.spread, half)),
+pub(super) fn trace_and_brush(geometry: &ShapeGeometry) -> (f64, Brush) {
+    let half = geometry.brush.max(0.0);
+    match geometry.align {
+        HullAlign::Inside => (half, Brush::new(half, geometry.spread, 0.0)),
+        HullAlign::Centre => (0.0, Brush::new(half, geometry.spread, 0.0)),
+        HullAlign::Outside => (0.0, Brush::new(half, geometry.spread, half)),
     }
 }
 
-/// One stretch of a hull's outline, oriented counter-clockwise around it.
+/// One stretch of a shape's outline, oriented counter-clockwise around it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum OutlineElement {
     /// Straight stretch, a -> b.
@@ -94,13 +94,13 @@ pub(super) enum OutlineElement {
     },
 }
 
-/// A hull's natural outline: elements in order, each starting where the
+/// A shape's natural outline: elements in order, each starting where the
 /// previous ended, the last closing back onto the first.
 pub(super) struct OutlineLoop {
     pub elements: Vec<OutlineElement>,
 }
 
-/// One convex piece of a hull's ink: the moved polygon's interior, its points
+/// One convex piece of a shape's ink: the moved polygon's interior, its points
 /// carrying the radius the brush strokes each at, or one stroked edge as an
 /// uneven capsule (`a == b` is a disc).
 pub(super) enum Piece {
@@ -383,7 +383,7 @@ fn to_arr(p: DVec2) -> [f64; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::hull_path::trace_path;
+    use crate::render::shape_path::trace_path;
 
     const TOL: f64 = 1e-7;
 
@@ -584,29 +584,27 @@ mod tests {
     }
 
     #[test]
-    fn a_hulls_own_dials_resolve_to_its_trace_and_brush() {
+    fn a_shapes_own_dials_resolve_to_its_trace_and_brush() {
         // Inside alignment offsets the line by the brush and leaves it its
         // own radius; centre and outside move no point; outside turns the
         // brush into dilation instead. The spread dial only ever shows up as
         // the margin. A negative brush clamps away.
         let ring = square_ring(5.0);
-        let hull = |align, brush: f64, spread: f64| Hull {
+        let shape = |align, brush: f64, spread: f64| ShapeGeometry {
             ring: ring.clone(),
-            rings: 1.0,
-            style: 0,
             brush,
             align,
             fit: HullFit::Adjusting,
             spread,
         };
 
-        let (trace, brush) = trace_and_brush(&hull(HullAlign::Inside, 3.0, 1.0));
+        let (trace, brush) = trace_and_brush(&shape(HullAlign::Inside, 3.0, 1.0));
         assert_eq!((trace, brush), (3.0, Brush::new(3.0, 1.0, 0.0)));
 
-        let (trace, brush) = trace_and_brush(&hull(HullAlign::Centre, 3.0, 1.0));
+        let (trace, brush) = trace_and_brush(&shape(HullAlign::Centre, 3.0, 1.0));
         assert_eq!((trace, brush), (0.0, Brush::new(3.0, 1.0, 0.0)));
 
-        let (trace, brush) = trace_and_brush(&hull(HullAlign::Outside, 3.0, 1.0));
+        let (trace, brush) = trace_and_brush(&shape(HullAlign::Outside, 3.0, 1.0));
         assert_eq!(trace, 0.0, "an outside alignment moves no point");
         assert_eq!(
             brush,
@@ -614,14 +612,14 @@ mod tests {
             "the brush dilates instead"
         );
 
-        let (_, brush) = trace_and_brush(&hull(HullAlign::Inside, 3.0, 1.5));
+        let (_, brush) = trace_and_brush(&shape(HullAlign::Inside, 3.0, 1.5));
         assert_eq!(
             brush,
             Brush::new(3.0, 1.5, 0.0),
             "spread rides as the margin"
         );
 
-        let (trace, brush) = trace_and_brush(&hull(HullAlign::Inside, -2.0, 1.0));
+        let (trace, brush) = trace_and_brush(&shape(HullAlign::Inside, -2.0, 1.0));
         assert_eq!((trace, brush), (0.0, Brush::new(0.0, 1.0, 0.0)));
     }
 

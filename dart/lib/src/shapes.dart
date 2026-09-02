@@ -398,6 +398,32 @@ final class MapShape {
     style: style ?? this.style,
     alpha: alpha ?? this.alpha,
   );
+
+  @override
+  bool operator ==(Object other) {
+    if (other is! MapShape) return false;
+    if (other.points.length != points.length) return false;
+    for (var i = 0; i < points.length; i++) {
+      if (other.points[i] != points[i]) return false;
+    }
+    return other.brush == brush &&
+        other.align == align &&
+        other.fit == fit &&
+        other.spread == spread &&
+        other.style == style &&
+        other.alpha == alpha;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    Object.hashAll(points),
+    brush,
+    align,
+    fit,
+    spread,
+    style,
+    alpha,
+  );
 }
 
 /// The convex boundary of [points] by monotone chain, in counter-clockwise

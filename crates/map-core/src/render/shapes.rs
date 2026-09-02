@@ -4,9 +4,20 @@
 //! Positions inside a style are fractions of the shape's own depth, so one
 //! stack reads the same on a large shape and a small one.
 
-use super::hull_outline::HullFit;
-use super::hull_ramp::{HullCurve, HullHueDirection};
-use super::hulls::{Hull, HullAlign};
+use super::ramp::{HullCurve, HullHueDirection};
+use super::shape_outline::HullFit;
+
+/// Where a shape's brush runs against its data ring. The offset is always the
+/// brush's own radius — there is no separate trace length on this dial:
+/// `Inside` puts the ink's outer edge on the ring (the default look),
+/// `Centre` straddles it, `Outside` puts the ink's inner edge on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HullAlign {
+    #[default]
+    Inside,
+    Centre,
+    Outside,
+}
 
 /// A length a style asks for: screen pixels, resolved against the camera at
 /// draw time, or ground metres, resolved against the reference latitude.
@@ -37,7 +48,7 @@ pub struct Stroke {
 }
 
 /// One baked layer of a style: a flat colour, or a rim-inward gradient
-/// between two endpoints interpolated in OKLCH the way the hull ramp does.
+/// between two endpoints interpolated in OKLCH.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Fill {
     Solid {
@@ -62,27 +73,19 @@ pub struct StyleStack {
 
 /// A shape's boundary and the dials that turn it into ink. These are the only
 /// inputs the distance bake reads, so two shapes agreeing here share one bake.
+/// `ring.len()` (K) selects the primitive: K = 1 a circle, K = 2 a capsule,
+/// K >= 3 a rounded convex polygon (FFI-validated convex).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShapeGeometry {
     pub ring: Vec<[f64; 2]>,
+    /// The brush's own radius, world units.
     pub brush: f64,
+    /// Where the brush's line runs against the ring.
     pub align: HullAlign,
+    /// How the brush sizes itself along the line.
     pub fit: HullFit,
+    /// Multiplier on the brush: excess rides flat, under 1.0 eats in.
     pub spread: f64,
-}
-
-impl From<&ShapeGeometry> for Hull {
-    fn from(geometry: &ShapeGeometry) -> Self {
-        Hull {
-            ring: geometry.ring.clone(),
-            rings: 0.0,
-            style: 0,
-            brush: geometry.brush,
-            align: geometry.align,
-            fit: geometry.fit,
-            spread: geometry.spread,
-        }
-    }
 }
 
 /// One pushed shape: its geometry, the stack it paints with, and a master

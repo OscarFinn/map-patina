@@ -15,7 +15,7 @@ use wgpu::{
 
 use crate::oklab::{linear_channel_to_srgb, srgb_channel_to_linear};
 
-use super::hull_ramp::HullRamp;
+use super::ramp::HullRamp;
 use super::shapes::{Fill, Length, Stroke, StrokeAlign, StyleStack};
 
 /// Colours one style row holds over depth 0 (rim) to 1 (deepest).
@@ -432,7 +432,7 @@ fn encode(premultiplied: [f32; 4], srgb_target: bool) -> [f16; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::hull_ramp::{HullCurve, HullHueDirection};
+    use crate::render::ramp::{HullCurve, HullHueDirection};
 
     fn solid(rgba: [u8; 4]) -> Fill {
         Fill::Solid { rgba }
@@ -482,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn a_gradients_ends_match_the_hull_ramp_for_the_same_endpoints() {
+    fn a_gradients_ends_match_the_ramp_for_the_same_endpoints() {
         let fill = gradient();
         let Fill::Gradient {
             edge,

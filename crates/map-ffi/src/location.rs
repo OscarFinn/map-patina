@@ -183,7 +183,7 @@ mod tests {
 
     /// A real (offscreen) `MapEngine`, host-buildable since neither the
     /// Android nor iOS cfg-gated fields exist on this test target — mirrors
-    /// `hulls.rs`'s own `test_engine`. Never pass this to `map_destroy` — it
+    /// `shapes.rs`'s own `test_engine`. Never pass this to `map_destroy` — it
     /// isn't heap-allocated.
     fn test_engine() -> MapEngine {
         let engine = pollster::block_on(map_core::render::Engine::new_offscreen(64, 64));

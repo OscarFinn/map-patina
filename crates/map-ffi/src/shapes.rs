@@ -20,7 +20,7 @@
 //! One fault rejects the whole push, so the engine only ever sees a buffer
 //! that validated end to end.
 
-use map_core::camera::lng_lat_to_world;
+use map_core::camera::{lng_lat_to_world, world_units_per_metre};
 use map_core::render::{
     Fill, HullAlign, HullCurve, HullFit, HullHueDirection, Length, Shape, ShapeGeometry,
     ShapePushStats, Stroke, StrokeAlign, StyleStack,
@@ -28,11 +28,68 @@ use map_core::render::{
 
 use crate::MapEngine;
 use crate::error::MapStatus;
-use crate::hulls::{LAT_MAX_DEG, LNG_MAX_DEG, is_convex, ring_metre_factor};
 use crate::perf;
 
 /// Layout version this build reads. A buffer written to any other rejects.
 const SHAPE_BUFFER_VERSION: u8 = 1;
+
+/// Longitude validation bound (deg): the full range.
+const LNG_MAX_DEG: f64 = 180.0;
+/// Latitude validation bound (deg): Web Mercator's own span.
+const LAT_MAX_DEG: f64 = 85.06;
+
+/// Sign of a ring's edge-to-edge turn at one vertex, for the convexity scan
+/// below. `Straight` (near-zero cross product) never breaks a run of turns
+/// the same way.
+#[derive(Clone, Copy, PartialEq)]
+enum Turn {
+    Left,
+    Right,
+    Straight,
+}
+
+/// Cross-product sign of consecutive edges `p1->p2` and `p2->p3`.
+fn turn(p1: [f64; 2], p2: [f64; 2], p3: [f64; 2]) -> Turn {
+    let (ax, ay) = (p2[0] - p1[0], p2[1] - p1[1]);
+    let (bx, by) = (p3[0] - p2[0], p3[1] - p2[1]);
+    let cross = ax * by - ay * bx;
+    if cross > 0.0 {
+        Turn::Left
+    } else if cross < 0.0 {
+        Turn::Right
+    } else {
+        Turn::Straight
+    }
+}
+
+/// Every consecutive-edge cross product one sign (zero/collinear allowed) —
+/// a convex ring never turns both left and right.
+fn is_convex(ring: &[[f64; 2]]) -> bool {
+    let n = ring.len();
+    let mut seen: Option<Turn> = None;
+    for i in 0..n {
+        let t = turn(ring[i], ring[(i + 1) % n], ring[(i + 2) % n]);
+        if t == Turn::Straight {
+            continue;
+        }
+        match seen {
+            None => seen = Some(t),
+            Some(prev) if prev != t => return false,
+            Some(_) => {}
+        }
+    }
+    true
+}
+
+/// World units per metre at `ring_deg`'s own centroid latitude — Web
+/// Mercator's scale varies with latitude, so a shape's brush converts
+/// against where it actually sits. `ring_deg` is the boundary in lng/lat
+/// degrees, before world conversion.
+fn ring_metre_factor(ring_deg: &[[f64; 2]]) -> f64 {
+    let centroid_lat: f64 =
+        ring_deg.iter().map(|&[_, lat]| lat).sum::<f64>() / ring_deg.len() as f64;
+    world_units_per_metre(centroid_lat)
+}
 
 /// Points one shape's ring may carry, the shape path's own cap: the bake's
 /// per-texel scan walks every outline element, so this bounds it.

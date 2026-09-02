@@ -290,8 +290,6 @@ void main() {
       state.setPatinaCells([
         PatinaCell(ring: Float64List.fromList([0, 0, 1, 0, 1, 1]), strength: 5),
       ]);
-      state.setHulls([Hull.circle(0, 0, 5)]);
-      state.setHullStyles([HullStyle(edge: const Color(0xFFFF0000))]);
       state.setShapes([MapShape.circle(const LngLat(0, 0), Length.metres(5))]);
 
       bindings.calls.clear();
@@ -313,8 +311,6 @@ void main() {
       expect(engineArgOf('mapSetBaseColor'), 2);
       expect(engineArgOf('mapSetTheme'), 2);
       expect(engineArgOf('mapSetPatinaCells'), 2);
-      expect(engineArgOf('mapSetHulls'), 2);
-      expect(engineArgOf('mapSetHullStyles'), 2);
       expect(engineArgOf('mapSetShapes'), 2);
     });
   });

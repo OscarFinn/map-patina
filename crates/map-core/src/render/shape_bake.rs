@@ -11,10 +11,10 @@ use std::f64::consts::TAU;
 use glam::DVec2;
 use half::f16;
 
-use super::hull_outline::{OutlineElement, Piece, outline, stroke_pieces, trace_and_brush};
-use super::hull_path::trace_path;
-use super::hulls::Hull;
 use super::shape_atlas::ATLAS_MAX_REGION_AXIS;
+use super::shape_outline::{OutlineElement, Piece, outline, stroke_pieces, trace_and_brush};
+use super::shape_path::trace_path;
+use super::shapes::ShapeGeometry;
 
 /// Texels per side every shape bakes at, laid out in its own bbox
 /// proportions. Size in metres plays no part: edges and corners reconstruct
@@ -162,14 +162,14 @@ impl BakeGrid {
 }
 
 /// One shape's ink as convex pieces and the loop bounding it, resolved from
-/// `hull`'s own dials — one `trace_and_brush` resolution feeding both, so
+/// its own dials — one `trace_and_brush` resolution feeding both, so
 /// coverage and outline can never disagree.
-pub(super) fn resolve(hull: &Hull) -> (Vec<Piece>, Vec<OutlineElement>) {
-    let (trace, brush) = trace_and_brush(hull);
-    let path = trace_path(&hull.ring, trace);
+pub(super) fn resolve(geometry: &ShapeGeometry) -> (Vec<Piece>, Vec<OutlineElement>) {
+    let (trace, brush) = trace_and_brush(geometry);
+    let path = trace_path(&geometry.ring, trace);
     (
-        stroke_pieces(&path, brush, hull.fit),
-        outline(&path, brush, hull.fit).elements,
+        stroke_pieces(&path, brush, geometry.fit),
+        outline(&path, brush, geometry.fit).elements,
     )
 }
 
@@ -1058,8 +1058,7 @@ pub(super) fn depth_estimate(pieces: &[Piece], elements: &[OutlineElement]) -> f
 }
 
 /// How deep `p` sits inside the ink: the deepest of the pieces covering it,
-/// at or below 0 outside them all. CPU mirror of the piece union
-/// `hull_fill` fills per pixel.
+/// at or below 0 outside them all.
 pub(super) fn coverage(p: DVec2, pieces: &[Piece]) -> f64 {
     pieces
         .iter()
@@ -1218,15 +1217,15 @@ mod tests {
     use super::verify::*;
     use super::*;
     use crate::camera::{world_units_per_metre, world_y_to_lat};
-    use crate::render::hull_outline::HullFit;
-    use crate::render::hulls::HullAlign;
     use crate::render::shape_atlas::{ATLAS_MAX_REGION_AXIS, AtlasAllocator};
     use crate::render::shape_cache::ShapeCache;
+    use crate::render::shape_outline::HullFit;
     use crate::render::shape_test_shapes::{fits_rings, hull_with, square_ring, sweep_rings};
+    use crate::render::shapes::HullAlign;
     use std::io::Write;
     use std::time::Instant;
 
-    fn baked(hull: &Hull) -> BakeGrid {
+    fn baked(hull: &ShapeGeometry) -> BakeGrid {
         let (pieces, elements) = resolve(hull);
         bake(&pieces, &elements, BAKE_TEXELS_ACROSS).expect("a hull with ink and depth bakes")
     }
@@ -1249,14 +1248,14 @@ mod tests {
 
     /// Every hull the bake tests sweep: both ring families, brushes from
     /// hairline to heavy (wide corner arcs strain the read), both fits.
-    fn sweep_hulls() -> Vec<Hull> {
+    fn sweep_hulls() -> Vec<ShapeGeometry> {
         let mut rings: Vec<Vec<[f64; 2]>> = sweep_rings();
         rings.extend(fits_rings().into_iter().map(|(_, ring)| ring));
         let mut hulls = Vec::new();
         for ring in rings {
             for &brush in &SWEEP_BRUSHES {
                 for fit in [HullFit::Adjusting, HullFit::Consistent] {
-                    hulls.push(Hull {
+                    hulls.push(ShapeGeometry {
                         fit,
                         ..hull_with(ring.clone(), brush)
                     });
@@ -1317,7 +1316,7 @@ mod tests {
         ));
     }
 
-    /// The harness decagon as the hull demo builds it: centre (0.5, 0.5)
+    /// The harness decagon as the shape demo builds it: centre (0.5, 0.5)
     /// world units, 10 points on a 300 m circle with `y` flipped, inside
     /// align, adjusting fit. Every corner's cone is sampled at 0.25 m out to
     /// two texels from the rim, at every brush the dial can reach, at every
@@ -1655,7 +1654,7 @@ mod tests {
     const SPLIT_CORNER_REACH_TEXELS: f64 = 6.0;
 
     /// The sweep at its heavy brushes only.
-    fn heavy_brush_hulls() -> Vec<Hull> {
+    fn heavy_brush_hulls() -> Vec<ShapeGeometry> {
         let heavy = &SWEEP_BRUSHES[SWEEP_BRUSHES.len() - HEAVY_BRUSHES..];
         sweep_hulls()
             .into_iter()
@@ -2174,7 +2173,7 @@ mod tests {
     }
 
     /// One hull's grid, or `None` where it has no ink to bake.
-    fn bake_from(hull: &Hull) -> Option<BakeGrid> {
+    fn bake_from(hull: &ShapeGeometry) -> Option<BakeGrid> {
         let (pieces, elements) = resolve(hull);
         bake(&pieces, &elements, BAKE_TEXELS_ACROSS)
     }
@@ -2450,7 +2449,7 @@ mod tests {
             "no ring, no bake"
         );
 
-        let flat = Hull {
+        let flat = ShapeGeometry {
             align: HullAlign::Centre,
             ..hull_with(vec![[0.0, 0.0], [1.0, 0.0]], 0.0)
         };

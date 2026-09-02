@@ -1,8 +1,8 @@
-//! Ring families the shape tests sweep over, plus the dialled `Hull` they
-//! are fed through — the same shapes `hull_fill`'s own test module builds.
+//! Ring families the shape tests sweep over, plus the dialled
+//! `ShapeGeometry` they are fed through.
 
-use super::hull_outline::HullFit;
-use super::hulls::{Hull, HullAlign};
+use super::shape_outline::HullFit;
+use super::shapes::{HullAlign, ShapeGeometry};
 
 pub(super) fn square_ring(half_side: f64) -> Vec<[f64; 2]> {
     vec![
@@ -82,11 +82,9 @@ pub(super) fn fits_rings() -> Vec<(&'static str, Vec<[f64; 2]>)> {
 
 /// A hull at inside alignment with a brush of radius `half` (so its trace
 /// offset is `half` too), at the adjusting fit and the plain spread.
-pub(super) fn hull_with(ring: Vec<[f64; 2]>, half: f64) -> Hull {
-    Hull {
+pub(super) fn hull_with(ring: Vec<[f64; 2]>, half: f64) -> ShapeGeometry {
+    ShapeGeometry {
         ring,
-        rings: 1.0,
-        style: 1,
         brush: half,
         align: HullAlign::Inside,
         fit: HullFit::Adjusting,
@@ -96,7 +94,7 @@ pub(super) fn hull_with(ring: Vec<[f64; 2]>, half: f64) -> Hull {
 
 /// A small axis-aligned square centred at `(cx, cy)` — its own centroid
 /// lands exactly on that centre, so a test can place content precisely.
-pub(super) fn square_at(cx: f64, cy: f64, half: f64, brush: f64) -> Hull {
+pub(super) fn square_at(cx: f64, cy: f64, half: f64, brush: f64) -> ShapeGeometry {
     hull_with(
         vec![
             [cx - half, cy - half],

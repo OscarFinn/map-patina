@@ -9,14 +9,12 @@ library;
 
 import 'dart:ffi';
 import 'dart:io';
-import 'dart:math' as math;
 import 'dart:typed_data' show Float32List, Float64List, Uint8List;
 import 'dart:ui' show Color;
 
 import 'package:ffi/ffi.dart' show Utf8, Utf8Pointer, StringUtf8Pointer, malloc;
-import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
-import 'hulls.dart' show Hull, HullStyle;
 import 'patina.dart' show PatinaCell;
 import 'style.dart' show MapTheme;
 
@@ -157,7 +155,7 @@ typedef _MapCameraToFitDart =
 
 // `count` is `usize` on the Rust side (map_unproject_points), unlike
 // map_project_points' `i32` -- IntPtr is dart:ffi's usize mirror, matching
-// the same convention map_set_hulls' hull_count already uses.
+// the same convention map_set_shapes' buffer length already uses.
 typedef _MapUnprojectPointsNative =
     Int32 Function(
       Pointer<Void> engine,
@@ -274,44 +272,6 @@ typedef _MapSetBaseColorNative =
 typedef _MapSetBaseColorDart =
     int Function(Pointer<Void> engine, double r, double g, double b);
 
-typedef _MapSetHullsNative =
-    Int32 Function(
-      Pointer<Void> engine,
-      Pointer<Double> boundaries,
-      IntPtr boundariesLen,
-      Pointer<Uint32> pointCounts,
-      Pointer<Float> rings,
-      Pointer<Float> brushesM,
-      Pointer<Uint8> aligns,
-      Pointer<Float> spreads,
-      Pointer<Uint8> fits,
-      Pointer<Uint8> styles,
-      IntPtr hullCount,
-    );
-typedef _MapSetHullsDart =
-    int Function(
-      Pointer<Void> engine,
-      Pointer<Double> boundaries,
-      int boundariesLen,
-      Pointer<Uint32> pointCounts,
-      Pointer<Float> rings,
-      Pointer<Float> brushesM,
-      Pointer<Uint8> aligns,
-      Pointer<Float> spreads,
-      Pointer<Uint8> fits,
-      Pointer<Uint8> styles,
-      int hullCount,
-    );
-
-typedef _MapSetHullStylesNative =
-    Int32 Function(
-      Pointer<Void> engine,
-      Pointer<Uint8> styles,
-      IntPtr styleCount,
-    );
-typedef _MapSetHullStylesDart =
-    int Function(Pointer<Void> engine, Pointer<Uint8> styles, int styleCount);
-
 typedef _MapSetShapesNative =
     Int32 Function(Pointer<Void> engine, Pointer<Uint8> bytes, IntPtr len);
 typedef _MapSetShapesDart =
@@ -370,64 +330,6 @@ typedef _MapSetPatinaCellsDart =
       Pointer<Uint8> strengths,
       int cellCount,
     );
-
-/// [MapBindings.mapSetHulls]'s vertex cap (D2, `MAX_HULL_POINTS` in
-/// map-ffi's `hulls.rs`) -- the FFI rejects a ring over this loudly;
-/// [_simplifyRingToCap] keeps this binding under the cap so it never sees
-/// the violation.
-const int _hullVertexCap = 64;
-
-/// Absolute turn angle (radians, `0..pi`) the boundary makes at `curr`,
-/// between edges `prev->curr` and `curr->next` -- `0` is dead straight, `pi`
-/// a full reversal. Flat (lng, lat) pairs; the angle is scale-invariant so
-/// degrees work as well as any projected unit for this comparison.
-double _turnAngle(List<double> prev, List<double> curr, List<double> next) {
-  final ax = curr[0] - prev[0], ay = curr[1] - prev[1];
-  final bx = next[0] - curr[0], by = next[1] - curr[1];
-  final cross = ax * by - ay * bx;
-  final dot = ax * bx + ay * by;
-  return math.atan2(cross, dot).abs();
-}
-
-/// D2's graceful path: if `ring` (flat lng/lat pairs, hull index `hullIndex`
-/// for the warning) exceeds [_hullVertexCap] points, repeatedly removes the
-/// vertex with the shallowest turn angle until it's at the cap --
-/// deterministic, convex in and out (dropping any vertex from a convex ring
-/// leaves it convex), bounded error (the shallowest-turn vertices contribute
-/// least to the silhouette). No-op under the cap. Logs a one-line warning
-/// naming the hull and its original point count so the app learns of the
-/// simplification without losing the hull.
-Float64List _simplifyRingToCap(Float64List ring, int hullIndex) {
-  final originalCount = ring.length ~/ 2;
-  if (originalCount <= _hullVertexCap) return ring;
-
-  final points = [
-    for (var i = 0; i < originalCount; i++) [ring[i * 2], ring[i * 2 + 1]],
-  ];
-  while (points.length > _hullVertexCap) {
-    final n = points.length;
-    var shallowestIndex = 0;
-    var shallowestAngle = double.infinity;
-    for (var i = 0; i < n; i++) {
-      final angle = _turnAngle(
-        points[(i - 1 + n) % n],
-        points[i],
-        points[(i + 1) % n],
-      );
-      if (angle < shallowestAngle) {
-        shallowestAngle = angle;
-        shallowestIndex = i;
-      }
-    }
-    points.removeAt(shallowestIndex);
-  }
-
-  debugPrint(
-    'MapPatina: hull $hullIndex ring simplified from $originalCount to '
-    '$_hullVertexCap points (FFI cap)',
-  );
-  return Float64List.fromList([for (final p in points) ...p]);
-}
 
 /// Dart-typed call surface of the map engine's C ABI -- one method per
 /// `map-ffi` entry point. `engine` crosses as the raw `int` address the app
@@ -547,14 +449,6 @@ abstract class MapBindings {
   /// Replaces [engine]'s patina strength field wholesale -- see
   /// [PatinaCell]. An empty list clears the field.
   int mapSetPatinaCells(int engine, List<PatinaCell> cells);
-
-  /// Replaces [engine]'s hull set wholesale -- see [Hull]. An empty list
-  /// clears the set.
-  int mapSetHulls(int engine, List<Hull> hulls);
-
-  /// Replaces [engine]'s hull style table wholesale -- see [HullStyle]. An
-  /// empty list resets to the engine's built-in default.
-  int mapSetHullStyles(int engine, List<HullStyle> styles);
 
   /// Replaces [engine]'s shape set wholesale from one push buffer -- see
   /// `encodeShapes`. A zero-count buffer clears the set. Any fault in the
@@ -686,14 +580,6 @@ class FfiMapBindings implements MapBindings {
             'map_set_patina_cells',
           )
           .asFunction(),
-      _mapSetHulls = lib
-          .lookup<NativeFunction<_MapSetHullsNative>>('map_set_hulls')
-          .asFunction(),
-      _mapSetHullStyles = lib
-          .lookup<NativeFunction<_MapSetHullStylesNative>>(
-            'map_set_hull_styles',
-          )
-          .asFunction(),
       _mapSetShapes = lib
           .lookup<NativeFunction<_MapSetShapesNative>>('map_set_shapes')
           .asFunction(),
@@ -763,8 +649,6 @@ class FfiMapBindings implements MapBindings {
   final _MapSetLocationVisibleDart _mapSetLocationVisible;
   final _MapGetLocationVerticesDart _mapGetLocationVertices;
   final _MapSetPatinaCellsDart _mapSetPatinaCells;
-  final _MapSetHullsDart _mapSetHulls;
-  final _MapSetHullStylesDart _mapSetHullStyles;
   final _MapSetShapesDart _mapSetShapes;
   final _MapDestroyDart _mapDestroy;
   final _MapLastErrorDart _mapLastError;
@@ -959,126 +843,6 @@ class FfiMapBindings implements MapBindings {
       malloc.free(boundariesBuf);
       malloc.free(pointCountsBuf);
       malloc.free(strengthsBuf);
-    }
-  }
-
-  @override
-  int mapSetHulls(int engine, List<Hull> hulls) {
-    final enginePtr = Pointer<Void>.fromAddress(engine);
-    if (hulls.isEmpty) {
-      return _mapSetHulls(
-        enginePtr,
-        nullptr,
-        0,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        0,
-      );
-    }
-
-    final packedRings = [
-      for (var i = 0; i < hulls.length; i++)
-        _simplifyRingToCap(hulls[i].ring, i),
-    ];
-    final totalPoints = packedRings.fold<int>(
-      0,
-      (sum, ring) => sum + ring.length ~/ 2,
-    );
-    final boundariesBuf = malloc<Double>(totalPoints * 2);
-    final pointCountsBuf = malloc<Uint32>(hulls.length);
-    final ringsBuf = malloc<Float>(hulls.length);
-    final brushesMBuf = malloc<Float>(hulls.length);
-    final alignsBuf = malloc<Uint8>(hulls.length);
-    final spreadsBuf = malloc<Float>(hulls.length);
-    final fitsBuf = malloc<Uint8>(hulls.length);
-    final stylesBuf = malloc<Uint8>(hulls.length);
-    try {
-      final boundariesView = boundariesBuf.asTypedList(totalPoints * 2);
-      final pointCountsView = pointCountsBuf.asTypedList(hulls.length);
-      final ringsView = ringsBuf.asTypedList(hulls.length);
-      final brushesMView = brushesMBuf.asTypedList(hulls.length);
-      final alignsView = alignsBuf.asTypedList(hulls.length);
-      final spreadsView = spreadsBuf.asTypedList(hulls.length);
-      final fitsView = fitsBuf.asTypedList(hulls.length);
-      final stylesView = stylesBuf.asTypedList(hulls.length);
-      var offset = 0;
-      for (var i = 0; i < hulls.length; i++) {
-        final hull = hulls[i];
-        final ring = packedRings[i];
-        boundariesView.setAll(offset, ring);
-        offset += ring.length;
-        pointCountsView[i] = ring.length ~/ 2;
-        ringsView[i] = hull.rings;
-        brushesMView[i] = hull.brushM;
-        alignsView[i] = hull.align.wire;
-        spreadsView[i] = hull.spread;
-        fitsView[i] = hull.fit.wire;
-        stylesView[i] = hull.style;
-      }
-      return _mapSetHulls(
-        enginePtr,
-        boundariesBuf,
-        totalPoints * 2,
-        pointCountsBuf,
-        ringsBuf,
-        brushesMBuf,
-        alignsBuf,
-        spreadsBuf,
-        fitsBuf,
-        stylesBuf,
-        hulls.length,
-      );
-    } finally {
-      malloc.free(boundariesBuf);
-      malloc.free(pointCountsBuf);
-      malloc.free(ringsBuf);
-      malloc.free(brushesMBuf);
-      malloc.free(alignsBuf);
-      malloc.free(spreadsBuf);
-      malloc.free(fitsBuf);
-      malloc.free(stylesBuf);
-    }
-  }
-
-  @override
-  int mapSetHullStyles(int engine, List<HullStyle> styles) {
-    final enginePtr = Pointer<Void>.fromAddress(engine);
-    if (styles.isEmpty) {
-      return _mapSetHullStyles(enginePtr, nullptr, 0);
-    }
-
-    const entryBytes = 12;
-    final buf = malloc<Uint8>(styles.length * entryBytes);
-    try {
-      final view = buf.asTypedList(styles.length * entryBytes);
-      for (var i = 0; i < styles.length; i++) {
-        final style = styles[i];
-        final base = i * entryBytes;
-        final edge = style.edge;
-        final interior = style.interior;
-        view[base] = (edge.r * 255.0).round();
-        view[base + 1] = (edge.g * 255.0).round();
-        view[base + 2] = (edge.b * 255.0).round();
-        view[base + 3] = (edge.a * 255.0).round();
-        view[base + 4] = (interior.r * 255.0).round();
-        view[base + 5] = (interior.g * 255.0).round();
-        view[base + 6] = (interior.b * 255.0).round();
-        view[base + 7] = (interior.a * 255.0).round();
-        view[base + 8] = style.curve.wire;
-        view[base + 9] = style.span == 1.0
-            ? 0
-            : (style.span * 255.0).round().clamp(1, 255);
-        view[base + 10] = style.hueDirection.wire;
-        view[base + 11] = 0;
-      }
-      return _mapSetHullStyles(enginePtr, buf, styles.length);
-    } finally {
-      malloc.free(buf);
     }
   }
 

@@ -1,7 +1,7 @@
 mod app;
-mod hull_demo;
 mod palette;
 mod patina_demo;
+mod shape_demo;
 
 use app::App;
 use winit::event_loop::EventLoop;

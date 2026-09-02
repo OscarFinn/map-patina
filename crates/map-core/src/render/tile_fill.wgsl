@@ -1,3 +1,6 @@
+// Tile fill fragment: the patina strength field colours the tile's own paint
+// class through the LUT.
+
 // Per-tile placement transform: camera matrix x tile-origin translation, f64
 // computed CPU-side and cast to f32, set fresh via immediate data before each
 // tile's draw call (see `render::mod`'s doc on why immediates, not a bind group).
@@ -9,17 +12,10 @@ var<immediate> transform: mat4x4f;
 var lut: texture_2d<f32>;
 
 // Patina strength field, written by the strength pass earlier this frame.
-// R = patina strength; G = hull edge distance; B = hull ring count; A =
-// hull style-table index. `textureLoad` needs no sampler.
+// R = patina strength, the only channel written. `textureLoad` needs no
+// sampler.
 @group(1) @binding(0)
 var strength_tex: texture_2d<f32>;
-
-// Hull style ramp: `Hull::style` indexed row (y), edge-distance step (x,
-// t = x/255). RGB is the ramp colour (Srgb texture, so `textureLoad` already
-// returns linear); A is ramp alpha. Baked CPU-side (`hull_ramp::bake_ramp`,
-// OKLCH-interpolated, curve-shaped t); an unset style row bakes all-zero.
-@group(2) @binding(0)
-var hull_styles: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4f,
@@ -38,18 +34,6 @@ fn vs_main(@location(0) pos: vec2f, @location(1) paint: u32) -> VsOut {
 fn fs_main(in: VsOut) -> @location(0) vec4f {
     let texel = textureLoad(strength_tex, vec2<i32>(in.pos.xy), 0);
     let col = i32(round(texel.r * 255.0));
-    var color = textureLoad(lut, vec2<i32>(col, i32(in.paint)), 0).rgb;
-
-    let d = texel.g; // 0 at hull edge -> 1 at strip depth.
-    if d > 0.0 {
-        let style = i32(round(texel.a * 255.0));
-        let edge = textureLoad(hull_styles, vec2<i32>(0, style), 0);
-        let grad = textureLoad(hull_styles, vec2<i32>(i32(round(d * 255.0)), style), 0);
-        let sample = HullSample(d, texel.b * 255.0 / 32.0, edge.rgb, edge.a, grad.rgb, grad.a);
-        color = effect_gradient(color, sample);
-        color = effect_rings(color, sample);
-        color = effect_border(color, sample);
-    }
-
+    let color = textureLoad(lut, vec2<i32>(col, i32(in.paint)), 0).rgb;
     return vec4f(color, 1.0);
 }

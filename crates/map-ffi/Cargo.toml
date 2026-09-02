@@ -11,8 +11,8 @@ map-core.workspace = true
 log.workspace = true
 glam.workspace = true
 
-# Host-only: awaits `Engine::new_offscreen` in hull FFI tests that exercise
-# `map_set_hulls` end to end. Android/iOS pull their own copy in
+# Host-only: awaits `Engine::new_offscreen` in FFI tests that exercise an
+# entry point end to end. Android/iOS pull their own copy in
 # unconditionally (see below) for the real init path.
 [dev-dependencies]
 pollster.workspace = true

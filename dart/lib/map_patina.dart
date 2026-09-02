@@ -4,7 +4,6 @@ library;
 export 'src/attribution.dart';
 export 'src/bindings.dart';
 export 'src/fit.dart';
-export 'src/hulls.dart';
 export 'src/location.dart';
 export 'src/location_puck.dart';
 export 'src/map_view.dart';

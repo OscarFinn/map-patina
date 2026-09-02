@@ -16,9 +16,7 @@ use wgpu::{
 use crate::camera::Camera;
 
 /// Offscreen texture format the strength pass renders into and the tile
-/// shaders sample. Four channels: R = patina strength (this pipeline);
-/// G/B/A = hull edge-distance gradient, ring count, and style index
-/// (`hulls`'s pipeline, same target, disjoint write mask).
+/// shaders sample. Only R carries content: the patina strength.
 pub(super) const STRENGTH_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 
 /// One strength-field cell: a boundary ring (normalized-mercator world
@@ -195,8 +193,7 @@ pub(super) fn create_strength_target(
 }
 
 /// Builds the strength pass's render pipeline: writes strength into R only
-/// (write mask) — G/B/A belong to `hulls`'s pipeline on the same
-/// target. No depth/stencil; replace blend, each cell's texel is this
+/// (write mask). No depth/stencil; replace blend, each cell's texel is this
 /// frame's only write. Immediate block matches the tile pipelines'
 /// (`super::TILE_TRANSFORM_IMMEDIATE_BYTES`).
 pub(super) fn build_pipeline(device: &Device) -> RenderPipeline {
@@ -256,8 +253,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strength_format_is_four_channel() {
-        // R = patina strength (cells); G/B/A = the hull system (hulls).
+    fn strength_format_is_pinned() {
+        // R carries the cells' strength; G/B/A are never written.
         assert_eq!(STRENGTH_FORMAT, TextureFormat::Rgba8Unorm);
     }
 

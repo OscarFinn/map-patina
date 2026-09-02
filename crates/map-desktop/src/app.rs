@@ -17,11 +17,11 @@ use winit::window::{Window, WindowId};
 use map_core::camera::{Camera, Pose, Viewport, world_units_per_metre, world_y_to_lat};
 use map_core::inertia::Inertia;
 use map_core::patina::Theme;
-use map_core::render::{Engine, Hull, HullAlign, HullFit};
+use map_core::render::{Engine, HullAlign, HullFit, Shape};
 use map_core::tiles::{DiskTileSource, HttpTileSource};
 
-/// Base window title — `hull_demo::cycle`'s mode suffix appends after this
-/// while a hull demo is on.
+/// Base window title — `shape_demo::cycle`'s mode suffix appends after this
+/// while a shape demo is on.
 const WINDOW_TITLE_BASE: &str = "Patina Map";
 
 /// Initial window size, logical px: portrait phone aspect ratio.
@@ -137,17 +137,15 @@ pub struct App {
     // `patina_demo`).
     patina_mode: crate::patina_demo::Mode,
     // `H` keybind cycle state: off -> regular -> gallery -> fits -> off
-    // (see `hull_demo`).
-    hull_mode: crate::hull_demo::Mode,
-    // `H`'s last title suffix, remembered so the `O` keybind can rebuild the
-    // full title without erasing it (and vice versa).
-    hull_suffix: String,
-    // `O` keybind state: dev hull debug-outline overlay, off by default.
-    hull_debug_outlines: bool,
-    // The current scene's hulls as `hull_demo` built them, before any dial
-    // override — what `hull_dials` are re-applied over.
-    scene_hulls: Vec<Hull>,
-    hull_dials: HullDials,
+    // (see `shape_demo`).
+    shape_mode: crate::shape_demo::Mode,
+    // `H`'s last title suffix, remembered so another key can rebuild the
+    // full title without erasing it.
+    shape_suffix: String,
+    // The current scene's shapes as `shape_demo` built them, before any dial
+    // override — what `shape_dials` are re-applied over.
+    scene_shapes: Vec<Shape>,
+    shape_dials: ShapeDials,
     // `-`/`=` keybind state: the shape bake's fixed texel count, seeded from
     // the engine's own default in `resumed`.
     bake_texels_across: u32,
@@ -172,20 +170,20 @@ fn align_cycled(align: HullAlign, forward: bool) -> HullAlign {
     }
 }
 
-/// Harness-side overrides on the current scene's hull dials, applied to every
-/// hull so a setting can be tuned by eye without a rebuild. `brush_m` is the
-/// brush radius, `align` which side of the ring the line runs, `spread`
-/// multiplies the brush. `None` keeps `hull_demo`'s value; the fit has no
-/// such state, so it's always written.
+/// Harness-side overrides on the current scene's shape dials, applied to
+/// every shape so a setting can be tuned by eye without a rebuild. `brush_m`
+/// is the brush radius, `align` which side of the ring the line runs,
+/// `spread` multiplies the brush. `None` keeps `shape_demo`'s value; the fit
+/// has no such state, so it's always written.
 #[derive(Clone, Copy)]
-struct HullDials {
+struct ShapeDials {
     brush_m: Option<f64>,
     align: Option<HullAlign>,
     spread: Option<f64>,
     adjusting: bool,
 }
 
-impl Default for HullDials {
+impl Default for ShapeDials {
     fn default() -> Self {
         Self {
             brush_m: None,
@@ -212,7 +210,7 @@ const SPREAD_SEED: f64 = 1.0;
 const BAKE_TEXELS_ACROSS_STEP: u32 = 4;
 const BAKE_TEXELS_ACROSS_FLOOR: u32 = 4;
 
-impl HullDials {
+impl ShapeDials {
     /// The stroke fit these dials ask for.
     fn fit(&self) -> HullFit {
         if self.adjusting {
@@ -248,13 +246,6 @@ fn stepped(dial: Option<f64>, step: f64, seed: f64, min: f64) -> Option<f64> {
     })
 }
 
-/// Window title suffix for the `O` hull debug-outline toggle, appended
-/// after `hull_demo`'s own `H`-cycle suffix so neither key's press erases
-/// the other's on-screen state.
-fn outline_title_suffix(enabled: bool) -> &'static str {
-    if enabled { " — outlines" } else { "" }
-}
-
 /// Window title suffix for the `-`/`=` bake-density dial.
 fn texels_title_suffix(bake_texels_across: u32) -> String {
     format!(" — texels {bake_texels_across}")
@@ -273,51 +264,46 @@ impl App {
     fn set_title(&self) {
         if let Some(window) = &self.window {
             window.set_title(&format!(
-                "{WINDOW_TITLE_BASE}{}{}{}{}",
-                self.hull_suffix,
-                outline_title_suffix(self.hull_debug_outlines),
-                self.hull_dials.title_suffix(),
+                "{WINDOW_TITLE_BASE}{}{}{}",
+                self.shape_suffix,
+                self.shape_dials.title_suffix(),
                 texels_title_suffix(self.bake_texels_across),
             ));
         }
     }
 
     /// Re-applies the current scene with the dial overrides written on:
-    /// brush radius, alignment, plus fit and spread multiplier. Pushes down
-    /// the same paths the mode itself does, so fills, strokes and debug
-    /// lines all rebuild.
-    fn apply_hull_dials(&mut self) {
+    /// brush radius, alignment, plus fit and spread multiplier.
+    fn apply_shape_dials(&mut self) {
         let Some(camera) = &self.camera else { return };
         let world_per_m = world_units_per_metre(world_y_to_lat(camera.pose().centre.y));
-        let dials = self.hull_dials;
-        let scaled: Vec<Hull> = self
-            .scene_hulls
+        let dials = self.shape_dials;
+        let scaled: Vec<Shape> = self
+            .scene_shapes
             .iter()
-            .map(|hull| {
-                let mut hull = hull.clone();
+            .map(|shape| {
+                let mut shape = shape.clone();
                 if let Some(brush_m) = dials.brush_m {
-                    hull.brush = brush_m * world_per_m;
+                    shape.geometry.brush = brush_m * world_per_m;
                 }
                 if let Some(align) = dials.align {
-                    hull.align = align;
+                    shape.geometry.align = align;
                 }
-                hull.fit = dials.fit();
+                shape.geometry.fit = dials.fit();
                 if let Some(spread) = dials.spread {
-                    hull.spread = spread;
+                    shape.geometry.spread = spread;
                 }
-                hull
+                shape
             })
             .collect();
 
         if scaled.is_empty() {
             return;
         }
-        let camera = *camera;
-        let mode = self.hull_mode;
         let Some(engine) = &mut self.engine else {
             return;
         };
-        crate::hull_demo::apply(engine, mode, &scaled, &camera);
+        crate::shape_demo::apply(engine, &scaled);
     }
 }
 
@@ -371,7 +357,7 @@ impl ApplicationHandler for App {
         self.inertia = Some(Inertia::new());
         self.clock_origin = Some(Instant::now());
         self.window = Some(window);
-        // Shows the hull dials' starting state, before any key is pressed.
+        // Shows the shape dials' starting state, before any key is pressed.
         self.set_title();
     }
 
@@ -515,34 +501,29 @@ impl ApplicationHandler for App {
                             if let Some(camera) = &self.camera {
                                 // The scene as built, before the dials go
                                 // back on.
-                                let (suffix, hulls) =
-                                    crate::hull_demo::cycle(&mut self.hull_mode, engine, camera);
-                                self.hull_suffix = suffix;
-                                self.scene_hulls = hulls;
+                                let (suffix, shapes) =
+                                    crate::shape_demo::cycle(&mut self.shape_mode, engine, camera);
+                                self.shape_suffix = suffix;
+                                self.scene_shapes = shapes;
                             }
                             dials_changed = true;
                             true
                         }
-                        PhysicalKey::Code(KeyCode::KeyO) => {
-                            self.hull_debug_outlines = !self.hull_debug_outlines;
-                            engine.set_hull_debug_outlines(self.hull_debug_outlines);
-                            true
-                        }
                         PhysicalKey::Code(KeyCode::Comma) => {
-                            self.hull_dials.brush_m =
-                                stepped(self.hull_dials.brush_m, -BRUSH_STEP_M, BRUSH_SEED_M, 0.0);
+                            self.shape_dials.brush_m =
+                                stepped(self.shape_dials.brush_m, -BRUSH_STEP_M, BRUSH_SEED_M, 0.0);
                             dials_changed = true;
                             true
                         }
                         PhysicalKey::Code(KeyCode::Period) => {
-                            self.hull_dials.brush_m =
-                                stepped(self.hull_dials.brush_m, BRUSH_STEP_M, BRUSH_SEED_M, 0.0);
+                            self.shape_dials.brush_m =
+                                stepped(self.shape_dials.brush_m, BRUSH_STEP_M, BRUSH_SEED_M, 0.0);
                             dials_changed = true;
                             true
                         }
                         PhysicalKey::Code(KeyCode::BracketLeft) => {
-                            self.hull_dials.align = Some(
-                                self.hull_dials
+                            self.shape_dials.align = Some(
+                                self.shape_dials
                                     .align
                                     .map_or(ALIGN_SEED, |a| align_cycled(a, false)),
                             );
@@ -550,8 +531,8 @@ impl ApplicationHandler for App {
                             true
                         }
                         PhysicalKey::Code(KeyCode::BracketRight) => {
-                            self.hull_dials.align = Some(
-                                self.hull_dials
+                            self.shape_dials.align = Some(
+                                self.shape_dials
                                     .align
                                     .map_or(ALIGN_SEED, |a| align_cycled(a, true)),
                             );
@@ -559,19 +540,19 @@ impl ApplicationHandler for App {
                             true
                         }
                         PhysicalKey::Code(KeyCode::Semicolon) => {
-                            self.hull_dials.spread =
-                                stepped(self.hull_dials.spread, -SPREAD_STEP, SPREAD_SEED, 0.0);
+                            self.shape_dials.spread =
+                                stepped(self.shape_dials.spread, -SPREAD_STEP, SPREAD_SEED, 0.0);
                             dials_changed = true;
                             true
                         }
                         PhysicalKey::Code(KeyCode::Quote) => {
-                            self.hull_dials.spread =
-                                stepped(self.hull_dials.spread, SPREAD_STEP, SPREAD_SEED, 0.0);
+                            self.shape_dials.spread =
+                                stepped(self.shape_dials.spread, SPREAD_STEP, SPREAD_SEED, 0.0);
                             dials_changed = true;
                             true
                         }
                         PhysicalKey::Code(KeyCode::KeyF) => {
-                            self.hull_dials.adjusting = !self.hull_dials.adjusting;
+                            self.shape_dials.adjusting = !self.shape_dials.adjusting;
                             dials_changed = true;
                             true
                         }
@@ -579,20 +560,20 @@ impl ApplicationHandler for App {
                         // is the bare ring, and inside alignment at the plain
                         // spread puts the ink's outer edge on it, either fit.
                         PhysicalKey::Code(KeyCode::Digit1) => {
-                            self.hull_dials.brush_m = Some(0.0);
+                            self.shape_dials.brush_m = Some(0.0);
                             dials_changed = true;
                             true
                         }
                         PhysicalKey::Code(KeyCode::Digit2 | KeyCode::Digit3) => {
-                            self.hull_dials.align = Some(HullAlign::Inside);
-                            self.hull_dials.spread = Some(SPREAD_SEED);
-                            self.hull_dials.adjusting =
+                            self.shape_dials.align = Some(HullAlign::Inside);
+                            self.shape_dials.spread = Some(SPREAD_SEED);
+                            self.shape_dials.adjusting =
                                 event.physical_key == PhysicalKey::Code(KeyCode::Digit3);
                             dials_changed = true;
                             true
                         }
                         PhysicalKey::Code(KeyCode::Digit0) => {
-                            self.hull_dials = HullDials::default();
+                            self.shape_dials = ShapeDials::default();
                             dials_changed = true;
                             true
                         }
@@ -602,19 +583,19 @@ impl ApplicationHandler for App {
                                 .saturating_sub(BAKE_TEXELS_ACROSS_STEP)
                                 .max(BAKE_TEXELS_ACROSS_FLOOR);
                             let stats = engine.set_bake_texels_across(self.bake_texels_across);
-                            crate::hull_demo::log_push(&stats);
+                            crate::shape_demo::log_push(&stats);
                             true
                         }
                         PhysicalKey::Code(KeyCode::Equal) => {
                             self.bake_texels_across += BAKE_TEXELS_ACROSS_STEP;
                             let stats = engine.set_bake_texels_across(self.bake_texels_across);
-                            crate::hull_demo::log_push(&stats);
+                            crate::shape_demo::log_push(&stats);
                             true
                         }
                         _ => false,
                     };
                     if dials_changed {
-                        self.apply_hull_dials();
+                        self.apply_shape_dials();
                     }
                     if needs_redraw {
                         self.set_title();
