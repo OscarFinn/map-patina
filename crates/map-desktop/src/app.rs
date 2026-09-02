@@ -269,9 +269,10 @@ impl App {
         }
     }
 
-    /// Re-applies the current scene's hulls with the dial overrides written
-    /// on: brush radius, alignment, plus fit and spread multiplier. Pushes
-    /// through `set_hulls` so the new fill and debug lines rebuild too.
+    /// Re-applies the current scene with the dial overrides written on:
+    /// brush radius, alignment, plus fit and spread multiplier. Pushes down
+    /// the same paths the mode itself does, so fills, strokes and debug
+    /// lines all rebuild.
     fn apply_hull_dials(&mut self) {
         let Some(camera) = &self.camera else { return };
         let world_per_m = world_units_per_metre(world_y_to_lat(camera.pose().centre.y));
@@ -295,12 +296,15 @@ impl App {
             })
             .collect();
 
+        if scaled.is_empty() {
+            return;
+        }
+        let camera = *camera;
+        let mode = self.hull_mode;
         let Some(engine) = &mut self.engine else {
             return;
         };
-        if !scaled.is_empty() {
-            engine.set_hulls(&scaled);
-        }
+        crate::hull_demo::apply(engine, mode, &scaled, &camera);
     }
 }
 
@@ -495,11 +499,13 @@ impl ApplicationHandler for App {
                         }
                         PhysicalKey::Code(KeyCode::KeyH) => {
                             if let Some(camera) = &self.camera {
-                                self.hull_suffix =
+                                // The scene as built, before the dials go
+                                // back on.
+                                let (suffix, hulls) =
                                     crate::hull_demo::cycle(&mut self.hull_mode, engine, camera);
+                                self.hull_suffix = suffix;
+                                self.scene_hulls = hulls;
                             }
-                            // The scene as built, before the dials go back on.
-                            self.scene_hulls = engine.hulls().to_vec();
                             dials_changed = true;
                             true
                         }

@@ -5,6 +5,7 @@
 //! a bake is never redone for one.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use glam::DVec2;
 
@@ -109,9 +110,18 @@ fn translate(cached: &mut CachedShape, delta: DVec2) {
     cached.grid.origin += delta;
 }
 
+/// What the last `reconcile` spent building: how many shapes arrived, the
+/// trace/outline/bake time they cost together, and the worst single one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ShapeBuildStats {
+    pub arrivals: usize,
+    pub total: Duration,
+    pub max: Duration,
+}
+
 /// How much bake the retained set is holding.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct ShapeCacheStats {
+pub struct ShapeCacheStats {
     pub shapes: usize,
     pub grid_texels: u64,
 }
@@ -124,6 +134,7 @@ pub(super) struct ShapeCache {
     cache: HashMap<ShapeKey, CachedShape>,
     pending: Vec<ShapeKey>,
     unplaced: usize,
+    build: ShapeBuildStats,
     #[cfg(test)]
     next_build_id: u64,
 }
@@ -135,9 +146,15 @@ impl ShapeCache {
             cache: HashMap::new(),
             pending: Vec::new(),
             unplaced: 0,
+            build: ShapeBuildStats::default(),
             #[cfg(test)]
             next_build_id: 0,
         }
+    }
+
+    /// What the last `reconcile` spent tracing, outlining and baking.
+    pub fn build(&self) -> ShapeBuildStats {
+        self.build
     }
 
     /// The reference every retained entry's geometry sits relative to —
@@ -174,6 +191,7 @@ impl ShapeCache {
     /// frees every region; the reference stays warm.
     pub fn reconcile(&mut self, shapes: &[Hull], allocator: &mut AtlasAllocator) -> Vec<ShapeKey> {
         self.unplaced = 0;
+        self.build = ShapeBuildStats::default();
         if shapes.is_empty() {
             for (_, cached) in self.cache.drain() {
                 cached.regions().for_each(|region| allocator.free(region));
@@ -255,6 +273,7 @@ impl ShapeCache {
             if self.cache.contains_key(key) {
                 continue;
             }
+            let started = Instant::now();
             let local = Hull {
                 ring: shape
                     .ring
@@ -264,8 +283,12 @@ impl ShapeCache {
                 ..shape.clone()
             };
             let (pieces, outline) = resolve(&local);
-            let (Some((bbox_min, bbox_max)), Some(grid)) = (bbox(&pieces), bake(&pieces, &outline))
-            else {
+            let built = (bbox(&pieces), bake(&pieces, &outline));
+            let elapsed = started.elapsed();
+            self.build.arrivals += 1;
+            self.build.total += elapsed;
+            self.build.max = self.build.max.max(elapsed);
+            let (Some((bbox_min, bbox_max)), Some(grid)) = built else {
                 continue;
             };
             let Some(region) = allocator.allocate(grid.width, grid.height) else {

@@ -1,11 +1,15 @@
-//! Harness-only synthetic hulls: fixed shapes around the camera centre,
-//! cycled by the `H` keybind (`app.rs`) straight through `Engine::set_hulls`
-//! — no FFI involved. Installs a demo style table alongside them.
+//! Harness-only synthetic shapes: fixed geometry around the camera centre,
+//! cycled by the `H` keybind (`app.rs`) straight through `Engine::set_shapes`,
+//! no FFI involved. One mode also pushes the scene to the old hull path,
+//! shifted west, so the two can be read side by side.
 
 use glam::DVec2;
 
 use map_core::camera::{Camera, world_units_per_metre, world_y_to_lat};
-use map_core::render::{Engine, Hull, HullAlign, HullFit, HullStyleEntry};
+use map_core::render::{
+    Engine, Fill, Hull, HullAlign, HullCurve, HullFit, HullHueDirection, HullStyleEntry, Length,
+    Shape, ShapeGeometry, ShapePushStats, Stroke, StrokeAlign, StyleStack,
+};
 
 /// Regular-hull mode's ring radius, ground metres (~600m across).
 const REGULAR_RADIUS_M: f64 = 300.0;
@@ -151,7 +155,21 @@ fn demo_styles() -> Vec<HullStyleEntry> {
     styles
 }
 
-/// `H` keybind cycle state: off -> regular -> gallery -> fits -> off.
+/// Rim stroke width in every demo stack, logical px.
+const RIM_STROKE_PX: f32 = 2.0;
+/// Ring stroke width, logical px.
+const RING_STROKE_PX: f32 = 1.5;
+/// Ring stroke alpha, so a ring reads over the gradient without hiding it.
+const RING_STROKE_ALPHA: u8 = 180;
+/// Ring strokes a demo stack may carry: entry `i` gets `i % (this + 1)`, so
+/// the gallery shows none, one and two side by side.
+const DEMO_RING_STROKES: usize = 2;
+/// How far apart the side-by-side mode pushes the two paths, ground metres —
+/// old to the west, new to the east.
+const SIDE_BY_SIDE_OFFSET_M: f64 = 400.0;
+
+/// `H` keybind cycle state: off -> regular -> gallery -> fits -> side by
+/// side -> off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Mode {
     #[default]
@@ -159,6 +177,7 @@ pub enum Mode {
     Regular,
     Gallery,
     Fits,
+    SideBySide,
 }
 
 impl Mode {
@@ -167,9 +186,155 @@ impl Mode {
             Mode::Off => Mode::Regular,
             Mode::Regular => Mode::Gallery,
             Mode::Gallery => Mode::Fits,
-            Mode::Fits => Mode::Off,
+            Mode::Fits => Mode::SideBySide,
+            Mode::SideBySide => Mode::Off,
         }
     }
+}
+
+/// The demo style stacks, one per hull style index: entries 0-7 share the
+/// gradient the old ramp table uses, differing by curve, span, hue direction
+/// and how many ring strokes sit inside the rim; entry 8 is the ghost.
+fn demo_stacks() -> Vec<StyleStack> {
+    let edge_rgb = parse_hex_rgb(GRADIENT_EDGE_HEX);
+    let interior_rgb = parse_hex_rgb(GRADIENT_INTERIOR_HEX);
+    let edge = [edge_rgb[0], edge_rgb[1], edge_rgb[2], 255];
+    let interior = [
+        interior_rgb[0],
+        interior_rgb[1],
+        interior_rgb[2],
+        INTERIOR_ALPHA,
+    ];
+
+    let mut stacks: Vec<StyleStack> = (0..RAMP_ENTRIES)
+        .map(|i| {
+            let rings = i % (DEMO_RING_STROKES + 1);
+            let mut strokes = vec![Stroke {
+                offset: 0.0,
+                width: Length::Px(RIM_STROKE_PX),
+                rgba: edge,
+                align: StrokeAlign::Inside,
+            }];
+            for ring in 1..=rings {
+                strokes.push(Stroke {
+                    offset: ring as f32 / (rings + 1) as f32,
+                    width: Length::Px(RING_STROKE_PX),
+                    rgba: [
+                        interior_rgb[0],
+                        interior_rgb[1],
+                        interior_rgb[2],
+                        RING_STROKE_ALPHA,
+                    ],
+                    align: StrokeAlign::Centre,
+                });
+            }
+            StyleStack {
+                fills: vec![Fill::Gradient {
+                    edge,
+                    interior,
+                    curve: if i == POW_CURVE_ENTRY {
+                        HullCurve::Pow
+                    } else {
+                        HullCurve::Linear
+                    },
+                    span: if i == SPAN_ENTRY { SPAN_ENTRY_SPAN } else { 0 },
+                    hue: if i == HUE_DIRECTION_ENTRY {
+                        HullHueDirection::Clockwise
+                    } else {
+                        HullHueDirection::Shortest
+                    },
+                }],
+                strokes,
+            }
+        })
+        .collect();
+
+    let ghost_rgb = parse_hex_rgb(GHOST_EDGE_RGB);
+    stacks.push(StyleStack {
+        fills: vec![Fill::Gradient {
+            edge: [ghost_rgb[0], ghost_rgb[1], ghost_rgb[2], GHOST_EDGE_ALPHA],
+            interior: [ghost_rgb[0], ghost_rgb[1], ghost_rgb[2], 0],
+            curve: HullCurve::Linear,
+            span: 0,
+            hue: HullHueDirection::Shortest,
+        }],
+        strokes: Vec::new(),
+    });
+    stacks
+}
+
+/// One demo hull as a shape: the same geometry dials, its style index
+/// pointing at `demo_stacks`, drawn at full opacity.
+fn shape_of(hull: &Hull) -> Shape {
+    Shape {
+        geometry: ShapeGeometry {
+            ring: hull.ring.clone(),
+            brush: hull.brush,
+            align: hull.align,
+            fit: hull.fit,
+            spread: hull.spread,
+        },
+        style: hull.style as u32,
+        opacity: 1.0,
+    }
+}
+
+/// Every ring point moved `east_m` metres east.
+fn shifted(hulls: &[Hull], east_m: f64, world_per_m: f64) -> Vec<Hull> {
+    let dx = east_m * world_per_m;
+    hulls
+        .iter()
+        .map(|hull| Hull {
+            ring: hull.ring.iter().map(|&[x, y]| [x + dx, y]).collect(),
+            ..hull.clone()
+        })
+        .collect()
+}
+
+/// Pushes `hulls` down whichever paths `mode` asks for: the shape path alone
+/// everywhere but `SideBySide`, which puts the old hull path west of it.
+/// Logs what the push cost — once here, never per frame.
+pub fn apply(engine: &mut Engine, mode: Mode, hulls: &[Hull], camera: &Camera) {
+    let world_per_m = world_units_per_metre(world_y_to_lat(camera.pose().centre.y));
+    let (old, new) = match mode {
+        Mode::Off => (Vec::new(), Vec::new()),
+        Mode::SideBySide => (
+            shifted(hulls, -SIDE_BY_SIDE_OFFSET_M, world_per_m),
+            shifted(hulls, SIDE_BY_SIDE_OFFSET_M, world_per_m),
+        ),
+        _ => (Vec::new(), hulls.to_vec()),
+    };
+
+    engine.set_hulls(&old);
+    let shapes: Vec<Shape> = new.iter().map(shape_of).collect();
+    log_push(&engine.set_shapes(&shapes, &demo_stacks()));
+}
+
+/// One line per push: what was built, what it is holding, what it draws.
+fn log_push(stats: &ShapePushStats) {
+    log::info!(
+        "shape push: {} shapes ({} arrivals in {:?}, worst {:?}), {} instances, \
+         {} unplaced, {} unstyled | atlas {} regions {}/{} texels, {} bytes up, \
+         {} arcs {} child blocks | rows {} baked in {:?}, {} live, {} strokes ({} dropped)",
+        stats.shapes,
+        stats.arrivals,
+        stats.build_total,
+        stats.build_max,
+        stats.instances,
+        stats.unplaced,
+        stats.unstyled,
+        stats.atlas.regions,
+        stats.atlas.slot_texels,
+        stats.atlas.capacity_texels,
+        stats.upload_bytes,
+        stats.arcs,
+        stats.child_blocks,
+        stats.rows_baked,
+        stats.row_bake,
+        stats.rows_in_use,
+        stats.strokes,
+        stats.strokes_dropped,
+    );
 }
 
 /// One hull from its ring/rings/style plus the brush/align dials — this
@@ -187,11 +352,12 @@ fn dial_hull(ring: Vec<[f64; 2]>, rings: f32, style: u8, brush: f64, align: Hull
     }
 }
 
-/// Advances `mode` and applies the corresponding hull set to `engine` — off
+/// Advances `mode` and applies the corresponding scene to `engine` — off
 /// clears, every other mode rebuilds fresh centred on `camera`'s current
 /// pose (so panning first recentres it). Returns the window-title suffix
-/// `app.rs` appends after `Patina Map`, empty for `Off`.
-pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) -> String {
+/// `app.rs` appends after `Patina Map` (empty for `Off`) and the scene as
+/// built, which the dial keys re-apply their overrides over.
+pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) -> (String, Vec<Hull>) {
     let previous = *mode;
     *mode = mode.next();
     if previous == Mode::Off && *mode != Mode::Off {
@@ -204,7 +370,7 @@ pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) -> String {
     let hulls = match *mode {
         Mode::Off => Vec::new(),
         // Bare ring: no brush. Align is moot at brush 0 (inside/centre agree).
-        Mode::Regular => vec![dial_hull(
+        Mode::Regular | Mode::SideBySide => vec![dial_hull(
             regular_ring(
                 centre,
                 world_per_m,
@@ -221,11 +387,12 @@ pub fn cycle(mode: &mut Mode, engine: &mut Engine, camera: &Camera) -> String {
         Mode::Fits => fits_hulls(centre, world_per_m),
     };
 
-    engine.set_hulls(&hulls);
-    match *mode {
+    apply(engine, *mode, &hulls, camera);
+    let suffix = match *mode {
         Mode::Off => String::new(),
         _ => format!(" — H:{mode:?}"),
-    }
+    };
+    (suffix, hulls)
 }
 
 /// One rounded-ish convex ring: `points` around a circle of `radius_m`,
@@ -435,11 +602,72 @@ mod tests {
     }
 
     #[test]
-    fn mode_cycles_off_regular_gallery_fits_off() {
+    fn mode_cycles_off_regular_gallery_fits_side_by_side_off() {
         assert_eq!(Mode::Off.next(), Mode::Regular);
         assert_eq!(Mode::Regular.next(), Mode::Gallery);
         assert_eq!(Mode::Gallery.next(), Mode::Fits);
-        assert_eq!(Mode::Fits.next(), Mode::Off);
+        assert_eq!(Mode::Fits.next(), Mode::SideBySide);
+        assert_eq!(Mode::SideBySide.next(), Mode::Off);
+    }
+
+    #[test]
+    fn every_demo_hull_style_has_a_stack_and_a_rim_stroke() {
+        let stacks = demo_stacks();
+        assert_eq!(stacks.len(), RAMP_ENTRIES + 1, "the ghost rides along");
+        for (i, stack) in stacks.iter().enumerate().take(RAMP_ENTRIES) {
+            assert_eq!(stack.fills.len(), 1, "one gradient per entry");
+            assert_eq!(
+                stack.strokes.len(),
+                1 + i % (DEMO_RING_STROKES + 1),
+                "a rim stroke plus this entry's rings"
+            );
+            assert_eq!(stack.strokes[0].offset, 0.0, "the rim stroke sits on it");
+            for ring in &stack.strokes[1..] {
+                assert!(ring.offset > 0.0 && ring.offset < 1.0, "rings sit inside");
+            }
+        }
+
+        let camera = test_camera();
+        let centre = camera.pose().centre;
+        let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
+        for hull in gallery_hulls(centre, world_per_m) {
+            assert!(
+                (hull.style as usize) < stacks.len(),
+                "gallery style {} has no stack",
+                hull.style
+            );
+        }
+    }
+
+    #[test]
+    fn side_by_side_moves_the_two_paths_apart_without_reshaping_either() {
+        let camera = test_camera();
+        let centre = camera.pose().centre;
+        let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
+        let hulls = vec![dial_hull(
+            regular_ring(
+                centre,
+                world_per_m,
+                DVec2::ZERO,
+                REGULAR_RADIUS_M,
+                REGULAR_POINTS,
+            ),
+            REGULAR_RINGS,
+            style_for_rings(REGULAR_RINGS),
+            0.0,
+            HullAlign::Inside,
+        )];
+
+        let west = shifted(&hulls, -SIDE_BY_SIDE_OFFSET_M, world_per_m);
+        let east = shifted(&hulls, SIDE_BY_SIDE_OFFSET_M, world_per_m);
+        let gap = 2.0 * SIDE_BY_SIDE_OFFSET_M * world_per_m;
+        for ((old, new), source) in west.iter().zip(&east).zip(&hulls) {
+            for ((a, b), c) in old.ring.iter().zip(&new.ring).zip(&source.ring) {
+                assert!((b[0] - a[0] - gap).abs() < 1e-15, "the shift is even");
+                assert_eq!((a[1], b[1]), (c[1], c[1]), "nothing moves north");
+            }
+            assert_eq!(old.brush, source.brush, "the dials ride along untouched");
+        }
     }
 
     #[test]

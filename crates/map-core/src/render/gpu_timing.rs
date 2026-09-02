@@ -22,7 +22,7 @@ use wgpu::{Buffer, BufferUsages, CommandEncoder, Device, QuerySet, Queue};
 const RING: usize = 4;
 
 /// Query slots each frame reserves in the shared query set.
-const QUERIES_PER_FRAME: u32 = 5;
+const QUERIES_PER_FRAME: u32 = 7;
 
 /// Bytes one frame's queries resolve to (`wgpu::QUERY_SIZE` per query).
 const BYTES_PER_FRAME: u64 = QUERIES_PER_FRAME as u64 * wgpu::QUERY_SIZE as u64;
@@ -32,11 +32,13 @@ const Q_STRENGTH_HULL_BEGIN: u32 = 0;
 const Q_STRENGTH_HULL_END: u32 = 1;
 const Q_BASEMAP_BEGIN: u32 = 2;
 const Q_BASEMAP_END: u32 = 3;
+const Q_SHAPE_BEGIN: u32 = 4;
+const Q_SHAPE_END: u32 = 5;
 /// Split point between the strength draw and the hull draw of their shared
 /// pass — written only where inside-pass timestamps are supported. Last in
 /// the block so the resolved range stays contiguous from the base with or
 /// without it.
-const Q_STRENGTH_HULL_MID: u32 = 4;
+const Q_STRENGTH_HULL_MID: u32 = 6;
 
 // `map_async` outcome, published by the callback and read by `collect`.
 const MAP_WAITING: u8 = 0;
@@ -106,6 +108,10 @@ pub struct GpuPassTimings {
     pub strength_hull_us: u64,
     /// The basemap ("Tile Pass"), begin to end.
     pub basemap_us: u64,
+    /// The shape pass, begin to end. `None` on a frame where it drew
+    /// nothing: an empty pass writes no end timestamp on some GPUs, and a
+    /// zero there would read as a real, very fast pass.
+    pub shape_us: Option<u64>,
     /// Outermost begin to outermost end: the whole span the frame's passes
     /// occupy on the GPU. Not the sum of the two above and not necessarily
     /// larger than either — a tile-based GPU overlaps consecutive passes, so
@@ -142,6 +148,14 @@ impl FrameQueries {
 
     pub(super) fn basemap_end(&self) -> u32 {
         self.base + Q_BASEMAP_END
+    }
+
+    pub(super) fn shape_begin(&self) -> u32 {
+        self.base + Q_SHAPE_BEGIN
+    }
+
+    pub(super) fn shape_end(&self) -> u32 {
+        self.base + Q_SHAPE_END
     }
 
     /// Index for the strength/hull split timestamp, `None` where the
@@ -436,6 +450,8 @@ fn timings_from_ticks(
     let strength_hull_end = ticks[Q_STRENGTH_HULL_END as usize];
     let basemap_begin = ticks[Q_BASEMAP_BEGIN as usize];
     let basemap_end = ticks[Q_BASEMAP_END as usize];
+    let shape_begin = ticks[Q_SHAPE_BEGIN as usize];
+    let shape_end = ticks[Q_SHAPE_END as usize];
     let mid = ticks[Q_STRENGTH_HULL_MID as usize];
 
     // Only each pass's own pair has to run forwards. The two passes do NOT:
@@ -454,14 +470,22 @@ fn timings_from_ticks(
         return None;
     }
 
+    // The shape pass stands on its own: a frame with no shapes, no location
+    // and no debug outlines draws nothing there, which is not a reason to
+    // drop the two passes that did run.
+    let shape_ran = shape_begin != 0 && shape_end >= shape_begin;
+    let last_end = if shape_ran {
+        strength_hull_end.max(basemap_end).max(shape_end)
+    } else {
+        strength_hull_end.max(basemap_end)
+    };
+
     Some(GpuPassTimings {
         frame_lag,
         strength_hull_us: ticks_to_us(strength_hull_end - begin, period_ns),
         basemap_us: ticks_to_us(basemap_end - basemap_begin, period_ns),
-        frame_total_us: ticks_to_us(
-            strength_hull_end.max(basemap_end) - begin.min(basemap_begin),
-            period_ns,
-        ),
+        shape_us: shape_ran.then(|| ticks_to_us(shape_end - shape_begin, period_ns)),
+        frame_total_us: ticks_to_us(last_end - begin.min(basemap_begin), period_ns),
         strength_us: inside_passes.then(|| ticks_to_us(mid - begin, period_ns)),
         hull_us: inside_passes.then(|| ticks_to_us(strength_hull_end - mid, period_ns)),
     })
@@ -556,6 +580,8 @@ mod tests {
             queries.strength_hull_end(),
             queries.basemap_begin(),
             queries.basemap_end(),
+            queries.shape_begin(),
+            queries.shape_end(),
             queries.strength_hull_mid().expect("mid is on"),
         ];
         for index in indices {
@@ -575,9 +601,51 @@ mod tests {
         };
         assert_eq!(queries.strength_hull_mid(), None);
         assert!(
-            queries.basemap_end() < QUERIES_PER_FRAME - 1,
-            "the four boundary queries still fit below the split slot, so a \
+            queries.shape_end() < QUERIES_PER_FRAME - 1,
+            "every pass-boundary query still sits below the split slot, so a \
              shortened resolve range covers every written query"
+        );
+    }
+
+    /// The block's shape is what the resolve range and every stored reading
+    /// depend on: three passes bracketed, plus the optional split, last.
+    #[test]
+    fn the_frames_query_block_holds_three_passes_and_the_split() {
+        assert_eq!(QUERIES_PER_FRAME, 7);
+        let queries = FrameQueries { base: 0, mid: true };
+        assert_eq!(
+            [
+                queries.strength_hull_begin(),
+                queries.strength_hull_end(),
+                queries.basemap_begin(),
+                queries.basemap_end(),
+                queries.shape_begin(),
+                queries.shape_end(),
+                queries.strength_hull_mid().expect("mid is on"),
+            ],
+            [0, 1, 2, 3, 4, 5, 6]
+        );
+    }
+
+    #[test]
+    fn the_shape_pass_is_reported_when_it_ran_and_dropped_when_it_drew_nothing() {
+        let mut ticks = complete_ticks();
+        assert_eq!(
+            timings_from_ticks(&ticks, false, 1.0, 0)
+                .expect("the other passes still read")
+                .shape_us,
+            None,
+            "an empty shape pass leaves its own pair unwritten"
+        );
+
+        ticks[Q_SHAPE_BEGIN as usize] = 4_300;
+        ticks[Q_SHAPE_END as usize] = 5_300_000;
+        let timings = timings_from_ticks(&ticks, false, 1.0, 0).expect("a complete reading");
+        assert_eq!(timings.shape_us, Some(5_296));
+        assert_eq!(
+            timings.frame_total_us,
+            (5_300_000 - 1_000) / 1_000,
+            "the frame's span reaches the shape pass's own end"
         );
     }
 

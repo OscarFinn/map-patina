@@ -1,0 +1,343 @@
+// Shape pass, see shape_pass.rs. One instanced quad per shape: the fragment
+// rebuilds the signed distance from the baked grid, reads the fill colour
+// from the style row at that depth, then walks the live strokes. The read
+// mirrors shape_bake.rs's `candidate_distance` exactly; every constant below
+// is pinned against its Rust source.
+
+// `BakeTexel::arc` sentinels: a footpoint on a straight edge, and a pointer
+// at a 2x2 block of children instead of a boundary.
+const NO_ARC: f32 = -1.0;
+const SPLIT: f32 = -2.0;
+
+// How many times a texel may split, so the descent is bounded.
+const BAKE_SPLIT_MAX_LEVELS: u32 = 3u;
+
+// Shortest stored offset still used as a direction; anything shorter names
+// no wall and falls back to plain distance.
+const BAKE_FOOTPOINT_DIRECTION_MIN_TEXELS: f32 = 5.96e-8;
+
+// Style row texture dimensions.
+const SHAPE_ROW_TEXELS: u32 = 256u;
+const SHAPE_STYLE_ROW_CAP: u32 = 64u;
+
+// `StrokeRecord::unit` and `::align`, mirroring style_rows.rs.
+const STROKE_UNIT_M: u32 = 1u;
+const STROKE_ALIGN_INSIDE: i32 = -1;
+const STROKE_ALIGN_OUTSIDE: i32 = 1;
+
+const TAU: f32 = 6.283185307179586;
+
+// Beats any real distance in world units, and squares safely in f32.
+const FAR: f32 = 3.4e38;
+
+// Per-pass placement and the two camera scales a live stroke width needs:
+// world units per screen pixel and per ground metre at the reference.
+struct ShapeImmediate {
+    transform: mat4x4f,
+    world_per_px: f32,
+    world_per_m: f32,
+    pad: vec2f,
+}
+
+var<immediate> shape: ShapeImmediate;
+
+// One rounded corner, grid-local: centre and radius in texel units from the
+// grid origin, sweep in radians. Flat scalars match `BakeArc`'s layout.
+struct ShapeArc {
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    start: f32,
+    end: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
+}
+
+// One live stroke: centre line at a depth fraction, width in px or metres,
+// band pushed deeper or shallower, premultiplied colour. Matches
+// `style_rows::StrokeRecord`.
+struct StrokeRecord {
+    offset: f32,
+    width: f32,
+    unit: u32,
+    align: i32,
+    color: vec4f,
+}
+
+// One shape as the pass draws it, positions reference-relative. Flat scalars
+// match `ShapeInstance`'s `#[repr(C)]` layout.
+struct ShapeInstance {
+    bbox_min_x: f32,
+    bbox_min_y: f32,
+    bbox_max_x: f32,
+    bbox_max_y: f32,
+    region_x: u32,
+    region_y: u32,
+    region_w: u32,
+    region_h: u32,
+    strip_x: u32,
+    strip_y: u32,
+    arc_base: u32,
+    style_row: u32,
+    origin_x: f32,
+    origin_y: f32,
+    texel: f32,
+    depth: f32,
+    stroke_base: u32,
+    stroke_count: u32,
+    opacity: f32,
+    pad: f32,
+}
+
+@group(0) @binding(0) var bake_atlas: texture_2d<f32>;
+@group(0) @binding(1) var style_rows: texture_2d<f32>;
+@group(0) @binding(2) var style_sampler: sampler;
+@group(0) @binding(3) var<storage, read> arcs: array<ShapeArc>;
+@group(0) @binding(4) var<storage, read> strokes: array<StrokeRecord>;
+@group(0) @binding(5) var<storage, read> instances: array<ShapeInstance>;
+
+// Where child `k` of a block sits, as a fraction of the parent texel's size:
+// row-major from the top-left, the order the quadrant test picks by.
+fn child_offset(k: u32) -> vec2f {
+    return vec2f(f32(k % 2u) - 0.5, 0.5 - f32(k / 2u)) * 0.5;
+}
+
+// The signed distance band one stroke paints, as `(outermost, innermost)`
+// world-unit distances: the centre line at its depth fraction, then the width
+// laid deeper, straddling, or shallower per the alignment.
+fn stroke_band(stroke: StrokeRecord, depth: f32) -> vec2f {
+    var half_width = stroke.width * 0.5 * shape.world_per_px;
+    if stroke.unit == STROKE_UNIT_M {
+        half_width = stroke.width * 0.5 * shape.world_per_m;
+    }
+    let centre = stroke.offset * depth;
+    if stroke.align == STROKE_ALIGN_INSIDE {
+        return vec2f(centre, centre + 2.0 * half_width);
+    }
+    if stroke.align == STROKE_ALIGN_OUTSIDE {
+        return vec2f(centre - 2.0 * half_width, centre);
+    }
+    return vec2f(centre - half_width, centre + half_width);
+}
+
+// How far past the rim this shape's ink can reach: one screen pixel for the
+// rim's own fade, plus the widest outward stroke.
+fn outward_reach(instance: ShapeInstance) -> f32 {
+    var reach = shape.world_per_px;
+    for (var k: u32 = 0u; k < instance.stroke_count; k = k + 1u) {
+        let band = stroke_band(strokes[instance.stroke_base + k], instance.depth);
+        reach = max(reach, shape.world_per_px - band.x);
+    }
+    return reach;
+}
+
+struct VsOut {
+    @builtin(position) pos: vec4f,
+    @location(0) world_pos: vec2f,
+    @location(1) @interpolate(flat) instance: u32,
+}
+
+// One instance per shape: the shared unit quad over this shape's box, grown
+// by whatever its own style reaches outside the rim.
+@vertex
+fn vs_main(@location(0) unit_pos: vec2f, @builtin(instance_index) index: u32) -> VsOut {
+    let instance = instances[index];
+    let margin = vec2f(outward_reach(instance));
+    let lo = vec2f(instance.bbox_min_x, instance.bbox_min_y) - margin;
+    let hi = vec2f(instance.bbox_max_x, instance.bbox_max_y) + margin;
+    let world_pos = mix(lo, hi, unit_pos);
+
+    var out: VsOut;
+    out.pos = shape.transform * vec4f(world_pos, 0.0, 1.0);
+    out.world_pos = world_pos;
+    out.instance = index;
+    return out;
+}
+
+// A texel the read ends up measuring against, with the centre and size it was
+// stored at.
+struct Resolved {
+    texel: vec4f,
+    centre: vec2f,
+    size: f32,
+}
+
+// Texel `(i, j)` of the instance's grid, descending into the child strip for
+// as long as the texel points at a block.
+fn resolve_texel(instance: ShapeInstance, i: u32, j: u32, p: vec2f) -> Resolved {
+    var out: Resolved;
+    out.texel = textureLoad(
+        bake_atlas,
+        vec2u(instance.region_x + i, instance.region_y + j),
+        0,
+    );
+    out.centre = vec2f(instance.origin_x, instance.origin_y)
+        + (vec2f(f32(i), f32(j)) + vec2f(0.5)) * instance.texel;
+    out.size = instance.texel;
+
+    for (var level: u32 = 0u; level < BAKE_SPLIT_MAX_LEVELS; level = level + 1u) {
+        if out.texel.a != SPLIT {
+            break;
+        }
+        let block = u32(out.texel.g);
+        var k: u32 = 0u;
+        if p.y < out.centre.y {
+            k = k + 2u;
+        }
+        if p.x >= out.centre.x {
+            k = k + 1u;
+        }
+        out.centre = out.centre + child_offset(k) * out.size;
+        out.size = out.size * 0.5;
+        out.texel = textureLoad(
+            bake_atlas,
+            vec2u(
+                instance.strip_x + 2u * block + k % 2u,
+                instance.strip_y + k / 2u,
+            ),
+            0,
+        );
+    }
+    return out;
+}
+
+// `p`'s signed distance to one rounded corner: to the circle within the arc's
+// span, to the tangent line at the nearer endpoint outside it.
+fn arc_value(centre: vec2f, radius: f32, start: f32, end: f32, p: vec2f) -> f32 {
+    let from_centre = p - centre;
+    let angle = atan2(from_centre.y, from_centre.x);
+    var rel = (angle - start) % TAU;
+    if rel < 0.0 {
+        rel = rel + TAU;
+    }
+
+    var dir: vec2f;
+    if rel <= end - start {
+        if dot(from_centre, from_centre) > 0.0 {
+            dir = normalize(from_centre);
+        } else {
+            dir = vec2f(cos(start), sin(start));
+        }
+    } else {
+        let a = vec2f(cos(start), sin(start));
+        let b = vec2f(cos(end), sin(end));
+        if dot(from_centre, a) >= dot(from_centre, b) {
+            dir = a;
+        } else {
+            dir = b;
+        }
+    }
+    return radius - dot(from_centre, dir);
+}
+
+// One resolved texel's value at `p`: `x` the distance it reports, `y` above
+// zero where that value is a supported one rather than the plain-distance
+// fallback.
+fn texel_support(instance: ShapeInstance, resolved: Resolved, p: vec2f) -> vec2f {
+    let offset = vec2f(resolved.texel.g, resolved.texel.b);
+    let foot = resolved.centre + offset * resolved.size;
+    if length(offset) < BAKE_FOOTPOINT_DIRECTION_MIN_TEXELS {
+        return vec2f(distance(p, foot), 0.0);
+    }
+
+    let index = resolved.texel.a;
+    if index >= 0.0 {
+        let arc = arcs[instance.arc_base + u32(index)];
+        let centre = vec2f(instance.origin_x, instance.origin_y)
+            + vec2f(arc.cx, arc.cy) * instance.texel;
+        return vec2f(
+            arc_value(centre, arc.radius * instance.texel, arc.start, arc.end, p),
+            1.0,
+        );
+    }
+
+    var inward = -1.0;
+    if resolved.texel.r < 0.0 {
+        inward = 1.0;
+    }
+    return vec2f(dot(p - foot, normalize(offset) * inward), 1.0);
+}
+
+// The pair of texel indices a read at `v` draws on along one axis, clamped
+// into the region's content rect before anything else happens.
+fn surrounding(v: f32, n: u32) -> vec2u {
+    let last = i32(n) - 1;
+    let low = clamp(i32(floor(v)), 0, last);
+    return vec2u(u32(low), u32(clamp(low + 1, 0, last)));
+}
+
+// The bake read back into a signed distance at `p`, positive inside, in world
+// units: the minimum of whatever the four surrounding texels support, or the
+// nearest plain distance if none of them supports anything.
+fn candidate_distance(instance: ShapeInstance, p: vec2f) -> f32 {
+    let local = (p - vec2f(instance.origin_x, instance.origin_y)) / instance.texel - vec2f(0.5);
+    let i = surrounding(local.x, instance.region_w);
+    let j = surrounding(local.y, instance.region_h);
+    var corners = array<vec2u, 4>(
+        vec2u(i.x, j.x),
+        vec2u(i.y, j.x),
+        vec2u(i.x, j.y),
+        vec2u(i.y, j.y),
+    );
+
+    var supported = FAR;
+    var fallback = FAR;
+    for (var c: u32 = 0u; c < 4u; c = c + 1u) {
+        let corner = corners[c];
+        let value = texel_support(instance, resolve_texel(instance, corner.x, corner.y, p), p);
+        if value.y > 0.0 {
+            supported = min(supported, value.x);
+        } else {
+            fallback = min(fallback, value.x);
+        }
+    }
+    if supported < FAR {
+        return supported;
+    }
+    return fallback;
+}
+
+// The style row's colour at normalised depth `d`, premultiplied.
+fn row_sample(row: u32, d: f32) -> vec4f {
+    let u = (0.5 + d * f32(SHAPE_ROW_TEXELS - 1u)) / f32(SHAPE_ROW_TEXELS);
+    let v = (f32(row) + 0.5) / f32(SHAPE_STYLE_ROW_CAP);
+    return textureSampleLevel(style_rows, style_sampler, vec2f(u, v), 0.0);
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4f {
+    let instance = instances[in.instance];
+    let s = candidate_distance(instance, in.world_pos);
+    let edge = max(fwidth(s) * 0.5, instance.depth * 1e-6);
+
+    if s < -outward_reach(instance) {
+        discard;
+    }
+
+    // Fill, faded over the last screen pixel outside the rim. Strokes carry
+    // their own edge, so they composite over a fill that is already resolved.
+    var color = row_sample(instance.style_row, clamp(s / instance.depth, 0.0, 1.0));
+    color = color * smoothstep(-shape.world_per_px, 0.0, s);
+
+    for (var k: u32 = 0u; k < instance.stroke_count; k = k + 1u) {
+        let stroke = strokes[instance.stroke_base + k];
+        let band = stroke_band(stroke, instance.depth);
+        let coverage = smoothstep(band.x - edge, band.x + edge, s)
+            * (1.0 - smoothstep(band.y - edge, band.y + edge, s));
+        let src = stroke.color * coverage;
+        color = src + color * (1.0 - src.a);
+    }
+
+    return color * instance.opacity;
+}
+
+// Readback entry point: the shader's own normalised depth and the world
+// position it measured, so a test can compare against the exact distance to
+// the shape without inverting the camera.
+@fragment
+fn fs_depth(in: VsOut) -> @location(0) vec4f {
+    let instance = instances[in.instance];
+    let s = candidate_distance(instance, in.world_pos);
+    return vec4f(s / instance.depth, in.world_pos.x, in.world_pos.y, 1.0);
+}

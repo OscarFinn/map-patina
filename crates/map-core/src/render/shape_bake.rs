@@ -461,7 +461,7 @@ impl RawChild {
 /// Where child `k` of a block sits, as a fraction of the parent texel's
 /// size: row-major from the top-left, the order the read's quadrant test
 /// picks by.
-fn child_offset(k: usize) -> DVec2 {
+pub(super) fn child_offset(k: usize) -> DVec2 {
     DVec2::new((k % 2) as f64 - 0.5, 0.5 - (k / 2) as f64) * 0.5
 }
 

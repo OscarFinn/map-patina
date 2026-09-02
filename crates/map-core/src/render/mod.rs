@@ -37,16 +37,19 @@ mod hull_path;
 mod hull_ramp;
 mod hulls;
 mod mesh;
-// The shape path's build-time half. Nothing draws from it yet.
-#[allow(dead_code)]
 mod shape_atlas;
+// The CPU-side read (`candidate_distance` and everything under it) is what
+// the shape shader mirrors and what the bake's own tests measure against; the
+// draw path itself never calls it.
 #[allow(dead_code)]
 mod shape_bake;
-#[allow(dead_code)]
 mod shape_cache;
+mod shape_pass;
 #[cfg(test)]
 mod shape_test_shapes;
+mod shapes;
 mod strength_field;
+mod style_rows;
 mod tile_cache;
 
 use std::collections::{HashMap, HashSet};
@@ -81,8 +84,11 @@ use tile_cache::TileCache;
 pub use accuracy_circle::LocationPuck;
 pub use gpu_timing::{GpuPassTimings, GpuTimestampSupport};
 pub use hull_outline::HullFit;
-pub use hull_ramp::HullStyleEntry;
+pub use hull_ramp::{HullCurve, HullHueDirection, HullStyleEntry};
 pub use hulls::{Hull, HullAlign};
+pub use shape_atlas::AtlasOccupancy;
+pub use shape_cache::ShapeCacheStats;
+pub use shapes::{Fill, Length, Shape, ShapeGeometry, Stroke, StrokeAlign, StyleStack};
 pub use strength_field::PatinaCell;
 pub use tile_cache::Activity;
 
@@ -348,6 +354,17 @@ pub struct Engine {
     /// Last `set_hulls` call's hull list, kept for `hulls()`.
     hulls: Vec<Hull>,
 
+    /// The shape path: one shared bake atlas, the retained per-shape build
+    /// products keyed on geometry, the style rows keyed on fills, and this
+    /// push's draw resources (`None` while nothing is pushed).
+    shape_atlas: shape_atlas::ShapeAtlas,
+    shape_cache: shape_cache::ShapeCache,
+    style_rows: style_rows::StyleRows,
+    style_row_texture: style_rows::StyleRowTexture,
+    shape_pass_bgl: wgpu::BindGroupLayout,
+    shape_pass_pipeline: RenderPipeline,
+    shape_pass_set: Option<shape_pass::ShapePassSet>,
+
     hull_debug_pipeline: RenderPipeline,
     /// Current hull set's dev debug-outline geometry (vertex buffer, count)
     /// — rebuilt only in `set_hulls`, not per frame. `None` for an empty
@@ -468,6 +485,11 @@ struct Pipelines {
     hull_fill_pipeline: RenderPipeline,
     hull_debug_pipeline: RenderPipeline,
 
+    shape_atlas: shape_atlas::ShapeAtlas,
+    style_row_texture: style_rows::StyleRowTexture,
+    shape_pass_bgl: wgpu::BindGroupLayout,
+    shape_pass_pipeline: RenderPipeline,
+
     checkerboard_pipeline: RenderPipeline,
     checkerboard_vertex_buffer: Buffer,
     checkerboard_index_buffer: Buffer,
@@ -568,6 +590,11 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
     let hull_fill_bgl = hull_fill::bind_group_layout(device);
     let hull_fill_pipeline = hull_fill::build_pipeline(device, &hull_fill_bgl);
     let hull_debug_pipeline = hull_debug::build_pipeline(device, color_format);
+
+    let shape_atlas = shape_atlas::ShapeAtlas::new(device);
+    let style_row_texture = style_rows::StyleRowTexture::new(device);
+    let shape_pass_bgl = shape_pass::bind_group_layout(device);
+    let shape_pass_pipeline = shape_pass::build_pipeline(device, &shape_pass_bgl, color_format);
 
     let checkerboard_shader = device.create_shader_module(ShaderModuleDescriptor {
         label: Some("Checkerboard Shader"),
@@ -993,6 +1020,11 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
         hull_fill_pipeline,
         hull_debug_pipeline,
 
+        shape_atlas,
+        style_row_texture,
+        shape_pass_bgl,
+        shape_pass_pipeline,
+
         checkerboard_pipeline,
         checkerboard_vertex_buffer,
         checkerboard_index_buffer,
@@ -1035,6 +1067,43 @@ pub struct HullBuildTimings {
     pub debug_build: Option<Duration>,
 }
 
+/// One `set_shapes` call's own cost and what the shape path is holding
+/// afterwards: what a perf sink needs to tell a slow push apart from a full
+/// atlas or a style table churning its rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShapePushStats {
+    /// Shapes in the push, placed or not.
+    pub shapes: usize,
+    /// Shapes traced, outlined and baked this push — the rest were retained.
+    pub arrivals: usize,
+    /// What those arrivals cost together, and the worst single one.
+    pub build_total: Duration,
+    pub build_max: Duration,
+    /// Bytes written into the bake atlas this push.
+    pub upload_bytes: u64,
+    /// What the atlas is holding once the push settles.
+    pub atlas: shape_atlas::AtlasOccupancy,
+    /// Shapes the atlas had no room for. Retried on the next push.
+    pub unplaced: usize,
+    /// Bakes the cache is holding, and the grid texels in them.
+    pub retained: shape_cache::ShapeCacheStats,
+    /// Child blocks and arc records the drawn set carries.
+    pub child_blocks: usize,
+    pub arcs: usize,
+    /// Style rows baked this push, what that cost, and how many are live.
+    pub rows_baked: usize,
+    pub row_bake: Duration,
+    pub rows_in_use: usize,
+    /// Shapes that paint nothing: no style row was free for their stack.
+    pub unstyled: usize,
+    /// Stroke records in the shared buffer, and the ones dropped past the
+    /// per-stack cap.
+    pub strokes: usize,
+    pub strokes_dropped: usize,
+    /// Instances the pass draws.
+    pub instances: usize,
+}
+
 /// One `render`/`render_offscreen` call's stage breakdown — the input a
 /// perf sink needs to split a slow frame into a cause, since the call's own
 /// total (map-ffi's `map_render` dur_us) can't tell tile upload, pass
@@ -1064,10 +1133,13 @@ pub struct FrameTimings {
     /// doc), timed separately since the two are conceptually different work.
     pub hull_pass: Duration,
     /// `encode_pass`'s "Tile Pass": checkerboard + mask pre-pass + every
-    /// drawn tile's fill/line draws + band overlay + accuracy circle + hull
-    /// debug outlines — the basemap content, one wgpu pass for
-    /// stencil-ownership reasons (see the module doc).
+    /// drawn tile's fill/line draws + band overlay — the basemap content, one
+    /// wgpu pass for stencil-ownership reasons (see the module doc). The
+    /// accuracy circle and the hull debug outlines are in the shape pass.
     pub basemap_pass: Duration,
+    /// `encode_pass`'s "Shape Pass": the shape draw, then the accuracy circle
+    /// and the hull debug outlines, which stay topmost.
+    pub shape_pass: Duration,
     /// `get_current_texture` wait, surface route only — stays zero for the
     /// lifetime of an offscreen `Engine` (never on that path).
     pub surface_acquire: Duration,
@@ -1227,6 +1299,15 @@ impl Engine {
             hull_fill_pipeline: pipelines.hull_fill_pipeline,
             hull_fill_set: None,
             hulls: Vec::new(),
+
+            shape_atlas: pipelines.shape_atlas,
+            shape_cache: shape_cache::ShapeCache::new(),
+            style_rows: style_rows::StyleRows::new(pipelines.palette_srgb_target),
+            style_row_texture: pipelines.style_row_texture,
+            shape_pass_bgl: pipelines.shape_pass_bgl,
+            shape_pass_pipeline: pipelines.shape_pass_pipeline,
+            shape_pass_set: None,
+
             hull_debug_pipeline: pipelines.hull_debug_pipeline,
             hull_debug_lines: None,
             hull_debug_enabled: false,
@@ -1446,6 +1527,104 @@ impl Engine {
     /// product-API stability guarantee.
     pub fn hulls(&self) -> &[Hull] {
         &self.hulls
+    }
+
+    /// Replaces the engine's shape set. Geometry keys the retained bake and a
+    /// stack's fills key its style row, so an unchanged shape is never rebuilt
+    /// and a departed one frees its regions. An empty slice clears everything.
+    /// Independent of `set_hulls`. Returns the push's cost for a perf sink.
+    pub fn set_shapes(&mut self, shapes: &[Shape], stacks: &[StyleStack]) -> ShapePushStats {
+        let geometry: Vec<Hull> = shapes
+            .iter()
+            .map(|shape| Hull::from(&shape.geometry))
+            .collect();
+        let keys: Vec<shape_cache::ShapeKey> = geometry.iter().map(Into::into).collect();
+        self.shape_cache
+            .reconcile(&geometry, self.shape_atlas.allocator());
+
+        let mut upload_bytes = 0u64;
+        for (region, strip, grid) in self.shape_cache.pending_uploads() {
+            self.shape_atlas.upload(&self.queue, &region, grid);
+            if let Some(strip) = strip {
+                self.shape_atlas.upload_children(&self.queue, &strip, grid);
+            }
+            upload_bytes += shape_atlas::upload_bytes(grid, strip.is_some());
+        }
+        self.shape_cache.clear_pending();
+
+        // Only a stack some placed shape actually paints with earns a row.
+        let mut used = vec![false; stacks.len()];
+        for (shape, key) in shapes.iter().zip(&keys) {
+            if self.shape_cache.get(key).is_some()
+                && let Some(slot) = used.get_mut(shape.style as usize)
+            {
+                *slot = true;
+            }
+        }
+        let rows = self.style_rows.reconcile(stacks, &used);
+        for (row, texels) in &rows.uploads {
+            self.style_row_texture.upload(&self.queue, *row, texels);
+        }
+
+        let mut instances = Vec::with_capacity(shapes.len());
+        let mut arcs: Vec<shape_bake::BakeArc> = Vec::new();
+        let mut child_blocks = 0usize;
+        let mut unstyled = 0usize;
+        for (shape, key) in shapes.iter().zip(&keys) {
+            let Some(cached) = self.shape_cache.get(key) else {
+                continue;
+            };
+            let Some(row) = rows.row_of.get(shape.style as usize).copied().flatten() else {
+                unstyled += 1;
+                continue;
+            };
+            let arc_base = arcs.len() as u32;
+            arcs.extend_from_slice(&cached.grid.arcs);
+            child_blocks += cached.grid.children.len();
+            instances.push(shape_pass::ShapeInstance::new(
+                cached,
+                arc_base,
+                row,
+                rows.stroke_run[shape.style as usize],
+                shape.opacity,
+            ));
+        }
+
+        let build = self.shape_cache.build();
+        let occupancy = self.shape_atlas.occupancy();
+        let stats = ShapePushStats {
+            shapes: shapes.len(),
+            arrivals: build.arrivals,
+            build_total: build.total,
+            build_max: build.max,
+            upload_bytes,
+            atlas: occupancy,
+            unplaced: self.shape_cache.unplaced(),
+            retained: self.shape_cache.stats(),
+            child_blocks,
+            arcs: arcs.len(),
+            rows_baked: rows.uploads.len(),
+            rows_in_use: rows.rows_in_use,
+            row_bake: rows.bake,
+            unstyled: unstyled + rows.over_cap,
+            strokes: rows.strokes.len(),
+            strokes_dropped: rows.strokes_dropped,
+            instances: instances.len(),
+        };
+
+        self.shape_pass_set = (!instances.is_empty()).then(|| {
+            shape_pass::upload_set(
+                &self.device,
+                &self.shape_pass_bgl,
+                &self.shape_atlas.view,
+                &self.style_row_texture.view,
+                &self.style_row_texture.sampler,
+                instances,
+                arcs,
+                rows.strokes,
+            )
+        });
+        stats
     }
 
     /// Replaces the engine's location fix wholesale: `None` clears it. The
@@ -2064,13 +2243,61 @@ impl Engine {
                     }
                 }
             }
+        }
+        self.last_frame_timings.basemap_pass = basemap_start.elapsed();
+
+        let shape_start = Instant::now();
+        {
+            // Shape pass: the same colour and stencil attachments as the tile
+            // pass, both loaded, so shapes composite over the finished
+            // basemap. Its own pass so the device can time it on its own.
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("Shape Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                    view: &self.stencil_view,
+                    depth_ops: None,
+                    stencil_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                }),
+                timestamp_writes: queries.zip(self.gpu_timing.as_ref()).map(|(q, t)| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set: t.query_set(),
+                        beginning_of_pass_write_index: Some(q.shape_begin()),
+                        end_of_pass_write_index: Some(q.shape_end()),
+                    }
+                }),
+                ..Default::default()
+            });
+
+            if let Some(set) = &self.shape_pass_set {
+                pass.set_pipeline(&self.shape_pass_pipeline);
+                pass.set_bind_group(0, Some(&set.bind_group), &[]);
+                let immediate = self.shape_immediate(camera);
+                pass.set_immediates(0, bytemuck::bytes_of(&immediate));
+                pass.set_vertex_buffer(0, self.unit_quad_vertex_buffer.slice(..));
+                pass.set_index_buffer(
+                    self.unit_quad_index_buffer.slice(..),
+                    wgpu::IndexFormat::Uint32,
+                );
+                pass.draw_indexed(0..UNIT_QUAD_INDICES.len() as u32, 0, 0..set.instance_count);
+            }
 
             // Accuracy circle: topmost real content, after every tile layer
-            // (fills+lines+band overlay) so it never sits under patina/
-            // hulls. Fill then edge, same order the tile passes use for
-            // their own fill-then-line content. Gated on location_visible:
-            // the dot widget's attach/detach switch, independent of the
-            // puck vertex query.
+            // and every shape, so it never sits under patina/hulls. Fill then
+            // edge, same order the tile passes use for their own fill-then-
+            // line content. Gated on location_visible: the dot widget's
+            // attach/detach switch, independent of the puck vertex query.
             if self.location_visible
                 && let Some(location) = &self.location
             {
@@ -2091,8 +2318,8 @@ impl Engine {
                 pass.draw(0..self.accuracy_circle_mesh.edge_vertex_count, 0..1);
             }
 
-            // Dev hull debug-outline overlay: last, so its line loops sit on
-            // top of the finished tile content (fills+lines+band overlay).
+            // Dev hull debug-outline overlay: last of all, so its line loops
+            // sit on top of the finished basemap and every shape.
             if self.hull_debug_enabled
                 && let Some((buffer, count)) = &self.hull_debug_lines
             {
@@ -2103,8 +2330,123 @@ impl Engine {
                 pass.draw(0..*count, 0..1);
             }
         }
-        self.last_frame_timings.basemap_pass = basemap_start.elapsed();
+        self.last_frame_timings.shape_pass = shape_start.elapsed();
         encoder.finish()
+    }
+
+    /// Renders the current shape set through the pass's readback entry point
+    /// and hands back every pixel of a `size`x`size` float target: the
+    /// shader's own normalised depth in R, the reference-relative world
+    /// position it measured in GB, and 1 in A wherever an instance covered
+    /// the pixel. The acceptance check's window onto the real shader.
+    #[cfg(test)]
+    fn read_shape_depth(&mut self, camera: &Camera, size: u32) -> Vec<[f32; 4]> {
+        const FORMAT: TextureFormat = TextureFormat::Rgba32Float;
+        const CHANNELS: u32 = 4;
+        let bytes_per_row = size * CHANNELS * 4;
+
+        let texture = self.device.create_texture(&TextureDescriptor {
+            label: Some("Shape Depth Readback Target"),
+            size: Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: FORMAT,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Shape Depth Readback Buffer"),
+            size: (bytes_per_row * size) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let pipeline = shape_pass::build_depth_pipeline(&self.device, &self.shape_pass_bgl, FORMAT);
+
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("Shape Depth Readback Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            if let Some(set) = &self.shape_pass_set {
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, Some(&set.bind_group), &[]);
+                let immediate = self.shape_immediate(camera);
+                pass.set_immediates(0, bytemuck::bytes_of(&immediate));
+                pass.set_vertex_buffer(0, self.unit_quad_vertex_buffer.slice(..));
+                pass.set_index_buffer(
+                    self.unit_quad_index_buffer.slice(..),
+                    wgpu::IndexFormat::Uint32,
+                );
+                pass.draw_indexed(0..UNIT_QUAD_INDICES.len() as u32, 0, 0..set.instance_count);
+            }
+        }
+        encoder.copy_texture_to_buffer(
+            TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(size),
+                },
+            },
+            Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+
+        readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .expect("the readback submission completes");
+        let pixels: Vec<[f32; 4]> = {
+            let view = readback.slice(..).get_mapped_range().expect("mapped");
+            bytemuck::cast_slice::<u8, f32>(&view)
+                .chunks_exact(CHANNELS as usize)
+                .map(|px| [px[0], px[1], px[2], px[3]])
+                .collect()
+        };
+        readback.unmap();
+        pixels
+    }
+
+    /// The shape pass's immediate block for this frame: the shape set's own
+    /// anchor transform plus the camera scales a live stroke width resolves
+    /// against.
+    fn shape_immediate(&self, camera: &Camera) -> shape_pass::ShapeImmediate {
+        let reference = self.shape_cache.reference();
+        shape_pass::ShapeImmediate::new(
+            camera,
+            reference,
+            crate::camera::world_units_per_metre(world_y_to_lat(reference.y)),
+        )
     }
 }
 
@@ -2763,6 +3105,324 @@ mod offscreen_tests {
             spread: 1.0,
         }]);
         assert_eq!(engine.render_offscreen(&camera), Some(0));
+    }
+
+    /// One demo stack: a rim-inward gradient with a rim stroke and a ring
+    /// deeper in — the shape of style the app pushes.
+    fn demo_stack() -> StyleStack {
+        StyleStack {
+            fills: vec![Fill::Gradient {
+                edge: [200, 60, 40, 255],
+                interior: [20, 140, 160, 0],
+                curve: HullCurve::Linear,
+                span: 0,
+                hue: HullHueDirection::Shortest,
+            }],
+            strokes: vec![
+                Stroke {
+                    offset: 0.0,
+                    width: Length::Px(2.0),
+                    rgba: [255, 255, 255, 220],
+                    align: StrokeAlign::Inside,
+                },
+                Stroke {
+                    offset: 0.5,
+                    width: Length::Px(1.5),
+                    rgba: [255, 220, 120, 180],
+                    align: StrokeAlign::Centre,
+                },
+            ],
+        }
+    }
+
+    /// A small square shape at `(cx, cy)`, half-span `half` world units.
+    fn square_shape(cx: f64, cy: f64, half: f64, style: u32) -> Shape {
+        Shape {
+            geometry: ShapeGeometry {
+                ring: vec![
+                    [cx - half, cy - half],
+                    [cx + half, cy - half],
+                    [cx + half, cy + half],
+                    [cx - half, cy + half],
+                ],
+                brush: half * 0.2,
+                align: HullAlign::Inside,
+                fit: HullFit::Adjusting,
+                spread: 1.0,
+            },
+            style,
+            opacity: 1.0,
+        }
+    }
+
+    #[test]
+    fn set_shapes_retains_unchanged_shapes_and_frees_departed_ones() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let stacks = vec![demo_stack()];
+        let a = square_shape(0.5, 0.5, 1e-4, 0);
+        let b = square_shape(0.5006, 0.5, 1e-4, 0);
+
+        let first = engine.set_shapes(&[a.clone(), b.clone()], &stacks);
+        assert_eq!(first.shapes, 2);
+        assert_eq!(first.arrivals, 2, "both shapes are new");
+        assert_eq!(first.instances, 2);
+        assert_eq!(first.rows_baked, 1, "one stack, one row");
+        assert_eq!(first.rows_in_use, 1);
+        assert!(first.upload_bytes > 0 && first.atlas.regions > 0);
+
+        let again = engine.set_shapes(&[a.clone(), b.clone()], &stacks);
+        assert_eq!(again.arrivals, 0, "nothing was re-traced or re-baked");
+        assert_eq!(again.upload_bytes, 0, "and nothing was re-uploaded");
+        assert_eq!(again.rows_baked, 0, "nor the row rebaked");
+        assert_eq!(again.atlas, first.atlas, "the atlas is holding the same");
+
+        let departed = engine.set_shapes(std::slice::from_ref(&a), &stacks);
+        assert_eq!(departed.instances, 1);
+        assert!(
+            departed.atlas.slot_texels < first.atlas.slot_texels,
+            "b's regions went back to the allocator"
+        );
+
+        let cleared = engine.set_shapes(&[], &stacks);
+        assert_eq!(cleared.instances, 0);
+        assert_eq!(cleared.atlas.regions, 0, "an empty push frees everything");
+        assert_eq!(cleared.rows_in_use, 0, "and every style row with it");
+        assert!(engine.shape_pass_set.is_none());
+    }
+
+    #[test]
+    fn a_shape_whose_stack_found_no_row_is_left_unstyled_and_counted() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let shapes = vec![
+            square_shape(0.5, 0.5, 1e-4, 0),
+            square_shape(0.5006, 0.5, 1e-4, 7),
+        ];
+
+        // Style 7 does not exist in a one-entry table.
+        let stats = engine.set_shapes(&shapes, &[demo_stack()]);
+        assert_eq!(stats.shapes, 2);
+        assert_eq!(stats.instances, 1);
+        assert_eq!(stats.unstyled, 1);
+    }
+
+    #[test]
+    fn render_offscreen_draws_fine_with_and_without_shapes() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        engine.set_offscreen_targets(dummy_targets(&engine, 1));
+        let camera = test_camera();
+
+        // Empty-set frame: the shape pass still runs, drawing nothing.
+        assert_eq!(engine.render_offscreen(&camera), Some(0));
+
+        engine.set_shapes(
+            &[square_shape(0.5, 0.5, 2e-4, 0)],
+            std::slice::from_ref(&demo_stack()),
+        );
+        assert_eq!(engine.render_offscreen(&camera), Some(0));
+
+        // The accuracy circle and the debug outlines draw in this pass, so
+        // both encode against its attachments.
+        engine.set_location(Some(LocationPuck {
+            world: DVec2::new(0.5, 0.5),
+            radius_world: 1e-4,
+            heading_deg: None,
+        }));
+        engine.set_location_visible(true);
+        engine.set_hulls(&[one_hull()]);
+        engine.set_hull_debug_outlines(true);
+        assert_eq!(engine.render_offscreen(&camera), Some(0));
+
+        engine.set_shapes(&[], &[]);
+        assert_eq!(engine.render_offscreen(&camera), Some(0));
+    }
+
+    #[test]
+    fn gpu_timing_reports_the_shape_pass_once_shapes_are_pushed() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let support = engine.gpu_timestamp_support();
+        engine.set_offscreen_targets(dummy_targets(&engine, 1));
+        // Every pass has to draw: an empty one writes no end-of-pass
+        // timestamp on Apple GPUs, and such readings are dropped.
+        engine.set_patina_cells(&[PatinaCell {
+            ring: vec![[0.4, 0.4], [0.6, 0.4], [0.6, 0.6], [0.4, 0.6]],
+            strength: 200,
+        }]);
+        engine.set_shapes(
+            &[square_shape(0.5, 0.5, 2e-4, 0)],
+            std::slice::from_ref(&demo_stack()),
+        );
+        engine.toggle_checkerboard();
+        engine.set_gpu_timing(true);
+
+        let camera = test_camera();
+        let reported: Vec<GpuPassTimings> = (0..16)
+            .filter_map(|_| {
+                engine.render_offscreen(&camera);
+                engine.last_gpu_pass_timings()
+            })
+            .collect();
+
+        if !support.timestamps {
+            assert!(reported.is_empty(), "nothing to report without timestamps");
+            return;
+        }
+        assert!(
+            reported.iter().any(|t| t.shape_us.is_some()),
+            "a drawing shape pass has to report its own span ({})",
+            support.backend
+        );
+    }
+
+    /// The world span every readback shape is scaled to, and the camera zoom
+    /// that lays that span across most of the target — big enough that the
+    /// bake's own texels are several pixels apart, so a pixel's read is not
+    /// hidden by the grid being finer than the screen.
+    const READBACK_SPAN_WORLD: f64 = 1e-4;
+    const READBACK_ZOOM: f64 = 10.75;
+    const READBACK_SIZE: u32 = 128;
+
+    /// How far the shader may sit from the CPU read it mirrors, as a
+    /// fraction of depth: the same stored halves feeding f32 arithmetic
+    /// instead of f64, over a lever arm the read bounds at a couple of
+    /// texels.
+    const SHADER_MIRROR_SLACK_DEPTH: f64 = 1e-4;
+
+    /// `ring` recentred on the map's middle and scaled so its widest axis
+    /// spans `READBACK_SPAN_WORLD`, brushed at `brush` of that span.
+    fn readback_geometry(ring: &[[f64; 2]], brush: f64) -> ShapeGeometry {
+        let points: Vec<DVec2> = ring.iter().map(|&[x, y]| DVec2::new(x, y)).collect();
+        let min = points
+            .iter()
+            .copied()
+            .fold(DVec2::splat(f64::MAX), DVec2::min);
+        let max = points
+            .iter()
+            .copied()
+            .fold(DVec2::splat(f64::MIN), DVec2::max);
+        let scale = READBACK_SPAN_WORLD / (max - min).max_element();
+        let centre = (min + max) * 0.5;
+        ShapeGeometry {
+            ring: points
+                .iter()
+                .map(|p| {
+                    let local = (*p - centre) * scale;
+                    [0.5 + local.x, 0.5 + local.y]
+                })
+                .collect(),
+            brush: READBACK_SPAN_WORLD * brush,
+            align: HullAlign::Inside,
+            fit: HullFit::Adjusting,
+            spread: 1.0,
+        }
+    }
+
+    /// The acceptance check: the shader's own per-pixel depth against the
+    /// exact distance to the shape it was baked from. Runs the real pass
+    /// through a float target, so what is compared is what the draw computes.
+    #[test]
+    fn the_shaders_depth_matches_the_exact_distance_to_every_test_shape() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(READBACK_SIZE, READBACK_SIZE));
+        let camera = Camera::new(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom: READBACK_ZOOM,
+                bearing: 0.0,
+                pitch: 0.0,
+            },
+            Viewport::new(READBACK_SIZE as f64, READBACK_SIZE as f64),
+        );
+
+        let mut families: Vec<(String, Vec<[f64; 2]>)> = shape_test_shapes::fits_rings()
+            .into_iter()
+            .map(|(name, ring)| (name.to_string(), ring))
+            .collect();
+        families.push(("square".into(), shape_test_shapes::square_ring(1.0)));
+
+        let mut worst = Vec::new();
+        for (name, ring) in families {
+            for brush in [0.02, 0.08] {
+                let geometry = readback_geometry(&ring, brush);
+                let stats = engine.set_shapes(
+                    &[Shape {
+                        geometry: geometry.clone(),
+                        style: 0,
+                        opacity: 1.0,
+                    }],
+                    std::slice::from_ref(&demo_stack()),
+                );
+                assert_eq!(stats.instances, 1, "{name} at brush {brush} must draw");
+
+                let hull = Hull::from(&geometry);
+                let reference = engine.shape_cache.reference();
+                let cached = engine
+                    .shape_cache
+                    .get(&shape_cache::ShapeKey::from(&hull))
+                    .expect("the shape is retained");
+                let (depth, origin, texel) = (cached.depth, cached.grid.origin, cached.grid.texel);
+                let span = DVec2::new(cached.grid.width as f64, cached.grid.height as f64) * texel;
+                let local = Hull {
+                    ring: hull
+                        .ring
+                        .iter()
+                        .map(|&[x, y]| [x - reference.x, y - reference.y])
+                        .collect(),
+                    ..hull.clone()
+                };
+                let (pieces, elements) = shape_bake::resolve(&local);
+
+                let grid = cached.grid.clone();
+                let pixels = engine.read_shape_depth(&camera, READBACK_SIZE);
+                let mut error: f64 = 0.0;
+                let mut drift: f64 = 0.0;
+                let mut checked = 0usize;
+                for pixel in pixels {
+                    if pixel[3] < 1.0 {
+                        continue;
+                    }
+                    let p = DVec2::new(pixel[1] as f64, pixel[2] as f64);
+                    // Only inside the grid: past it the read extrapolates a
+                    // border texel's wall, which the bake promises nothing
+                    // about.
+                    if p.cmplt(origin).any() || p.cmpgt(origin + span).any() {
+                        continue;
+                    }
+                    checked += 1;
+                    let distance = shape_bake::outline_distance(p, &elements);
+                    let want = if shape_bake::coverage(p, &pieces) > 0.0 {
+                        distance
+                    } else {
+                        -distance
+                    } / depth;
+                    error = error.max((pixel[0] as f64 - want).abs());
+                    let cpu = shape_bake::candidate_distance(&grid, p) / depth;
+                    drift = drift.max((pixel[0] as f64 - cpu).abs());
+                }
+                assert!(checked > 500, "{name} at brush {brush} covered too little");
+                worst.push((format!("{name}@{brush}"), error, drift, checked));
+            }
+        }
+
+        // The read's own hard bound: the nearest of the four texels sits
+        // within a couple of spacings of the query, and the density fixes how
+        // much depth a spacing is worth.
+        let bound =
+            shape_bake::BAKE_CANDIDATE_ERROR_BOUND_TEXELS / shape_bake::BAKE_TEXELS_PER_DEPTH;
+        for (name, error, drift, checked) in &worst {
+            println!(
+                "readback {name}: worst {error:.5} of depth vs the shape, \
+                 {drift:.5} vs the CPU read, over {checked} pixels"
+            );
+        }
+        for (name, error, drift, _) in &worst {
+            assert!(
+                *drift <= SHADER_MIRROR_SLACK_DEPTH,
+                "{name}: the shader drifted {drift} from the CPU read it mirrors"
+            );
+            assert!(
+                *error <= bound,
+                "{name}: worst depth error {error} exceeds the read's bound {bound}"
+            );
+        }
     }
 
     #[test]

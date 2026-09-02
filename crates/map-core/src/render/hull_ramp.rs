@@ -47,9 +47,10 @@ impl HullStyleEntry {
 /// Per-style gradient curve, selected by the params quad's byte 0.
 /// Numbering is the FFI contract (`map_set_hull_styles`'s doc comment);
 /// pinned to it by `curve_discriminants_match_the_ffi_contract`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
-enum HullCurve {
+pub enum HullCurve {
+    #[default]
     Linear = 0,
     Pow = 1,
     Smoothstep = 2,
@@ -61,7 +62,7 @@ const POW_EASE_K: f32 = 2.0;
 
 impl HullCurve {
     /// Unknown IDs bake as linear — never an error.
-    fn from_u8(v: u8) -> Self {
+    pub fn from_u8(v: u8) -> Self {
         match v {
             1 => HullCurve::Pow,
             2 => HullCurve::Smoothstep,
@@ -82,9 +83,10 @@ impl HullCurve {
 /// Per-style hue travel direction, selected by the params quad's byte 2.
 /// Numbering is the FFI contract (`map_set_hull_styles`'s doc comment);
 /// pinned to it by `hue_direction_discriminants_match_the_ffi_contract`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
-enum HullHueDirection {
+pub enum HullHueDirection {
+    #[default]
     Shortest = 0,
     Anticlockwise = 1,
     Clockwise = 2,
@@ -93,7 +95,7 @@ enum HullHueDirection {
 
 impl HullHueDirection {
     /// Unknown IDs bake as shortest — never an error.
-    fn from_u8(v: u8) -> Self {
+    pub fn from_u8(v: u8) -> Self {
         match v {
             1 => HullHueDirection::Anticlockwise,
             2 => HullHueDirection::Clockwise,
@@ -149,42 +151,78 @@ pub fn bake_ramp(entries: &[HullStyleEntry]) -> Vec<u8> {
 /// bytes): OKLCH-lerped colour (span-remapped, curve-shaped t), plain-lerped
 /// alpha.
 fn bake_row(row: &mut [u8], entry: &HullStyleEntry) {
-    let edge = oklab::srgb_to_oklch(rgb_bytes_to_unit(entry.edge));
-    let interior = oklab::srgb_to_oklch(rgb_bytes_to_unit(entry.interior));
-    let curve = HullCurve::from_u8(entry.params[0]);
-    let span = entry.params[1];
-    let direction = HullHueDirection::from_u8(entry.params[2]);
-    let (edge_hue, interior_hue, no_arc) = resolve_hues(edge, interior);
-    let hue_arc = if no_arc {
-        0.0
-    } else {
-        direction.hue_delta(edge_hue, interior_hue)
-    };
+    let ramp = HullRamp::new(
+        entry.edge,
+        entry.interior,
+        HullCurve::from_u8(entry.params[0]),
+        entry.params[1],
+        HullHueDirection::from_u8(entry.params[2]),
+    );
 
-    let edge_a = entry.edge[3] as f32;
-    let interior_a = entry.interior[3] as f32;
-
-    for i in 0..RAMP_STEPS {
-        let t = i as f32 / (RAMP_STEPS - 1) as f32;
-        let tc = curve.apply(apply_span(t, span));
-
-        let oklch = Oklch {
-            l: lerp(edge.l, interior.l, tc),
-            c: lerp(edge.c, interior.c, tc),
-            h_deg: edge_hue + hue_arc * tc,
-        };
-        let rgb = oklab::oklch_to_srgb(oklch);
-        let a = lerp(edge_a, interior_a, tc);
-
-        let px = i * 4;
-        row[px] = (rgb[0] * 255.0).round() as u8;
-        row[px + 1] = (rgb[1] * 255.0).round() as u8;
-        row[px + 2] = (rgb[2] * 255.0).round() as u8;
-        row[px + 3] = a.round() as u8;
+    for (i, texel) in row.chunks_exact_mut(4).enumerate().take(RAMP_STEPS) {
+        let (rgb, a) = ramp.sample(i as f32 / (RAMP_STEPS - 1) as f32);
+        texel[0] = (rgb[0] * 255.0).round() as u8;
+        texel[1] = (rgb[1] * 255.0).round() as u8;
+        texel[2] = (rgb[2] * 255.0).round() as u8;
+        texel[3] = a.round() as u8;
     }
 
-    warn_if_clamped(entry, edge, "edge");
-    warn_if_clamped(entry, interior, "interior");
+    warn_if_clamped(entry, ramp.edge, "edge");
+    warn_if_clamped(entry, ramp.interior, "interior");
+}
+
+/// One gradient's endpoints resolved once, ready to be evaluated at any
+/// progress along the ramp: both ends in OKLCH, the hue arc the chosen
+/// direction travels, and the curve/span shaping applied to progress.
+pub(super) struct HullRamp {
+    edge: Oklch,
+    interior: Oklch,
+    edge_hue: f32,
+    hue_arc: f32,
+    edge_a: f32,
+    interior_a: f32,
+    curve: HullCurve,
+    span: u8,
+}
+
+impl HullRamp {
+    pub(super) fn new(
+        edge: [u8; 4],
+        interior: [u8; 4],
+        curve: HullCurve,
+        span: u8,
+        direction: HullHueDirection,
+    ) -> Self {
+        let edge_oklch = oklab::srgb_to_oklch(rgb_bytes_to_unit(edge));
+        let interior_oklch = oklab::srgb_to_oklch(rgb_bytes_to_unit(interior));
+        let (edge_hue, interior_hue, no_arc) = resolve_hues(edge_oklch, interior_oklch);
+        Self {
+            edge: edge_oklch,
+            interior: interior_oklch,
+            edge_hue,
+            hue_arc: if no_arc {
+                0.0
+            } else {
+                direction.hue_delta(edge_hue, interior_hue)
+            },
+            edge_a: edge[3] as f32,
+            interior_a: interior[3] as f32,
+            curve,
+            span,
+        }
+    }
+
+    /// The gradient at linear progress `t` (0 at the edge, 1 at the
+    /// interior): sRGB channels in 0-1, alpha on the wire's own 0-255 scale.
+    pub(super) fn sample(&self, t: f32) -> ([f32; 3], f32) {
+        let tc = self.curve.apply(apply_span(t, self.span));
+        let rgb = oklab::oklch_to_srgb(Oklch {
+            l: lerp(self.edge.l, self.interior.l, tc),
+            c: lerp(self.edge.c, self.interior.c, tc),
+            h_deg: self.edge_hue + self.hue_arc * tc,
+        });
+        (rgb, lerp(self.edge_a, self.interior_a, tc))
+    }
 }
 
 /// The hue each endpoint contributes to the lerp, and whether there's no

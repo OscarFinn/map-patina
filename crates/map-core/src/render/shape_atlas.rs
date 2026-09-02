@@ -107,7 +107,7 @@ pub(super) struct AtlasAllocator {
 /// the texels their slots reserve once gutter and rounding are counted, and
 /// the whole texture's capacity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct AtlasOccupancy {
+pub struct AtlasOccupancy {
     pub regions: usize,
     pub content_texels: u64,
     pub slot_texels: u64,
@@ -238,6 +238,20 @@ pub(super) fn child_strip(grid: &BakeGrid) -> Vec<[f16; 4]> {
     strip
 }
 
+/// Bytes `grid` writes into the atlas: its gutter-ringed block, plus its
+/// child strip where it has one.
+pub(super) fn upload_bytes(grid: &BakeGrid, with_children: bool) -> u64 {
+    let gutter = 2 * ATLAS_GUTTER;
+    let block = (grid.width + gutter) as u64 * (grid.height + gutter) as u64;
+    let strip = if with_children {
+        let (width, height) = child_strip_size(grid);
+        width as u64 * height as u64
+    } else {
+        0
+    };
+    (block + strip) * ATLAS_TEXEL_BYTES as u64
+}
+
 /// The region a shape's child strip needs, as `(width, height)`.
 pub(super) fn child_strip_size(grid: &BakeGrid) -> (u32, u32) {
     (2 * grid.children.len() as u32, 2)
@@ -277,12 +291,10 @@ impl ShapeAtlas {
         }
     }
 
-    pub fn allocate(&mut self, width: u32, height: u32) -> Option<AtlasRegion> {
-        self.allocator.allocate(width, height)
-    }
-
-    pub fn free(&mut self, region: &AtlasRegion) {
-        self.allocator.free(region);
+    /// The allocator placing regions in this texture — what a retained set
+    /// reconciles against.
+    pub fn allocator(&mut self) -> &mut AtlasAllocator {
+        &mut self.allocator
     }
 
     pub fn occupancy(&self) -> AtlasOccupancy {
