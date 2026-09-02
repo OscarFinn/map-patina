@@ -40,7 +40,7 @@
 library;
 
 import 'dart:ffi';
-import 'dart:typed_data' show Float32List;
+import 'dart:typed_data' show Float32List, Uint8List;
 import 'dart:ui' show Color;
 
 import 'bindings.dart';
@@ -339,6 +339,12 @@ class RecordingMapBindings implements MapBindings {
   @override
   int mapSetHullStyles(int engine, List<HullStyle> styles) {
     _record('mapSetHullStyles', {'engine': engine, 'styles': styles});
+    return MapStatus.ok;
+  }
+
+  @override
+  int mapSetShapes(int engine, Uint8List bytes) {
+    _record('mapSetShapes', {'engine': engine, 'bytes': bytes});
     return MapStatus.ok;
   }
 

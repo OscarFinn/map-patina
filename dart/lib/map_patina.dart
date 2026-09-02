@@ -9,4 +9,6 @@ export 'src/location.dart';
 export 'src/location_puck.dart';
 export 'src/map_view.dart';
 export 'src/patina.dart';
+export 'src/shape_buffer.dart';
+export 'src/shapes.dart';
 export 'src/style.dart';

@@ -10,7 +10,7 @@ library;
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:math' as math;
-import 'dart:typed_data' show Float32List, Float64List;
+import 'dart:typed_data' show Float32List, Float64List, Uint8List;
 import 'dart:ui' show Color;
 
 import 'package:ffi/ffi.dart' show Utf8, Utf8Pointer, StringUtf8Pointer, malloc;
@@ -312,6 +312,11 @@ typedef _MapSetHullStylesNative =
 typedef _MapSetHullStylesDart =
     int Function(Pointer<Void> engine, Pointer<Uint8> styles, int styleCount);
 
+typedef _MapSetShapesNative =
+    Int32 Function(Pointer<Void> engine, Pointer<Uint8> bytes, IntPtr len);
+typedef _MapSetShapesDart =
+    int Function(Pointer<Void> engine, Pointer<Uint8> bytes, int len);
+
 typedef _MapSetLocationNative =
     Int32 Function(
       Pointer<Void> engine,
@@ -551,6 +556,11 @@ abstract class MapBindings {
   /// empty list resets to the engine's built-in default.
   int mapSetHullStyles(int engine, List<HullStyle> styles);
 
+  /// Replaces [engine]'s shape set wholesale from one push buffer -- see
+  /// `encodeShapes`. A zero-count buffer clears the set. Any fault in the
+  /// buffer rejects the whole push, leaving the previous scene standing.
+  int mapSetShapes(int engine, Uint8List bytes);
+
   void mapDestroy(int engine);
 
   /// The last failure message set on this thread by any `map-ffi` call.
@@ -684,6 +694,9 @@ class FfiMapBindings implements MapBindings {
             'map_set_hull_styles',
           )
           .asFunction(),
+      _mapSetShapes = lib
+          .lookup<NativeFunction<_MapSetShapesNative>>('map_set_shapes')
+          .asFunction(),
       _mapDestroy = lib
           .lookup<NativeFunction<_MapDestroyNative>>('map_destroy')
           .asFunction(),
@@ -752,6 +765,7 @@ class FfiMapBindings implements MapBindings {
   final _MapSetPatinaCellsDart _mapSetPatinaCells;
   final _MapSetHullsDart _mapSetHulls;
   final _MapSetHullStylesDart _mapSetHullStyles;
+  final _MapSetShapesDart _mapSetShapes;
   final _MapDestroyDart _mapDestroy;
   final _MapLastErrorDart _mapLastError;
   final _MapSetTileSourceDart _mapSetTileSource;
@@ -1063,6 +1077,20 @@ class FfiMapBindings implements MapBindings {
         view[base + 11] = 0;
       }
       return _mapSetHullStyles(enginePtr, buf, styles.length);
+    } finally {
+      malloc.free(buf);
+    }
+  }
+
+  @override
+  int mapSetShapes(int engine, Uint8List bytes) {
+    final enginePtr = Pointer<Void>.fromAddress(engine);
+    if (bytes.isEmpty) return _mapSetShapes(enginePtr, nullptr, 0);
+
+    final buf = malloc<Uint8>(bytes.length);
+    try {
+      buf.asTypedList(bytes.length).setAll(0, bytes);
+      return _mapSetShapes(enginePtr, buf, bytes.length);
     } finally {
       malloc.free(buf);
     }

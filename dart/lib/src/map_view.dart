@@ -21,6 +21,8 @@ import 'fit.dart';
 import 'hulls.dart';
 import 'location.dart';
 import 'patina.dart';
+import 'shape_buffer.dart';
+import 'shapes.dart';
 import 'style.dart';
 
 /// Cold-path only: engine handoff and surface lifecycle. Never per-frame.
@@ -252,6 +254,11 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
   // app has never called setHullStyles: the default is correct.
   List<HullStyle>? _lastSetHullStyles;
 
+  // Last shape set the app set, reapplied on engineCreated -- a recreated
+  // engine boots with an empty set. Null means the app has never called
+  // setShapes: empty is correct.
+  List<MapShape>? _lastSetShapes;
+
   // Last location fix the app set, reapplied on engineCreated -- a
   // recreated engine boots with no fix (matching how an unset field is
   // already correct across every other cached setter here). Null means no
@@ -388,6 +395,8 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
         if (hulls != null) _writeHulls(hulls);
         final hullStyles = _lastSetHullStyles;
         if (hullStyles != null) _writeHullStyles(hullStyles);
+        final shapes = _lastSetShapes;
+        if (shapes != null) _writeShapes(shapes);
         final location = _lastSetLocation;
         if (location != null) {
           _writeLocation(
@@ -769,6 +778,34 @@ class MapPatinaState extends State<MapPatina> with TickerProviderStateMixin {
         '${MapBindings.instance.lastError()}',
       );
     }
+  }
+
+  // No engine, no-op -- callers already guard on _enginePtr where that
+  // distinction matters (matches _writeStyle).
+  void _writeShapes(List<MapShape> shapes) {
+    final engine = _enginePtr;
+    if (engine == null) return;
+    final status = MapBindings.instance.mapSetShapes(
+      engine,
+      encodeShapes(shapes),
+    );
+    if (status != MapStatus.ok) {
+      debugPrint(
+        'MapPatina: map_set_shapes failed: ${MapBindings.instance.lastError()}',
+      );
+    }
+  }
+
+  /// Replaces the map's shape set wholesale -- see [MapShape]. Remembered and
+  /// reapplied across engine recreation, like [setHulls]. An empty list clears
+  /// the set.
+  void setShapes(List<MapShape> shapes) {
+    _lastSetShapes = shapes;
+    if (_enginePtr == null) return;
+    _writeShapes(shapes);
+    // A shape-set write only shows once a frame renders -- same wake guard
+    // as setStyle/setCamera/setInsets.
+    _requestWake('shapes');
   }
 
   /// Replaces the map's hull style table wholesale. Each [HullStyle] carries

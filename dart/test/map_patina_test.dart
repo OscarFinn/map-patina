@@ -292,6 +292,7 @@ void main() {
       ]);
       state.setHulls([Hull.circle(0, 0, 5)]);
       state.setHullStyles([HullStyle(edge: const Color(0xFFFF0000))]);
+      state.setShapes([MapShape.circle(const LngLat(0, 0), Length.metres(5))]);
 
       bindings.calls.clear();
 
@@ -314,6 +315,34 @@ void main() {
       expect(engineArgOf('mapSetPatinaCells'), 2);
       expect(engineArgOf('mapSetHulls'), 2);
       expect(engineArgOf('mapSetHullStyles'), 2);
+      expect(engineArgOf('mapSetShapes'), 2);
+    });
+  });
+
+  group('setShapes', () {
+    testWidgets('hands the binding the encoded push buffer', (tester) async {
+      final bindings = RecordingMapBindings();
+      final key = GlobalKey<MapPatinaState>();
+      await pumpMapPatina(
+        tester,
+        MapPatina(key: key, cacheDir: 'cache', apiKey: 'key'),
+        bindings: bindings,
+        enginePtr: 3,
+      );
+
+      final shapes = [
+        MapShape.circle(
+          const LngLat(0.004, 51.502),
+          Length.metres(30),
+        ).fills([Fill.solid(const Color(0xFFFF6020))]),
+      ];
+      key.currentState!.setShapes(shapes);
+
+      final call = bindings.calls.singleWhere(
+        (c) => c.method == 'mapSetShapes',
+      );
+      expect(call.args['engine'], 3);
+      expect(call.args['bytes'], encodeShapes(shapes));
     });
   });
 
