@@ -364,6 +364,11 @@ pub struct Engine {
     shape_pass_bgl: wgpu::BindGroupLayout,
     shape_pass_pipeline: RenderPipeline,
     shape_pass_set: Option<shape_pass::ShapePassSet>,
+    /// Last `set_shapes` call's own arguments, kept so the dev bake-density
+    /// dial (`set_bake_texels_across`) can re-run the same push at a new
+    /// count without the caller resupplying it.
+    last_shapes: Vec<Shape>,
+    last_stacks: Vec<StyleStack>,
 
     hull_debug_pipeline: RenderPipeline,
     /// Current hull set's dev debug-outline geometry (vertex buffer, count)
@@ -1307,6 +1312,8 @@ impl Engine {
             shape_pass_bgl: pipelines.shape_pass_bgl,
             shape_pass_pipeline: pipelines.shape_pass_pipeline,
             shape_pass_set: None,
+            last_shapes: Vec::new(),
+            last_stacks: Vec::new(),
 
             hull_debug_pipeline: pipelines.hull_debug_pipeline,
             hull_debug_lines: None,
@@ -1534,6 +1541,9 @@ impl Engine {
     /// and a departed one frees its regions. An empty slice clears everything.
     /// Independent of `set_hulls`. Returns the push's cost for a perf sink.
     pub fn set_shapes(&mut self, shapes: &[Shape], stacks: &[StyleStack]) -> ShapePushStats {
+        self.last_shapes = shapes.to_vec();
+        self.last_stacks = stacks.to_vec();
+
         let geometry: Vec<Hull> = shapes
             .iter()
             .map(|shape| Hull::from(&shape.geometry))
@@ -1625,6 +1635,22 @@ impl Engine {
             )
         });
         stats
+    }
+
+    /// Dev dial: sets the texel count every shape bakes at, drops every
+    /// retained bake and re-pushes the last `set_shapes` call, so the change
+    /// shows at once. With nothing pushed it just stores the count.
+    pub fn set_bake_texels_across(&mut self, texels_across: u32) -> ShapePushStats {
+        self.shape_cache
+            .set_texels_across(texels_across, self.shape_atlas.allocator());
+        let shapes = self.last_shapes.clone();
+        let stacks = self.last_stacks.clone();
+        self.set_shapes(&shapes, &stacks)
+    }
+
+    /// The texel count every shape currently bakes at. Dev surface.
+    pub fn bake_texels_across(&self) -> u32 {
+        self.shape_cache.texels_across()
     }
 
     /// Replaces the engine's location fix wholesale: `None` clears it. The
@@ -3191,6 +3217,45 @@ mod offscreen_tests {
     }
 
     #[test]
+    fn set_bake_texels_across_rebakes_the_last_push_at_the_new_count() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let stacks = vec![demo_stack()];
+        let shapes = vec![
+            square_shape(0.5, 0.5, 1e-4, 0),
+            square_shape(0.5006, 0.5, 1e-4, 0),
+        ];
+        let first = engine.set_shapes(&shapes, &stacks);
+        assert_eq!(first.instances, 2);
+        let old_grid_texels = first.retained.grid_texels;
+
+        let new_count = engine.bake_texels_across() * 2;
+        let stats = engine.set_bake_texels_across(new_count);
+        assert_eq!(engine.bake_texels_across(), new_count);
+        assert_eq!(
+            stats.instances, 2,
+            "the last push re-instances at the new count"
+        );
+        assert_eq!(stats.arrivals, 2, "every retained shape rebakes");
+        assert_ne!(
+            stats.retained.grid_texels, old_grid_texels,
+            "the new count changes how many texels are retained"
+        );
+    }
+
+    #[test]
+    fn set_bake_texels_across_with_nothing_pushed_does_not_panic() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let new_count = engine.bake_texels_across() * 2;
+        let stats = engine.set_bake_texels_across(new_count);
+        assert_eq!(engine.bake_texels_across(), new_count);
+        assert_eq!(stats.shapes, 0);
+        assert_eq!(stats.arrivals, 0);
+        assert_eq!(stats.instances, 0);
+        assert_eq!(stats.retained, shape_cache::ShapeCacheStats::default());
+        assert!(engine.shape_pass_set.is_none());
+    }
+
+    #[test]
     fn a_shape_whose_stack_found_no_row_is_left_unstyled_and_counted() {
         let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
         let shapes = vec![
@@ -3398,28 +3463,28 @@ mod offscreen_tests {
                     drift = drift.max((pixel[0] as f64 - cpu).abs());
                 }
                 assert!(checked > 500, "{name} at brush {brush} covered too little");
-                worst.push((format!("{name}@{brush}"), error, drift, checked));
+                // The read's own hard bound: the nearest of the four texels
+                // sits within a couple of spacings of the query, and this
+                // shape's own texel size fixes how much depth one spacing is
+                // worth.
+                let bound = shape_bake::BAKE_CANDIDATE_ERROR_BOUND_TEXELS * texel / depth;
+                worst.push((format!("{name}@{brush}"), error, drift, checked, bound));
             }
         }
 
-        // The read's own hard bound: the nearest of the four texels sits
-        // within a couple of spacings of the query, and the density fixes how
-        // much depth a spacing is worth.
-        let bound =
-            shape_bake::BAKE_CANDIDATE_ERROR_BOUND_TEXELS / shape_bake::BAKE_TEXELS_PER_DEPTH;
-        for (name, error, drift, checked) in &worst {
+        for (name, error, drift, checked, _) in &worst {
             println!(
                 "readback {name}: worst {error:.5} of depth vs the shape, \
                  {drift:.5} vs the CPU read, over {checked} pixels"
             );
         }
-        for (name, error, drift, _) in &worst {
+        for (name, error, drift, _, bound) in &worst {
             assert!(
                 *drift <= SHADER_MIRROR_SLACK_DEPTH,
                 "{name}: the shader drifted {drift} from the CPU read it mirrors"
             );
             assert!(
-                *error <= bound,
+                *error <= *bound,
                 "{name}: worst depth error {error} exceeds the read's bound {bound}"
             );
         }

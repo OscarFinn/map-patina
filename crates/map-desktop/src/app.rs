@@ -148,6 +148,9 @@ pub struct App {
     // override — what `hull_dials` are re-applied over.
     scene_hulls: Vec<Hull>,
     hull_dials: HullDials,
+    // `-`/`=` keybind state: the shape bake's fixed texel count, seeded from
+    // the engine's own default in `resumed`.
+    bake_texels_across: u32,
 }
 
 /// `HullAlign`'s window-title name — the harness's own display concern, the
@@ -205,6 +208,10 @@ const ALIGN_SEED: HullAlign = HullAlign::Inside;
 const SPREAD_STEP: f64 = 0.05;
 const SPREAD_SEED: f64 = 1.0;
 
+/// Bake-density dial step per key press, and the floor `-` cannot go below.
+const BAKE_TEXELS_ACROSS_STEP: u32 = 4;
+const BAKE_TEXELS_ACROSS_FLOOR: u32 = 4;
+
 impl HullDials {
     /// The stroke fit these dials ask for.
     fn fit(&self) -> HullFit {
@@ -248,6 +255,11 @@ fn outline_title_suffix(enabled: bool) -> &'static str {
     if enabled { " — outlines" } else { "" }
 }
 
+/// Window title suffix for the `-`/`=` bake-density dial.
+fn texels_title_suffix(bake_texels_across: u32) -> String {
+    format!(" — texels {bake_texels_across}")
+}
+
 impl App {
     /// Seconds elapsed since `clock_origin`, or 0 before it is set.
     fn now_secs(&self) -> f64 {
@@ -261,10 +273,11 @@ impl App {
     fn set_title(&self) {
         if let Some(window) = &self.window {
             window.set_title(&format!(
-                "{WINDOW_TITLE_BASE}{}{}{}",
+                "{WINDOW_TITLE_BASE}{}{}{}{}",
                 self.hull_suffix,
                 outline_title_suffix(self.hull_debug_outlines),
                 self.hull_dials.title_suffix(),
+                texels_title_suffix(self.bake_texels_across),
             ));
         }
     }
@@ -352,6 +365,7 @@ impl ApplicationHandler for App {
         // stays blank until the first input event triggers a redraw.
         window.request_redraw();
 
+        self.bake_texels_across = engine.bake_texels_across();
         self.engine = Some(engine);
         self.camera = Some(camera);
         self.inertia = Some(Inertia::new());
@@ -580,6 +594,21 @@ impl ApplicationHandler for App {
                         PhysicalKey::Code(KeyCode::Digit0) => {
                             self.hull_dials = HullDials::default();
                             dials_changed = true;
+                            true
+                        }
+                        PhysicalKey::Code(KeyCode::Minus) => {
+                            self.bake_texels_across = self
+                                .bake_texels_across
+                                .saturating_sub(BAKE_TEXELS_ACROSS_STEP)
+                                .max(BAKE_TEXELS_ACROSS_FLOOR);
+                            let stats = engine.set_bake_texels_across(self.bake_texels_across);
+                            crate::hull_demo::log_push(&stats);
+                            true
+                        }
+                        PhysicalKey::Code(KeyCode::Equal) => {
+                            self.bake_texels_across += BAKE_TEXELS_ACROSS_STEP;
+                            let stats = engine.set_bake_texels_across(self.bake_texels_across);
+                            crate::hull_demo::log_push(&stats);
                             true
                         }
                         _ => false,

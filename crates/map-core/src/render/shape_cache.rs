@@ -14,7 +14,7 @@ use crate::camera::{world_units_per_metre, world_y_to_lat};
 use super::hull_outline::{HullFit, OutlineElement};
 use super::hulls::{Hull, HullAlign, centroid};
 use super::shape_atlas::{AtlasAllocator, AtlasRegion, child_strip_size};
-use super::shape_bake::{BakeGrid, bake, bbox, resolve};
+use super::shape_bake::{BAKE_TEXELS_ACROSS, BakeGrid, bake, bbox, resolve};
 
 /// Real ground distance (metres) the retained set's reference rebases past.
 /// f32 keeps about 24 bits of mantissa, so a coordinate this far out rounds
@@ -135,6 +135,9 @@ pub(super) struct ShapeCache {
     pending: Vec<ShapeKey>,
     unplaced: usize,
     build: ShapeBuildStats,
+    /// The count every retained entry was baked at — `set_texels_across`
+    /// changes it and clears the cache, so nothing is ever a mix of counts.
+    texels_across: u32,
     #[cfg(test)]
     next_build_id: u64,
 }
@@ -147,6 +150,7 @@ impl ShapeCache {
             pending: Vec::new(),
             unplaced: 0,
             build: ShapeBuildStats::default(),
+            texels_across: BAKE_TEXELS_ACROSS,
             #[cfg(test)]
             next_build_id: 0,
         }
@@ -172,6 +176,22 @@ impl ShapeCache {
     /// them, so they are not retained and are retried on the next push.
     pub fn unplaced(&self) -> usize {
         self.unplaced
+    }
+
+    /// The count every retained entry is currently baked at.
+    pub fn texels_across(&self) -> u32 {
+        self.texels_across
+    }
+
+    /// Changes the count, dropping every retained entry and freeing its
+    /// atlas regions (the child strip included) — the next `reconcile`
+    /// rebakes everything at the new count.
+    pub fn set_texels_across(&mut self, texels_across: u32, allocator: &mut AtlasAllocator) {
+        self.texels_across = texels_across;
+        for (_, cached) in self.cache.drain() {
+            cached.regions().for_each(|region| allocator.free(region));
+        }
+        self.pending.clear();
     }
 
     /// What the retained set costs the atlas.
@@ -283,7 +303,7 @@ impl ShapeCache {
                 ..shape.clone()
             };
             let (pieces, outline) = resolve(&local);
-            let built = (bbox(&pieces), bake(&pieces, &outline));
+            let built = (bbox(&pieces), bake(&pieces, &outline, self.texels_across));
             let elapsed = started.elapsed();
             self.build.arrivals += 1;
             self.build.total += elapsed;
@@ -335,7 +355,6 @@ impl ShapeCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::shape_bake::BAKE_TEXELS_PER_DEPTH;
     use crate::render::shape_test_shapes::{hull_with, square_at};
 
     fn build_id_of(cache: &ShapeCache, shape: &Hull) -> u64 {
@@ -343,9 +362,11 @@ mod tests {
     }
 
     /// A square with one corner cut into two corners closer together than a
-    /// texel, so its bake splits there and carries a child strip.
+    /// texel, so its bake splits there and carries a child strip. `half` is
+    /// the square's half-side, so its bbox area is `(2*half)²` — the same
+    /// area-based estimate `resolution` uses for its own texel size.
     fn beveled_square_at(cx: f64, cy: f64, half: f64) -> Hull {
-        let texel = half / BAKE_TEXELS_PER_DEPTH;
+        let texel = 2.0 * half / BAKE_TEXELS_ACROSS as f64;
         let bevel = texel / 3.0;
         let brush = bevel / 3.0;
         hull_with(
@@ -600,5 +621,46 @@ mod tests {
         let pending: Vec<AtlasRegion> = cache.pending_uploads().map(|(r, _, _)| r).collect();
         assert_eq!(pending.len(), 1, "only the arrival needs writing");
         assert_eq!(pending[0], cache.cache[&ShapeKey::from(&b)].region);
+    }
+
+    #[test]
+    fn set_texels_across_clears_the_cache_and_a_same_count_reconcile_rebuilds_nothing() {
+        let a = beveled_square_at(0.0, 0.0, 1.0);
+        let b = beveled_square_at(5.0, 0.0, 1.0);
+        let mut allocator = AtlasAllocator::new();
+        let mut cache = ShapeCache::new();
+        cache.reconcile(&[a.clone(), b.clone()], &mut allocator);
+        let (a_before, b_before) = (build_id_of(&cache, &a), build_id_of(&cache, &b));
+
+        let new_count = cache.texels_across() * 2;
+        cache.set_texels_across(new_count, &mut allocator);
+        assert_eq!(cache.texels_across(), new_count);
+        assert_eq!(cache.stats().shapes, 0, "every entry dropped");
+        assert_eq!(allocator.occupancy().regions, 0, "every region freed");
+
+        cache.reconcile(&[a.clone(), b.clone()], &mut allocator);
+        assert_ne!(
+            build_id_of(&cache, &a),
+            a_before,
+            "a rebuilt at the new count"
+        );
+        assert_ne!(
+            build_id_of(&cache, &b),
+            b_before,
+            "b rebuilt at the new count"
+        );
+        let (a_after, b_after) = (build_id_of(&cache, &a), build_id_of(&cache, &b));
+
+        cache.reconcile(&[a.clone(), b.clone()], &mut allocator);
+        assert_eq!(
+            build_id_of(&cache, &a),
+            a_after,
+            "same count: reused, not rebuilt"
+        );
+        assert_eq!(
+            build_id_of(&cache, &b),
+            b_after,
+            "same count: reused, not rebuilt"
+        );
     }
 }

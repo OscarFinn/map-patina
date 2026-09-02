@@ -311,7 +311,7 @@ pub fn apply(engine: &mut Engine, mode: Mode, hulls: &[Hull], camera: &Camera) {
 }
 
 /// One line per push: what was built, what it is holding, what it draws.
-fn log_push(stats: &ShapePushStats) {
+pub(crate) fn log_push(stats: &ShapePushStats) {
     log::info!(
         "shape push: {} shapes ({} arrivals in {:?}, worst {:?}), {} instances, \
          {} unplaced, {} unstyled | atlas {} regions {}/{} texels, {} bytes up, \
