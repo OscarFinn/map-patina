@@ -1,7 +1,7 @@
 //! Natural-outline construction: the moved polygon stroked by the brush —
 //! the ink as convex pieces, and the ordered loop that bounds them.
 
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 use glam::DVec2;
 
@@ -12,6 +12,12 @@ use super::hulls::{Hull, HullAlign};
 /// path's bbox diagonal plus the brush radius, so a path with no extent of
 /// its own still carries a length scale.
 const EPS_REL: f64 = 1e-9;
+
+/// Radians a measured corner turn may sweep before it reads as a wrong-way
+/// wrap rather than a genuine join. A genuine join at an uneven-brush corner
+/// can run well past a half turn, but a join this close to a full circle is
+/// a tiny wrong-way turn wrapped round, so it is straightened instead.
+const CORNER_WRAP_LIMIT: f64 = 330.0 * PI / 180.0;
 
 /// How the brush sizes itself along the path.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -238,7 +244,8 @@ impl Stroke {
             let shared = span.hub.distance(next.head) <= self.eps
                 && (span.hub_r - next.head_r).abs() <= self.eps;
             let sweep = (angle(next.n) - angle(span.n)).rem_euclid(TAU);
-            if shared && sweep * span.hub_r > self.eps {
+            let wrong_way = sweep > CORNER_WRAP_LIMIT;
+            if shared && !wrong_way && sweep * span.hub_r > self.eps {
                 let start = angle(span.n).rem_euclid(TAU);
                 out.push(OutlineElement::Arc {
                     centre: to_arr(span.hub),
@@ -516,14 +523,28 @@ mod tests {
 
     /// Every structural property a finished loop must hold: elements meet
     /// end-to-start, the last closes onto the first, and arcs sweep forward.
+    /// A corner arc — any arc except a lone point's own full-circle loop —
+    /// never sweeps past `CORNER_WRAP_LIMIT`.
     fn assert_valid_loop(outline: &OutlineLoop, what: &str) {
         let n = outline.elements.len();
         assert!(n > 0, "{what}: empty loop");
+        let lone_circle = n == 1
+            && matches!(outline.elements[0],
+                OutlineElement::Arc { start, end, .. } if end - start >= TAU - TOL);
         for i in 0..n {
             let e = &outline.elements[i];
             if let OutlineElement::Arc { start, end, .. } = *e {
                 assert!(end > start, "{what}: element {i} sweeps {}", end - start);
-                assert!(end - start <= TAU + TOL, "{what}: element {i} over-sweeps");
+                let cap = if lone_circle {
+                    TAU + TOL
+                } else {
+                    CORNER_WRAP_LIMIT
+                };
+                assert!(
+                    end - start <= cap,
+                    "{what}: element {i} over-sweeps at {}",
+                    end - start
+                );
             }
             let gap = ends(e).1.distance(ends(&outline.elements[(i + 1) % n]).0);
             assert!(gap <= TOL, "{what}: element {i} leaves a {gap} gap");
@@ -686,6 +707,50 @@ mod tests {
     }
 
     #[test]
+    fn a_hairline_concave_vertex_does_not_loop() {
+        // B sits a hair inside the line A to C, under eps, so the corner's
+        // measured turn runs the wrong way. A uniform brush keeps the vertex
+        // shared, so the arc branch handles it and must straighten the join.
+        let r = 2.0;
+        let pts = vec![
+            DVec2::new(0.0, 0.0),
+            DVec2::new(10.0, 1e-10),
+            DVec2::new(20.0, 0.0),
+        ];
+        let eps = EPS_REL * (extent(&pts) + r);
+        assert!(
+            1e-10 < eps,
+            "the nudge must sit under the geometry's own eps"
+        );
+        let stroke = Stroke {
+            pts,
+            radii: vec![r, r, r],
+            edges: 3,
+            eps,
+        };
+        let outline = OutlineLoop {
+            elements: stroke.outline(),
+        };
+        assert_valid_loop(&outline, "hairline concave vertex");
+    }
+
+    #[test]
+    fn an_exactly_collinear_vertex_does_not_loop() {
+        // B sits exactly on the line A to C, so the polygon has no area.
+        // Rounding in the two edges' tangent directions alone is enough to
+        // turn the corner the wrong way.
+        let a = [-7.0, -7.0];
+        let b = [-6.5, -6.0];
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let c = [a[0] + 1.3 * d[0], a[1] + 1.3 * d[1]];
+        let ring = vec![a, b, c];
+
+        let path = trace_path(&ring, 0.0);
+        let outline = outline(&path, Brush::new(1.0, 1.0, 0.0), HullFit::Consistent);
+        assert_valid_loop(&outline, "collinear vertex");
+    }
+
+    #[test]
     fn an_uneven_brush_leans_its_tangent_lines_towards_the_narrow_end() {
         // A two-point path stroked wide at one end and narrow at the other:
         // the sides are the two outer tangent lines of the end discs, square
@@ -732,6 +797,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_uneven_brush_keeps_a_genuine_over_half_turn_cap() {
+        // Same uneven two-point path as the leaning-tangent-lines test: the
+        // narrow end pulls both tangent lines toward it, so the wide end's
+        // own cap covers more than half its circle. That's a real join, not
+        // a wrong-way wrap, so it keeps its arc.
+        let (a, b, ra, rb) = (DVec2::ZERO, DVec2::new(4.0, 0.0), 2.0, 1.0);
+        let stroke = Stroke {
+            pts: vec![a, b],
+            radii: vec![ra, rb],
+            edges: 2,
+            eps: 1e-9,
+        };
+        let outline = OutlineLoop {
+            elements: stroke.outline(),
+        };
+        assert!(
+            outline.elements.iter().any(|e| matches!(
+                *e,
+                OutlineElement::Arc { start, end, .. }
+                    if end - start > PI && end - start <= CORNER_WRAP_LIMIT
+            )),
+            "expected a genuine over-half-turn cap arc among {:?}",
+            outline.elements
+        );
     }
 
     #[test]
