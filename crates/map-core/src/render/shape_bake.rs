@@ -60,23 +60,12 @@ pub(super) const NO_ARC: f16 = f16::NEG_ONE;
 /// instead of naming a boundary. Distinct from `NO_ARC` and every index.
 pub(super) const SPLIT: f16 = f16::from_f32_const(-2.0);
 
-/// Samples per axis the split test lays over a texel's cell, corners
-/// included.
-pub(super) const BAKE_SPLIT_SAMPLES_PER_AXIS: u32 = 3;
-
 /// How many times a texel may split. Each level halves the spacing beside a
 /// corner, so the read's two-spacing bound tightens by the same factor.
 pub(super) const BAKE_SPLIT_MAX_LEVELS: u32 = 3;
 
 /// Largest child-block index a half float still holds as an exact integer.
 const BAKE_SPLIT_MAX_BLOCKS: usize = 2048;
-
-/// How much a block has to lower the texel's worst reading, as a fraction of
-/// the texel's own size, to be worth keeping.
-pub(super) const BAKE_SPLIT_MIN_GAIN_TEXELS: f64 = 0.05;
-
-/// Slack on "no worse anywhere": float noise, as a fraction of the texel.
-const BAKE_SPLIT_GAIN_TOLERANCE: f64 = 1e-9;
 
 /// One texel of a bake. `depth` is the signed distance at the texel's centre
 /// normalised by the shape's depth; `arc` says how to read `foot`:
@@ -356,19 +345,23 @@ fn bake_at(
 
     propagate(&mut offset, &mut element_of, w, h);
 
-    // Refine beside the corners: a texel whose cell hides an arc its own
-    // centre does not name gets a block of children at half the spacing.
+    // Every texel, not just the band: a corner's cone reaches outward past
+    // it. Zero cones keeps the nearest edge, one names that arc, two or more
+    // split into children.
     let mut blocks: Vec<[RawChild; 4]> = Vec::new();
     let mut block_of: Vec<Option<usize>> = vec![None; count];
     if splitting {
         for j in 0..h {
             for i in 0..w {
                 let idx = j * w + i;
-                if !needs[idx] {
-                    continue;
+                match name_by_cones(centre(i, j), texel, pieces, elements, depth, &mut blocks) {
+                    ConeNaming::Unchanged => {}
+                    ConeNaming::Named { offset: o, element } => {
+                        offset[idx] = o;
+                        element_of[idx] = Some(element);
+                    }
+                    ConeNaming::Split(block) => block_of[idx] = Some(block),
                 }
-                block_of[idx] =
-                    refine(centre(i, j), texel, 1, pieces, elements, depth, &mut blocks);
             }
         }
     }
@@ -465,114 +458,139 @@ pub(super) fn child_offset(k: usize) -> DVec2 {
     DVec2::new((k % 2) as f64 - 0.5, 0.5 - (k / 2) as f64) * 0.5
 }
 
-/// The split test's samples over a cell of side `size` around `centre`,
-/// corners included, each with its nearest boundary point and element.
-fn cell_samples(
+/// Whether the cell of side `size` at `centre` overlaps an arc's cone: the
+/// wedge from `arc_centre` through `[start, end]`, any distance outward.
+/// They overlap when a cell corner lies in the wedge, a bounding ray
+/// crosses a cell side, or the apex lies inside the cell.
+fn arc_cone_overlaps_cell(
+    arc_centre: DVec2,
+    start: f64,
+    end: f64,
     centre: DVec2,
     size: f64,
-    elements: &[OutlineElement],
-) -> Vec<(DVec2, DVec2, usize)> {
-    let steps = BAKE_SPLIT_SAMPLES_PER_AXIS.max(2);
-    let fraction = |step: u32| step as f64 / (steps - 1) as f64 - 0.5;
-    let mut samples = Vec::with_capacity((steps * steps) as usize);
-    for row in 0..steps {
-        for column in 0..steps {
-            let p = centre + DVec2::new(fraction(column), fraction(row)) * size;
-            let (foot, element) = outline_closest_indexed(p, elements);
-            samples.push((p, foot, element));
-        }
+) -> bool {
+    let half = size * 0.5;
+    let min = centre - DVec2::splat(half);
+    let max = centre + DVec2::splat(half);
+    if (min.x..=max.x).contains(&arc_centre.x) && (min.y..=max.y).contains(&arc_centre.y) {
+        return true;
     }
-    samples
+
+    let corners = [
+        DVec2::new(min.x, min.y),
+        DVec2::new(max.x, min.y),
+        DVec2::new(max.x, max.y),
+        DVec2::new(min.x, max.y),
+    ];
+    let in_cone = |p: DVec2| {
+        let angle = (p - arc_centre).y.atan2((p - arc_centre).x);
+        (angle - start).rem_euclid(TAU) <= end - start
+    };
+    if corners.iter().any(|&c| in_cone(c)) {
+        return true;
+    }
+
+    let edges = [
+        (corners[0], corners[1]),
+        (corners[1], corners[2]),
+        (corners[2], corners[3]),
+        (corners[3], corners[0]),
+    ];
+    let ray_crosses = |dir: DVec2| {
+        edges
+            .iter()
+            .any(|&(a, b)| ray_crosses_segment(arc_centre, dir, a, b))
+    };
+    ray_crosses(DVec2::new(start.cos(), start.sin()))
+        || ray_crosses(DVec2::new(end.cos(), end.sin()))
 }
 
-/// The value a texel naming `element` reports at `p`: the read's two
-/// branches, tangent line or circle, computed before the arc table exists.
-fn element_support(
-    element: &OutlineElement,
-    foot: DVec2,
-    centre: DVec2,
-    inside: bool,
-    pieces: &[Piece],
-    p: DVec2,
-) -> f64 {
-    if let OutlineElement::Arc {
-        centre: arc,
-        radius,
-        start,
-        end,
-    } = *element
-    {
-        let arc = DVec2::from(arc);
-        let signed = if coverage(arc, pieces) > 0.0 {
-            radius
-        } else {
-            -radius
-        };
-        return arc_value(arc, signed, start, end, p);
+/// Whether the ray from `origin` along unit `dir` (`t >= 0`) crosses the
+/// segment `a`-`b`.
+fn ray_crosses_segment(origin: DVec2, dir: DVec2, a: DVec2, b: DVec2) -> bool {
+    let along = b - a;
+    let to_a = a - origin;
+    let denom = along.perp_dot(dir);
+    if denom.abs() < 1e-12 {
+        return false;
     }
-    let offset = foot - centre;
-    if offset.length() < BAKE_FOOTPOINT_DIRECTION_MIN_TEXELS {
-        return p.distance(foot);
-    }
-    let inward = offset.normalize() * if inside { -1.0 } else { 1.0 };
-    (p - foot).dot(inward)
+    let t = along.perp_dot(to_a) / denom;
+    let u = dir.perp_dot(to_a) / denom;
+    t >= 0.0 && (0.0..=1.0).contains(&u)
 }
 
-/// One texel's own value at `p`, given where its centre sits.
-fn own_support(
-    centre: DVec2,
-    foot: DVec2,
-    element: usize,
-    pieces: &[Piece],
-    elements: &[OutlineElement],
-    p: DVec2,
-) -> f64 {
-    let inside = coverage(centre, pieces) > 0.0;
-    element_support(&elements[element], foot, centre, inside, pieces, p)
+/// Every arc element whose cone overlaps the cell at `centre`/`size`, by
+/// index into `elements`.
+fn cones_over_cell(centre: DVec2, size: f64, elements: &[OutlineElement]) -> Vec<usize> {
+    elements
+        .iter()
+        .enumerate()
+        .filter_map(|(index, element)| {
+            let OutlineElement::Arc {
+                centre: arc,
+                start,
+                end,
+                ..
+            } = *element
+            else {
+                return None;
+            };
+            arc_cone_overlaps_cell(DVec2::from(arc), start, end, centre, size).then_some(index)
+        })
+        .collect()
 }
 
-/// What the read's descent into the block at `index` reports at `p`, with
-/// `centre` and `size` the splitting texel's own — the bake-side mirror of
-/// `resolved_texel` plus `texel_support`, on values not yet stored.
-fn block_support(
-    blocks: &[[RawChild; 4]],
-    index: usize,
+/// What a grid texel's own cone test decides: leave it as the plain
+/// nearest-edge pass already left it, force it onto one arc, or hand back
+/// the block its 2x2 children split into.
+enum ConeNaming {
+    Unchanged,
+    Named { offset: DVec2, element: usize },
+    Split(usize),
+}
+
+/// One grid texel's cone decision. A one-cone texel's footpoint is measured
+/// against that arc, so the read's arc branch serves every pixel near the
+/// corner; the nearest-edge footpoint it already holds is kept otherwise.
+fn name_by_cones(
     centre: DVec2,
     size: f64,
     pieces: &[Piece],
     elements: &[OutlineElement],
-    p: DVec2,
-) -> f64 {
-    let (mut index, mut centre, mut size) = (index, centre, size);
-    loop {
-        let k = 2 * usize::from(p.y < centre.y) + usize::from(p.x >= centre.x);
-        let child = blocks[index][k];
-        centre += child_offset(k) * size;
-        size *= 0.5;
-        match child.block {
-            Some(next) => index = next,
-            None => {
-                return element_support(
-                    &elements[child.element],
-                    centre + child.offset * size,
-                    centre,
-                    child.depth >= 0.0,
-                    pieces,
-                    p,
-                );
+    depth: f64,
+    blocks: &mut Vec<[RawChild; 4]>,
+) -> ConeNaming {
+    let cones = cones_over_cell(centre, size, elements);
+    match cones.len() {
+        0 => ConeNaming::Unchanged,
+        1 => {
+            let element = cones[0];
+            let foot = element_closest(centre, &elements[element]);
+            ConeNaming::Named {
+                offset: (foot - centre) / size,
+                element,
             }
         }
+        _ => {
+            let index = blocks.len();
+            blocks.push(Default::default());
+            let child_size = size * 0.5;
+            let mut block = [RawChild::default(); 4];
+            for (k, child) in block.iter_mut().enumerate() {
+                let p = centre + child_offset(k) * size;
+                *child = refine(p, child_size, 1, pieces, elements, depth, blocks);
+            }
+            blocks[index] = block;
+            ConeNaming::Split(index)
+        }
     }
 }
 
-/// The block of four children under the texel at `centre`, or `None` where
-/// it stays whole. A texel splits when a rounded corner crosses its cell
-/// that its own centre does not name; only corners trigger it, since a
-/// straight edge gives the same tangent line from any footpoint on it.
-///
-/// A child replaces the texel's candidate rather than joining it, so a block
-/// is kept only where it reads no higher than the texel anywhere in the
-/// cell, and lower by `BAKE_SPLIT_MIN_GAIN_TEXELS` somewhere.
+/// One cell's reading, and its block of children where two or more cones
+/// overlap it: each quarter is tested the same way, down to
+/// `BAKE_SPLIT_MAX_LEVELS`. At the cap a cell names the cone nearest its
+/// centre.
+#[allow(clippy::too_many_arguments)]
 fn refine(
     centre: DVec2,
     size: f64,
@@ -581,55 +599,60 @@ fn refine(
     elements: &[OutlineElement],
     depth: f64,
     blocks: &mut Vec<[RawChild; 4]>,
-) -> Option<usize> {
-    let (own_foot, own_element) = outline_closest_indexed(centre, elements);
-    let samples = cell_samples(centre, size, elements);
-    let hides_a_corner = samples.iter().any(|&(_, _, element)| {
-        element != own_element && matches!(elements[element], OutlineElement::Arc { .. })
-    });
-    if !hides_a_corner {
-        return None;
-    }
+) -> RawChild {
+    let (global_foot, global_element) = outline_closest_indexed(centre, elements);
+    let distance = centre.distance(global_foot);
+    let signed = if coverage(centre, pieces) > 0.0 {
+        distance
+    } else {
+        -distance
+    };
+    let depth_norm = signed / depth;
 
-    let index = blocks.len();
-    blocks.push(Default::default());
-    let child_size = size * 0.5;
-    let mut block = [RawChild::default(); 4];
-    for (k, child) in block.iter_mut().enumerate() {
-        let p = centre + child_offset(k) * size;
-        let (foot, element) = outline_closest_indexed(p, elements);
-        let distance = p.distance(foot);
-        let signed = if coverage(p, pieces) > 0.0 {
-            distance
-        } else {
-            -distance
-        };
-        *child = RawChild {
-            offset: (foot - p) / child_size,
-            element,
-            depth: signed / depth,
-            block: (level < BAKE_SPLIT_MAX_LEVELS)
-                .then(|| refine(p, child_size, level + 1, pieces, elements, depth, blocks))
-                .flatten(),
-        };
-    }
-    blocks[index] = block;
-
-    let mut gain = 0.0f64;
-    for &(p, _, _) in &samples {
-        let whole = own_support(centre, own_foot, own_element, pieces, elements, p);
-        let split = block_support(blocks, index, centre, size, pieces, elements, p);
-        if split > whole + BAKE_SPLIT_GAIN_TOLERANCE * size {
-            blocks.truncate(index);
-            return None;
+    let cones = cones_over_cell(centre, size, elements);
+    if cones.len() >= 2 && level < BAKE_SPLIT_MAX_LEVELS {
+        let index = blocks.len();
+        blocks.push(Default::default());
+        let child_size = size * 0.5;
+        let mut block = [RawChild::default(); 4];
+        for (k, child) in block.iter_mut().enumerate() {
+            let p = centre + child_offset(k) * size;
+            *child = refine(p, child_size, level + 1, pieces, elements, depth, blocks);
         }
-        gain = gain.max(whole - split);
+        blocks[index] = block;
+        // The block is what a split texel points at; its own offset and
+        // element are meaningless and never read.
+        return RawChild {
+            offset: DVec2::ZERO,
+            element: 0,
+            depth: depth_norm,
+            block: Some(index),
+        };
     }
-    if gain < BAKE_SPLIT_MIN_GAIN_TEXELS * size {
-        blocks.truncate(index);
-        return None;
+
+    let element = match cones.len() {
+        0 => global_element,
+        1 => cones[0],
+        _ => cones
+            .into_iter()
+            .min_by(|&a, &b| {
+                let da = element_closest(centre, &elements[a]).distance_squared(centre);
+                let db = element_closest(centre, &elements[b]).distance_squared(centre);
+                da.total_cmp(&db)
+            })
+            .expect("two or more cones matched"),
+    };
+    let foot = if element == global_element {
+        global_foot
+    } else {
+        element_closest(centre, &elements[element])
+    };
+    RawChild {
+        offset: (foot - centre) / size,
+        element,
+        depth: depth_norm,
+        block: None,
     }
-    Some(index)
 }
 
 /// The grid's arc table and the index each outline element stores in its
@@ -1198,6 +1221,7 @@ pub(super) fn outline_distance(p: DVec2, elements: &[OutlineElement]) -> f64 {
 mod tests {
     use super::verify::*;
     use super::*;
+    use crate::camera::{world_units_per_metre, world_y_to_lat};
     use crate::render::hull_outline::HullFit;
     use crate::render::hulls::HullAlign;
     use crate::render::shape_atlas::{ATLAS_MAX_REGION_AXIS, AtlasAllocator};
@@ -1210,6 +1234,10 @@ mod tests {
         let (pieces, elements) = resolve(hull);
         bake(&pieces, &elements).expect("a hull with ink and depth bakes")
     }
+
+    /// Worst rim error the harness decagon sweep allows, in metres: about
+    /// one screen pixel at zoom 18, the visible-error pass mark.
+    const BAKE_RIM_TOLERANCE_M: f64 = 0.25;
 
     /// Brush radii the bake tests sweep over, hairline to heavy. The heavy
     /// end is where corners round into arcs several texels across.
@@ -1235,6 +1263,194 @@ mod tests {
             }
         }
         hulls
+    }
+
+    /// Four cases the cone test has to get right: a cell with a corner
+    /// inside the wedge, a cell only a bounding ray crosses, a cell holding
+    /// the wedge's own apex, and a cell nowhere near it.
+    #[test]
+    fn cone_overlap_cases() {
+        let start = 0.0;
+        let end = std::f64::consts::FRAC_PI_2;
+
+        // A corner inside the cone: the cell sits squarely in the wedge.
+        assert!(arc_cone_overlaps_cell(
+            DVec2::ZERO,
+            start,
+            end,
+            DVec2::new(5.0, 5.0),
+            2.0
+        ));
+
+        // Crossed by one bounding ray only: a hairline wedge (89-91 deg)
+        // pointing up from an apex below the cell puts the cell's own
+        // centre in the cone while every corner falls just outside either
+        // side of it.
+        let apex = DVec2::new(0.0, -10.0);
+        let narrow_start = 89f64.to_radians();
+        let narrow_end = 91f64.to_radians();
+        assert!(arc_cone_overlaps_cell(
+            apex,
+            narrow_start,
+            narrow_end,
+            DVec2::ZERO,
+            2.0
+        ));
+
+        // The wedge's own apex inside the cell: covered regardless of angle.
+        assert!(arc_cone_overlaps_cell(
+            DVec2::new(0.2, 0.3),
+            start,
+            end,
+            DVec2::ZERO,
+            5.0
+        ));
+
+        // Nowhere near it: the cell sits in the opposite quadrant.
+        assert!(!arc_cone_overlaps_cell(
+            DVec2::ZERO,
+            start,
+            end,
+            DVec2::new(-10.0, -10.0),
+            1.0
+        ));
+    }
+
+    /// The harness decagon as the hull demo builds it: centre (0.5, 0.5)
+    /// world units, 10 points on a 300 m circle with `y` flipped, inside
+    /// align, adjusting fit. Every corner's cone is sampled at 0.25 m out to
+    /// two texels from the rim, at every brush the dial can reach.
+    #[test]
+    fn the_harness_decagon_reads_every_corner_within_tolerance() {
+        let centre = DVec2::new(0.5, 0.5);
+        let world_per_m = world_units_per_metre(world_y_to_lat(centre.y));
+        let points = 10;
+        let radius_m = 300.0;
+        let ring: Vec<[f64; 2]> = (0..points)
+            .map(|i| {
+                let a = i as f64 * TAU / points as f64;
+                [
+                    centre.x + radius_m * a.cos() * world_per_m,
+                    centre.y - radius_m * a.sin() * world_per_m,
+                ]
+            })
+            .collect();
+        let step = 0.25 * world_per_m;
+
+        let mut brush_m = 2.0;
+        while brush_m <= 70.0 + 1e-9 {
+            let hull = hull_with(ring.clone(), brush_m * world_per_m);
+            let (pieces, elements) = resolve(&hull);
+            let grid = bake(&pieces, &elements).expect("the decagon bakes");
+            let reach = 2.0 * grid.texel;
+
+            let mut worst_m = 0.0f64;
+            for &[vx, vy] in &ring {
+                let vertex = DVec2::new(vx, vy);
+                let inward = (centre - vertex).normalize();
+                let mut t = 0.0;
+                while t <= reach + 1e-9 {
+                    let p = vertex + inward * t;
+                    let analytic = analytic_distance(p, &pieces, &elements);
+                    let got = candidate_distance(&grid, p);
+                    let error_m = (got - analytic).abs() / world_per_m;
+                    worst_m = worst_m.max(error_m);
+                    assert!(
+                        error_m <= BAKE_RIM_TOLERANCE_M,
+                        "brush {brush_m}: corner {vertex} at t={t}: read {got}, analytic \
+                         {analytic}, error {error_m} m exceeds {BAKE_RIM_TOLERANCE_M} m"
+                    );
+                    t += step;
+                }
+            }
+            println!("brush {brush_m:>5}: worst rim error {worst_m:.4} m");
+            brush_m += 2.0;
+        }
+    }
+
+    /// Every leaf texel whose cell overlaps exactly one cone stores that
+    /// arc's index: the property the read relies on to serve every pixel
+    /// near a corner from a single candidate, checked directly against the
+    /// stored channel.
+    #[test]
+    fn a_single_cone_leaf_names_that_arc() {
+        let mut single_cone = 0;
+        for hull in sweep_hulls() {
+            let (_, elements) = resolve(&hull);
+            let Some(grid) = bake_from(&hull) else {
+                continue;
+            };
+            let slack = half_float_slack(&grid);
+            for (texel, texel_centre, size) in leaves(&grid) {
+                // `cones` names elements (indices into the outline); the
+                // stored channel names table slots. Compare the geometry the
+                // two agree on, not the numbers.
+                let cones = cones_over_cell(texel_centre, size, &elements);
+                if cones.len() != 1 {
+                    continue;
+                }
+                let OutlineElement::Arc {
+                    centre: want_centre,
+                    radius: want_radius,
+                    start: want_start,
+                    end: want_end,
+                } = elements[cones[0]]
+                else {
+                    continue;
+                };
+                single_cone += 1;
+                let stored = texel.arc.to_f64();
+                assert!(
+                    stored >= 0.0 && (stored as usize) < grid.arcs.len(),
+                    "leaf at {texel_centre} overlaps one arc but stores {stored}"
+                );
+                let (got_centre, got_radius) = arc_in_world(&grid, &grid.arcs[stored as usize]);
+                let stored_arc = grid.arcs[stored as usize];
+                assert!(
+                    got_centre.distance(DVec2::from(want_centre)) <= slack
+                        && (got_radius - want_radius).abs() <= slack
+                        && (stored_arc.start as f64 - want_start).abs() < 1e-4
+                        && (stored_arc.end as f64 - want_end).abs() < 1e-4,
+                    "leaf at {texel_centre} overlaps arc at {want_centre:?} r={want_radius} but \
+                     stores a different one at {got_centre} r={got_radius}"
+                );
+            }
+        }
+        assert!(
+            single_cone > 100,
+            "the sweep has to reach single-cone leaves"
+        );
+    }
+
+    /// Two corners closer together than a texel force a split: the cell
+    /// can't overlap just one cone, so it recurses into children, and no
+    /// leaf child overlaps more than one.
+    #[test]
+    fn close_corners_split_until_each_leaf_sees_one_cone() {
+        let half = 200.0;
+        let bevel = 15.0;
+        let ring = vec![
+            [-half, -half],
+            [half, -half],
+            [half, half - bevel],
+            [half - bevel, half],
+            [-half, half],
+        ];
+        let hull = hull_with(ring, 6.0);
+        let (pieces, elements) = resolve(&hull);
+        let grid = bake(&pieces, &elements).expect("the beveled square bakes");
+        assert!(
+            !grid.children.is_empty(),
+            "two close corners in one cell have to force a split"
+        );
+        for (_, texel_centre, size) in leaves(&grid) {
+            let cones = cones_over_cell(texel_centre, size, &elements);
+            assert!(
+                cones.len() <= 1,
+                "leaf at {texel_centre} still overlaps {} cones",
+                cones.len()
+            );
+        }
     }
 
     /// The probe sweep over every shape family at `BAKE_TEXELS_PER_DEPTH`
@@ -1857,23 +2073,21 @@ mod tests {
             .find(|&(i, j)| grid.value(i, j).arc.to_f64() == index as f64)
     }
 
-    /// A stored index names the corner the texel's own footpoint sits on, and
-    /// nothing else names a corner at all.
+    /// A stored index names the corner the texel's own footpoint sits on.
     #[test]
     fn an_arc_index_names_the_corner_the_footpoint_sits_on() {
         for hull in heavy_brush_hulls() {
-            let (_, elements) = resolve(&hull);
             let Some(grid) = bake_from(&hull) else {
                 continue;
             };
             let mut on_arcs = 0;
             // Children carry indices of their own, so the walk covers every
-            // texel a read can land on, not just the grid's own.
+            // texel a read can land on. A one-cone texel's footpoint lies on
+            // its named arc's circle, not necessarily at the outline's
+            // nearest point.
             for (texel, centre, size) in leaves(&grid) {
                 let stored = texel.arc.to_f64();
                 let foot = texel_footpoint(&texel, centre, size);
-                let (_, element) = outline_closest_indexed(foot, &elements);
-                let on_arc = matches!(elements[element], OutlineElement::Arc { .. });
                 if stored < 0.0 {
                     assert_eq!(stored, NO_ARC.to_f64(), "a leaf is NO_ARC or an index");
                     continue;
@@ -1882,10 +2096,6 @@ mod tests {
                 assert!(
                     (stored as usize) < grid.arcs.len(),
                     "the texel at {centre} indexes past the arc table"
-                );
-                assert!(
-                    on_arc,
-                    "the texel at {centre} names an arc but points at an edge"
                 );
                 let arc = grid.arcs[stored as usize];
                 let (arc_centre, radius) = arc_in_world(&grid, &arc);

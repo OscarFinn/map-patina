@@ -335,10 +335,29 @@ impl ShapeCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::shape_test_shapes::{fits_rings, hull_with, square_at};
+    use crate::render::shape_bake::BAKE_TEXELS_PER_DEPTH;
+    use crate::render::shape_test_shapes::{hull_with, square_at};
 
     fn build_id_of(cache: &ShapeCache, shape: &Hull) -> u64 {
         cache.cache[&ShapeKey::from(shape)].build_id
+    }
+
+    /// A square with one corner cut into two corners closer together than a
+    /// texel, so its bake splits there and carries a child strip.
+    fn beveled_square_at(cx: f64, cy: f64, half: f64) -> Hull {
+        let texel = half / BAKE_TEXELS_PER_DEPTH;
+        let bevel = texel / 3.0;
+        let brush = bevel / 3.0;
+        hull_with(
+            vec![
+                [cx - half, cy - half],
+                [cx + half, cy - half],
+                [cx + half, cy + half - bevel],
+                [cx + half - bevel, cy + half],
+                [cx - half, cy + half],
+            ],
+            brush,
+        )
     }
 
     /// Every stored half of a grid — depth, footpoint, arc index and block
@@ -468,14 +487,9 @@ mod tests {
 
     #[test]
     fn a_rebase_translates_the_grid_and_leaves_its_bytes_identical() {
-        let ring = fits_rings()[2].1.clone();
-        let scale = 1e-5; // a hexagon small enough to sit in one map region
-        let background = hull_with(
-            ring.iter()
-                .map(|&[x, y]| [0.5 + x * scale, 0.5 + y * scale])
-                .collect(),
-            20.0 * scale,
-        );
+        // A beveled square, small enough to sit in one map region, whose cut
+        // corner forces a split so the rebase carries the child strip too.
+        let background = beveled_square_at(0.5, 0.5, 200.0 * 1e-5);
         let mut allocator = AtlasAllocator::new();
         let mut cache = ShapeCache::new();
         cache.reconcile(std::slice::from_ref(&background), &mut allocator);
@@ -536,8 +550,10 @@ mod tests {
 
     #[test]
     fn stats_count_the_retained_shapes_and_their_texels() {
-        let a = square_at(0.0, 0.0, 1.0, 0.2);
-        let b = square_at(5.0, 0.0, 1.0, 0.2);
+        // Beveled squares, their cut corners forced into a split, so the
+        // strip texels the occupancy check counts actually exist.
+        let a = beveled_square_at(0.0, 0.0, 1.0);
+        let b = beveled_square_at(5.0, 0.0, 1.0);
         let mut allocator = AtlasAllocator::new();
         let mut cache = ShapeCache::new();
         cache.reconcile(&[a.clone(), b.clone()], &mut allocator);
