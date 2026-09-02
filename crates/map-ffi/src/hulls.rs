@@ -8,9 +8,9 @@ use crate::error::MapStatus;
 use crate::perf;
 
 /// Longitude validation bound (deg): the full range.
-const LNG_MAX_DEG: f64 = 180.0;
+pub(crate) const LNG_MAX_DEG: f64 = 180.0;
 /// Latitude validation bound (deg): Web Mercator's own span.
-const LAT_MAX_DEG: f64 = 85.06;
+pub(crate) const LAT_MAX_DEG: f64 = 85.06;
 /// `map_set_hull_styles`' table size cap — matches `Hull::style`'s u8 range.
 const MAX_STYLE_COUNT: usize = 256;
 /// `map_set_hulls`' per-hull point cap (plan D2): the hull pass's storage
@@ -45,7 +45,7 @@ fn turn(p1: [f64; 2], p2: [f64; 2], p3: [f64; 2]) -> Turn {
 
 /// Every consecutive-edge cross product one sign (zero/collinear allowed) —
 /// a convex ring never turns both left and right.
-fn is_convex(ring: &[[f64; 2]]) -> bool {
+pub(crate) fn is_convex(ring: &[[f64; 2]]) -> bool {
     let n = ring.len();
     let mut seen: Option<Turn> = None;
     for i in 0..n {
@@ -66,7 +66,7 @@ fn is_convex(ring: &[[f64; 2]]) -> bool {
 /// precedent: the old `BAND_DEPTH_M` conversion). `ring_deg` is the hull's
 /// boundary in lng/lat degrees, before world conversion. `map_set_hulls`
 /// applies this to a hull's brush going in.
-fn hull_metre_factor(ring_deg: &[[f64; 2]]) -> f64 {
+pub(crate) fn ring_metre_factor(ring_deg: &[[f64; 2]]) -> f64 {
     let centroid_lat: f64 =
         ring_deg.iter().map(|&[_, lat]| lat).sum::<f64>() / ring_deg.len() as f64;
     world_units_per_metre(centroid_lat)
@@ -229,7 +229,7 @@ fn validate_hulls(
         if n >= 3 && !is_convex(&ring) {
             return Err(format!("map_set_hulls: ring at hull {i} is not convex"));
         }
-        let factor = hull_metre_factor(&ring);
+        let factor = ring_metre_factor(&ring);
         let align = match aligns[i] {
             0 => HullAlign::Inside,
             1 => HullAlign::Centre,
@@ -751,7 +751,7 @@ mod tests {
         // K < 3 rejects a zero brush regardless of align — a bare skeleton
         // has no area under any of the three.
         let boundaries = vec![0.0, 0.0];
-        let expected_brush = hull_metre_factor(&[[0.0, 0.0]]); // brush_m 1.0
+        let expected_brush = ring_metre_factor(&[[0.0, 0.0]]); // brush_m 1.0
         for byte in [0u8, 1, 2] {
             let dials = HullDials {
                 aligns: &[byte],

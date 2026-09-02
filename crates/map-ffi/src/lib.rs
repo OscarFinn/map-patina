@@ -8,6 +8,7 @@ mod hulls;
 mod location;
 mod patina;
 mod perf;
+mod shapes;
 mod style;
 
 #[cfg(target_os = "android")]
@@ -149,6 +150,19 @@ impl std::fmt::Display for InsidePassSplit {
     }
 }
 
+/// The optional `"shape_us"` field of `gpu_pass_stages` — absent on a frame
+/// whose shape pass drew nothing and so wrote no end timestamp.
+struct ShapePassUs(Option<u64>);
+
+impl std::fmt::Display for ShapePassUs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(shape) => write!(f, r#","shape_us":{shape}"#),
+            None => Ok(()),
+        }
+    }
+}
+
 /// The frame a `gpu_pass_stages` line reports: `frame_lag` frames back from
 /// this call's counter value.
 fn gpu_pass_measured_frame(current: u64, frame_lag: u32) -> u64 {
@@ -242,7 +256,7 @@ pub unsafe extern "C" fn map_render(engine: *mut MapEngine) -> i32 {
         if e.perf_logging {
             let t = e.engine.last_frame_timings();
             perf::perf_line(format_args!(
-                r#"{{"metric":"frame_stages","frame":{},"prepare_us":{},"tile_upload_us":{},"tile_upload_n":{},"strength_us":{},"hull_us":{},"basemap_us":{},"surface_acquire_us":{},"submit_present_us":{},"clock":"rust_instant"}}"#,
+                r#"{{"metric":"frame_stages","frame":{},"prepare_us":{},"tile_upload_us":{},"tile_upload_n":{},"strength_us":{},"hull_us":{},"basemap_us":{},"shape_us":{},"surface_acquire_us":{},"submit_present_us":{},"clock":"rust_instant"}}"#,
                 frame,
                 t.prepare_frame.as_micros(),
                 t.tile_upload.as_micros(),
@@ -250,6 +264,7 @@ pub unsafe extern "C" fn map_render(engine: *mut MapEngine) -> i32 {
                 t.strength_pass.as_micros(),
                 t.hull_pass.as_micros(),
                 t.basemap_pass.as_micros(),
+                t.shape_pass.as_micros(),
                 t.surface_acquire.as_micros(),
                 t.submit_and_present.as_micros(),
             ));
@@ -277,12 +292,13 @@ pub unsafe extern "C" fn map_render(engine: *mut MapEngine) -> i32 {
             && let Some(gpu) = e.engine.last_gpu_pass_timings()
         {
             perf::perf_line(format_args!(
-                r#"{{"metric":"gpu_pass_stages","frame":{},"frame_lag":{},"strength_hull_us":{},"basemap_us":{},"frame_total_us":{}{},"clock":"gpu_ts"}}"#,
+                r#"{{"metric":"gpu_pass_stages","frame":{},"frame_lag":{},"strength_hull_us":{},"basemap_us":{},"frame_total_us":{}{}{},"clock":"gpu_ts"}}"#,
                 gpu_pass_measured_frame(frame, gpu.frame_lag),
                 gpu.frame_lag,
                 gpu.strength_hull_us,
                 gpu.basemap_us,
                 gpu.frame_total_us,
+                ShapePassUs(gpu.shape_us),
                 InsidePassSplit(gpu.strength_us, gpu.hull_us),
             ));
         }
@@ -837,12 +853,13 @@ mod tests {
     /// formatting is checked without a device.
     fn gpu_pass_stages_line(frame: u64, gpu: map_core::render::GpuPassTimings) -> String {
         format!(
-            r#"{{"metric":"gpu_pass_stages","frame":{},"frame_lag":{},"strength_hull_us":{},"basemap_us":{},"frame_total_us":{}{},"clock":"gpu_ts"}}"#,
+            r#"{{"metric":"gpu_pass_stages","frame":{},"frame_lag":{},"strength_hull_us":{},"basemap_us":{},"frame_total_us":{}{}{},"clock":"gpu_ts"}}"#,
             frame,
             gpu.frame_lag,
             gpu.strength_hull_us,
             gpu.basemap_us,
             gpu.frame_total_us,
+            ShapePassUs(gpu.shape_us),
             InsidePassSplit(gpu.strength_us, gpu.hull_us),
         )
     }
@@ -883,8 +900,23 @@ mod tests {
         );
         assert_eq!(
             line,
-            r#"{"metric":"gpu_pass_stages","frame":41,"frame_lag":1,"strength_hull_us":600,"basemap_us":2500,"frame_total_us":3200,"strength_us":400,"hull_us":200,"clock":"gpu_ts"}"#
+            r#"{"metric":"gpu_pass_stages","frame":41,"frame_lag":1,"strength_hull_us":600,"basemap_us":2500,"frame_total_us":3200,"shape_us":900,"strength_us":400,"hull_us":200,"clock":"gpu_ts"}"#
         );
+    }
+
+    #[test]
+    fn gpu_pass_stages_reports_the_shape_pass_only_on_a_frame_that_drew_one() {
+        let timings = |shape_us| map_core::render::GpuPassTimings {
+            frame_lag: 1,
+            strength_hull_us: 600,
+            basemap_us: 2500,
+            shape_us,
+            frame_total_us: 3200,
+            strength_us: None,
+            hull_us: None,
+        };
+        assert!(gpu_pass_stages_line(9, timings(Some(150))).contains(r#""shape_us":150"#));
+        assert!(!gpu_pass_stages_line(9, timings(None)).contains("shape_us"));
     }
 
     #[test]
@@ -1084,8 +1116,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_shape_push_lines_are_json() {
+        let stats = map_core::render::ShapePushStats {
+            shapes: 2,
+            fills_dropped: 1,
+            strokes_dropped: 2,
+            unstyled: 3,
+            ..Default::default()
+        };
+        assert!(json_check::is_json(&shapes::shape_push_line(4, &stats)));
+        let dropped = shapes::shape_push_dropped_line(4, &stats).expect("a cap bit");
+        assert!(json_check::is_json(&dropped));
+    }
+
     /// Drives a real engine through every perf emission site (render, hull
-    /// build, hull style bake) with a real file sink, then parses every
+    /// build, hull style bake, shape push) with a real file sink, then parses every
     /// line the sink wrote back with `json_check` — jsonl has no wrapping
     /// array or line-to-line separator to get subtly wrong, so this is the
     /// one end-to-end check that the hand-formatted `format!` strings above
@@ -1146,6 +1192,11 @@ mod tests {
         let style_bytes = [0u8; 12];
         unsafe {
             hulls::map_set_hull_styles(&mut e, style_bytes.as_ptr(), 1);
+        }
+
+        let shape_bytes = shapes::perf_test_buffer();
+        unsafe {
+            shapes::map_set_shapes(&mut e, shape_bytes.as_ptr(), shape_bytes.len());
         }
 
         for _ in 0..3 {

@@ -1105,6 +1105,8 @@ pub struct ShapePushStats {
     /// per-stack cap.
     pub strokes: usize,
     pub strokes_dropped: usize,
+    /// Fills dropped past the per-stack cap.
+    pub fills_dropped: usize,
     /// Instances the pass draws.
     pub instances: usize,
 }
@@ -1619,6 +1621,7 @@ impl Engine {
             unstyled: unstyled + rows.over_cap,
             strokes: rows.strokes.len(),
             strokes_dropped: rows.strokes_dropped,
+            fills_dropped: rows.fills_dropped,
             instances: instances.len(),
         };
 
@@ -1635,6 +1638,13 @@ impl Engine {
             )
         });
         stats
+    }
+
+    /// Last `set_shapes` call's shapes and stacks. A rejected push never
+    /// reaches the engine, so these always describe what is on screen.
+    /// Dev/diagnostic surface, no API stability guarantee.
+    pub fn shapes(&self) -> (&[Shape], &[StyleStack]) {
+        (&self.last_shapes, &self.last_stacks)
     }
 
     /// Dev dial: sets the texel count every shape bakes at, drops every

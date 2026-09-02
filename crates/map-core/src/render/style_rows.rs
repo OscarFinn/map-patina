@@ -28,6 +28,10 @@ pub(super) const SHAPE_STYLE_ROW_CAP: u32 = 64;
 /// Strokes one stack may carry. Extras are dropped and counted.
 pub(super) const SHAPE_STROKES_PER_STACK_CAP: usize = 8;
 
+/// Fills one stack may carry. Extras are dropped and counted, and never
+/// reach the row key, so a stack keeps its row whatever sits past the cap.
+pub(super) const SHAPE_FILLS_PER_STACK_CAP: usize = 8;
+
 /// Row texture format: half floats, so a gradient fading through the dark end
 /// of linear light keeps its steps below what an eye can see.
 pub(super) const SHAPE_ROW_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
@@ -112,6 +116,8 @@ pub(super) struct StyleRowsPush {
     pub over_cap: usize,
     /// Strokes dropped past `SHAPE_STROKES_PER_STACK_CAP`.
     pub strokes_dropped: usize,
+    /// Fills dropped past `SHAPE_FILLS_PER_STACK_CAP`.
+    pub fills_dropped: usize,
 }
 
 /// Which row each distinct set of fills owns, retained across pushes. A row
@@ -151,20 +157,23 @@ impl StyleRows {
             .iter()
             .enumerate()
             .map(|(i, stack)| {
-                (used.get(i).copied().unwrap_or(false)).then(|| FillKey::of(&stack.fills))
+                (used.get(i).copied().unwrap_or(false))
+                    .then(|| FillKey::of(kept_fills(&stack.fills)))
             })
             .collect();
         self.free_unreferenced(&keys);
 
         for (index, stack) in stacks.iter().enumerate() {
             let Some(key) = &keys[index] else { continue };
+            let fills = kept_fills(&stack.fills);
+            push.fills_dropped += stack.fills.len() - fills.len();
             let row = match self.rows.get(key) {
                 Some(&row) => Some(row),
                 None => match self.claim() {
                     Some(row) => {
                         self.rows.insert(key.clone(), row);
                         push.uploads
-                            .push((row, bake_fill_row(&stack.fills, self.srgb_target)));
+                            .push((row, bake_fill_row(fills, self.srgb_target)));
                         Some(row)
                     }
                     None => {
@@ -289,6 +298,11 @@ impl StyleRowTexture {
             },
         );
     }
+}
+
+/// The fills a stack actually paints with: the bottom `SHAPE_FILLS_PER_STACK_CAP`.
+fn kept_fills(fills: &[Fill]) -> &[Fill] {
+    &fills[..fills.len().min(SHAPE_FILLS_PER_STACK_CAP)]
 }
 
 /// One stroke on the wire: its width unpacked into a plain number plus the
@@ -612,6 +626,33 @@ mod tests {
         assert_eq!(push.strokes[0].offset, first.strokes[0].offset);
         assert_eq!(push.strokes[1].offset, first.strokes[1].offset);
         assert_eq!(push.strokes[2].offset, overfull.strokes[0].offset);
+    }
+
+    #[test]
+    fn fills_past_the_stack_cap_are_dropped_and_counted() {
+        let mut rows = StyleRows::new(true);
+        let over = 3;
+        let overfull = stack(
+            (0..SHAPE_FILLS_PER_STACK_CAP + over)
+                .map(|i| solid([i as u8, 0, 0, 255]))
+                .collect(),
+        );
+        let kept: Vec<Fill> = overfull.fills[..SHAPE_FILLS_PER_STACK_CAP].to_vec();
+
+        let push = rows.reconcile(std::slice::from_ref(&overfull), &[true]);
+        assert_eq!(push.fills_dropped, over);
+        assert_eq!(
+            push.uploads[0].1,
+            bake_fill_row(&kept, true),
+            "the row bakes the kept fills alone"
+        );
+
+        // A stack holding only the kept fills is the same row: nothing past
+        // the cap ever reaches the key.
+        let row = push.row_of[0].expect("placed");
+        let push = rows.reconcile(&[overfull, stack(kept)], &[true, true]);
+        assert!(push.uploads.is_empty(), "nothing rebaked");
+        assert_eq!(push.row_of, vec![Some(row), Some(row)]);
     }
 
     #[test]
