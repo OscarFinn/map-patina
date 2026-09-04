@@ -2616,7 +2616,7 @@ mod tests {
             }
         }
 
-        cache.reconcile(&hulls, &mut allocator);
+        cache.settle(&hulls, &mut allocator);
         let atlas = allocator.occupancy();
         let stats = cache.stats();
         println!(

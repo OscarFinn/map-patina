@@ -555,9 +555,12 @@ pub unsafe extern "C" fn map_set_shapes(
     })
 }
 
-/// One push's cost and holdings as the perf sink's `shape_push` line. `frame`
-/// names the frame it landed on without stepping the counter — a record, not
-/// a render.
+/// One push's cost and holdings as the perf sink's `shape_push` line.
+/// `arrivals` counts the bakes this push queued; `build_total_us` /
+/// `build_max_us` and `upload_bytes` cover what landed since the previous
+/// line; `instances` is the set actually drawing, which may still be the
+/// previous push's. `frame` names the frame it landed on without stepping
+/// the counter — a record, not a render.
 pub(crate) fn shape_push_line(frame: u64, s: &ShapePushStats) -> String {
     format!(
         r#"{{"metric":"shape_push","frame":{},"shapes":{},"arrivals":{},"build_total_us":{},"build_max_us":{},"upload_bytes":{},"atlas_regions":{},"atlas_content_texels":{},"atlas_slot_texels":{},"atlas_capacity_texels":{},"unplaced":{},"retained_shapes":{},"retained_grid_texels":{},"child_blocks":{},"arcs":{},"rows_baked":{},"row_bake_us":{},"rows_in_use":{},"unstyled":{},"strokes":{},"strokes_dropped":{},"fills_dropped":{},"instances":{},"clock":"rust_instant"}}"#,

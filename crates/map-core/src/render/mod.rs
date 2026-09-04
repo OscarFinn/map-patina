@@ -38,6 +38,7 @@ mod shape_atlas;
 // draw path itself never calls it.
 #[allow(dead_code)]
 mod shape_bake;
+mod shape_bake_pool;
 mod shape_cache;
 mod shape_outline;
 mod shape_pass;
@@ -326,8 +327,8 @@ pub struct Engine {
     patina_anchor: DVec2,
 
     /// The shape path: one shared bake atlas, the retained per-shape build
-    /// products keyed on geometry, the style rows keyed on fills, and this
-    /// push's draw resources (`None` while nothing is pushed).
+    /// products keyed on geometry, the style rows keyed on fills, and the
+    /// drawn set's draw resources (`None` while nothing is drawn).
     shape_atlas: shape_atlas::ShapeAtlas,
     shape_cache: shape_cache::ShapeCache,
     style_rows: style_rows::StyleRows,
@@ -335,6 +336,24 @@ pub struct Engine {
     shape_pass_bgl: wgpu::BindGroupLayout,
     shape_pass_pipeline: RenderPipeline,
     shape_pass_set: Option<shape_pass::ShapePassSet>,
+    /// Where queued bakes run.
+    shape_bake: Box<dyn shape_bake_pool::ShapeBakeSource>,
+    /// The latest push, in paint order, and the set actually being drawn —
+    /// the last wanted set whose on-screen shapes had all landed. The
+    /// generations say whether the two are the same set.
+    wanted: Vec<WantedShape>,
+    drawn: Vec<WantedShape>,
+    wanted_generation: u64,
+    drawn_generation: u64,
+    /// What the drawn set's rebuild reads out of the latest style reconcile.
+    shape_rows: ShapeStyleRows,
+    /// Counts the last draw-set rebuild produced, for a push's stats.
+    draw_set: DrawSetStats,
+    /// Bake-atlas bytes written since the last push read them.
+    shape_upload_bytes: u64,
+    /// World box the camera's ground quad covered on the last frame; `None`
+    /// before the first, where every shape counts as on screen.
+    ground_bounds: Option<(DVec2, DVec2)>,
     /// Last `set_shapes` call's own arguments, kept so the dev bake-density
     /// dial (`set_bake_texels_across`) can re-run the same push at a new
     /// count without the caller resupplying it.
@@ -411,7 +430,8 @@ pub struct Engine {
     /// loaded, and the engine draws void (plus the checkerboard, if enabled).
     tile_source: Option<Box<dyn TileSource>>,
     tile_cache: TileCache<GpuTile>,
-    /// Tile-load activity as of the last `prepare_frame`; `Settled` until then.
+    /// Tile-load and shape-bake activity as of the last `prepare_frame`;
+    /// `Settled` until then.
     content_activity: Activity,
     /// Most recent `render`/`render_offscreen` call's stage breakdown — see
     /// `FrameTimings`. Written unconditionally (a few `Instant::now()` calls
@@ -947,6 +967,64 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
     }
 }
 
+/// One shape as a push wants it drawn: the key its bake is retained under,
+/// its paint, and the world box its ring covers — the stand-in for a bbox
+/// that only exists once the shape has been baked, and within a brush of it.
+#[derive(Clone)]
+struct WantedShape {
+    key: shape_cache::ShapeKey,
+    style: u32,
+    opacity: f32,
+    ring_min: DVec2,
+    ring_max: DVec2,
+}
+
+/// What a draw-set rebuild reads out of the latest style reconcile: the row
+/// each stack paints from, its run in the stroke buffer, and that buffer.
+#[derive(Default)]
+struct ShapeStyleRows {
+    row_of: Vec<Option<u32>>,
+    stroke_run: Vec<(u32, u32)>,
+    strokes: Vec<style_rows::StrokeRecord>,
+}
+
+/// What the last draw-set rebuild produced.
+#[derive(Clone, Copy, Default)]
+struct DrawSetStats {
+    instances: usize,
+    arcs: usize,
+    child_blocks: usize,
+    unstyled: usize,
+}
+
+/// The world-space box `quad`'s four corners cover.
+fn quad_bounds(quad: &[DVec2; 4]) -> (DVec2, DVec2) {
+    quad.iter().fold(
+        (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY)),
+        |(min, max), &corner| (min.min(corner), max.max(corner)),
+    )
+}
+
+/// The world-space box a shape's data ring covers.
+fn ring_bounds(ring: &[[f64; 2]]) -> (DVec2, DVec2) {
+    ring.iter().fold(
+        (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY)),
+        |(min, max), &[x, y]| {
+            let point = DVec2::new(x, y);
+            (min.min(point), max.max(point))
+        },
+    )
+}
+
+/// Whether a world box overlaps the ground the camera last covered. Before
+/// any frame there is no ground to test against and everything is on screen.
+fn on_screen(view: Option<(DVec2, DVec2)>, (min, max): (DVec2, DVec2)) -> bool {
+    let Some((view_min, view_max)) = view else {
+        return true;
+    };
+    min.x <= view_max.x && max.x >= view_min.x && min.y <= view_max.y && max.y >= view_min.y
+}
+
 /// One `set_shapes` call's own cost and what the shape path is holding
 /// afterwards: what a perf sink needs to tell a slow push apart from a full
 /// atlas or a style table churning its rows.
@@ -954,16 +1032,17 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
 pub struct ShapePushStats {
     /// Shapes in the push, placed or not.
     pub shapes: usize,
-    /// Shapes traced, outlined and baked this push — the rest were retained.
+    /// Bakes this push queued — the rest were retained or already queued.
     pub arrivals: usize,
-    /// What those arrivals cost together, and the worst single one.
+    /// Worker time the bakes that landed since the previous push cost
+    /// together, and the worst single one. Zero when nothing landed.
     pub build_total: Duration,
     pub build_max: Duration,
-    /// Bytes written into the bake atlas this push.
+    /// Bytes written into the bake atlas since the previous push.
     pub upload_bytes: u64,
     /// What the atlas is holding once the push settles.
     pub atlas: shape_atlas::AtlasOccupancy,
-    /// Shapes the atlas had no room for. Retried on the next push.
+    /// Landed bakes the atlas had no room for, since the previous push.
     pub unplaced: usize,
     /// Bakes the cache is holding, and the grid texels in them.
     pub retained: shape_cache::ShapeCacheStats,
@@ -982,7 +1061,8 @@ pub struct ShapePushStats {
     pub strokes_dropped: usize,
     /// Fills dropped past the per-stack cap.
     pub fills_dropped: usize,
-    /// Instances the pass draws.
+    /// Instances the pass draws — the drawn set, which may still be the
+    /// previous push's while this one's shapes bake.
     pub instances: usize,
 }
 
@@ -1179,6 +1259,17 @@ impl Engine {
             shape_pass_bgl: pipelines.shape_pass_bgl,
             shape_pass_pipeline: pipelines.shape_pass_pipeline,
             shape_pass_set: None,
+            shape_bake: Box::new(shape_bake_pool::ShapeBakePool::new(
+                shape_bake_pool::bake_thread_count(),
+            )),
+            wanted: Vec::new(),
+            drawn: Vec::new(),
+            wanted_generation: 0,
+            drawn_generation: 0,
+            shape_rows: ShapeStyleRows::default(),
+            draw_set: DrawSetStats::default(),
+            shape_upload_bytes: 0,
+            ground_bounds: None,
             last_shapes: Vec::new(),
             last_stacks: Vec::new(),
 
@@ -1355,10 +1446,10 @@ impl Engine {
         self.patina_anchor = anchor;
     }
 
-    /// Replaces the engine's shape set. Geometry keys the retained bake and a
-    /// stack's fills key its style row, so an unchanged shape is never
-    /// rebuilt and a shape absent from this push stays held, not freed. An
-    /// empty slice clears everything. Returns the push's cost for a perf sink.
+    /// Replaces the wanted shape set, queues a bake for every shape not held
+    /// or already queued, and returns at once; the previous set keeps drawing
+    /// until this one's on-screen shapes have landed. An empty slice clears
+    /// everything. Returns the push's cost for a perf sink.
     pub fn set_shapes(&mut self, shapes: &[Shape], stacks: &[StyleStack]) -> ShapePushStats {
         self.last_shapes = shapes.to_vec();
         self.last_stacks = stacks.to_vec();
@@ -1366,42 +1457,138 @@ impl Engine {
         let geometry: Vec<ShapeGeometry> =
             shapes.iter().map(|shape| shape.geometry.clone()).collect();
         let keys: Vec<shape_cache::ShapeKey> = geometry.iter().map(Into::into).collect();
-        self.shape_cache
-            .reconcile(&geometry, self.shape_atlas.allocator());
+        self.wanted = shapes
+            .iter()
+            .zip(&keys)
+            .map(|(shape, key)| {
+                let (ring_min, ring_max) = ring_bounds(&shape.geometry.ring);
+                WantedShape {
+                    key: key.clone(),
+                    style: shape.style,
+                    opacity: shape.opacity,
+                    ring_min,
+                    ring_max,
+                }
+            })
+            .collect();
+        self.wanted_generation += 1;
 
-        let mut upload_bytes = 0u64;
-        for (region, strip, grid) in self.shape_cache.pending_uploads() {
-            self.shape_atlas.upload(&self.queue, &region, grid);
-            if let Some(strip) = strip {
-                self.shape_atlas.upload_children(&self.queue, &strip, grid);
-            }
-            upload_bytes += shape_atlas::upload_bytes(grid, strip.is_some());
+        // On-screen shapes queue first, so the flip waits on the shortest
+        // possible run of bakes.
+        let view = self.ground_bounds;
+        let on_screen_flags: Vec<bool> = self
+            .wanted
+            .iter()
+            .map(|shape| on_screen(view, (shape.ring_min, shape.ring_max)))
+            .collect();
+        let jobs = self.shape_cache.reconcile(
+            &geometry,
+            &keys,
+            &on_screen_flags,
+            self.shape_atlas.allocator(),
+        );
+        let arrivals = jobs.len();
+        self.shape_bake
+            .set_wanted(self.shape_cache.wanted_in_flight_keys());
+        for job in jobs {
+            self.shape_bake.request(job);
         }
-        self.shape_cache.clear_pending();
 
-        // Only a stack some placed shape actually paints with earns a row.
+        // Any stack a wanted shape references earns a row: its shapes may
+        // not be built yet, and the row has to be there when they are.
         let mut used = vec![false; stacks.len()];
-        for (shape, key) in shapes.iter().zip(&keys) {
-            if self.shape_cache.get(key).is_some()
-                && let Some(slot) = used.get_mut(shape.style as usize)
-            {
+        for shape in shapes {
+            if let Some(slot) = used.get_mut(shape.style as usize) {
                 *slot = true;
             }
         }
-        let rows = self.style_rows.reconcile(stacks, &used);
+        let mut rows = self.style_rows.reconcile(stacks, &used);
         for (row, texels) in &rows.uploads {
             self.style_row_texture.upload(&self.queue, *row, texels);
         }
+        self.shape_rows = ShapeStyleRows {
+            row_of: std::mem::take(&mut rows.row_of),
+            stroke_run: std::mem::take(&mut rows.stroke_run),
+            strokes: std::mem::take(&mut rows.strokes),
+        };
 
-        let mut instances = Vec::with_capacity(shapes.len());
+        self.flip_if_landed();
+        self.rebuild_draw_set();
+
+        let build = self.shape_cache.take_build();
+        ShapePushStats {
+            shapes: shapes.len(),
+            arrivals,
+            build_total: build.total,
+            build_max: build.max,
+            upload_bytes: std::mem::take(&mut self.shape_upload_bytes),
+            atlas: self.shape_atlas.occupancy(),
+            unplaced: self.shape_cache.take_unplaced(),
+            retained: self.shape_cache.stats(),
+            child_blocks: self.draw_set.child_blocks,
+            arcs: self.draw_set.arcs,
+            rows_baked: rows.uploads.len(),
+            rows_in_use: rows.rows_in_use,
+            row_bake: rows.bake,
+            unstyled: self.draw_set.unstyled + rows.over_cap,
+            strokes: self.shape_rows.strokes.len(),
+            strokes_dropped: rows.strokes_dropped,
+            fills_dropped: rows.fills_dropped,
+            instances: self.draw_set.instances,
+        }
+    }
+
+    /// The world box a wanted shape covers: its bake's own once the shape is
+    /// held, otherwise its ring's.
+    fn shape_bounds(&self, shape: &WantedShape) -> (DVec2, DVec2) {
+        match self.shape_cache.get(&shape.key) {
+            Some(cached) => {
+                let reference = self.shape_cache.reference();
+                (cached.bbox_min + reference, cached.bbox_max + reference)
+            }
+            None => (shape.ring_min, shape.ring_max),
+        }
+    }
+
+    /// Makes the wanted set the drawn one, once every wanted shape the
+    /// camera can see has landed — held, done with no ink, or unplaceable.
+    /// Until then the previous drawn set stays on screen. Returns whether
+    /// the drawn set changed.
+    fn flip_if_landed(&mut self) -> bool {
+        if self.drawn_generation == self.wanted_generation {
+            return false;
+        }
+        let view = self.ground_bounds;
+        let waiting = self.wanted.iter().any(|shape| {
+            self.shape_cache.is_in_flight(&shape.key) && on_screen(view, self.shape_bounds(shape))
+        });
+        if waiting {
+            return false;
+        }
+        self.drawn = self.wanted.clone();
+        self.drawn_generation = self.wanted_generation;
+        true
+    }
+
+    /// Rebuilds the shape pass's resources from the drawn set: one instance
+    /// per placed shape with a style row, the arcs those instances read, and
+    /// the live strokes. `None` where the set draws nothing.
+    fn rebuild_draw_set(&mut self) {
+        let mut instances = Vec::with_capacity(self.drawn.len());
         let mut arcs: Vec<shape_bake::BakeArc> = Vec::new();
         let mut child_blocks = 0usize;
         let mut unstyled = 0usize;
-        for (shape, key) in shapes.iter().zip(&keys) {
-            let Some(cached) = self.shape_cache.get(key) else {
+        for shape in &self.drawn {
+            let Some(cached) = self.shape_cache.get(&shape.key) else {
                 continue;
             };
-            let Some(row) = rows.row_of.get(shape.style as usize).copied().flatten() else {
+            let Some(row) = self
+                .shape_rows
+                .row_of
+                .get(shape.style as usize)
+                .copied()
+                .flatten()
+            else {
                 unstyled += 1;
                 continue;
             };
@@ -1415,34 +1602,16 @@ impl Engine {
                 cached,
                 arc_base,
                 row,
-                rows.stroke_run[shape.style as usize],
+                self.shape_rows.stroke_run[shape.style as usize],
                 shape.opacity,
             ));
         }
-
-        let build = self.shape_cache.build();
-        let occupancy = self.shape_atlas.occupancy();
-        let stats = ShapePushStats {
-            shapes: shapes.len(),
-            arrivals: build.arrivals,
-            build_total: build.total,
-            build_max: build.max,
-            upload_bytes,
-            atlas: occupancy,
-            unplaced: self.shape_cache.unplaced(),
-            retained: self.shape_cache.stats(),
-            child_blocks,
-            arcs: arcs.len(),
-            rows_baked: rows.uploads.len(),
-            rows_in_use: rows.rows_in_use,
-            row_bake: rows.bake,
-            unstyled: unstyled + rows.over_cap,
-            strokes: rows.strokes.len(),
-            strokes_dropped: rows.strokes_dropped,
-            fills_dropped: rows.fills_dropped,
+        self.draw_set = DrawSetStats {
             instances: instances.len(),
+            arcs: arcs.len(),
+            child_blocks,
+            unstyled,
         };
-
         self.shape_pass_set = (!instances.is_empty()).then(|| {
             shape_pass::upload_set(
                 &self.device,
@@ -1452,10 +1621,73 @@ impl Engine {
                 &self.style_row_texture.sampler,
                 instances,
                 arcs,
-                rows.strokes,
+                self.shape_rows.strokes.clone(),
             )
         });
-        stats
+    }
+
+    /// Places every bake the pool has finished, uploads what they produced,
+    /// and flips the drawn set once the wanted one is ready. A shape that
+    /// lands after the flip joins the drawn set on its own frame.
+    fn land_shape_bakes(&mut self) {
+        let generation = self.shape_bake.generation();
+        let done: Vec<shape_bake_pool::BakeDone> = self
+            .shape_bake
+            .drain_completed()
+            .into_iter()
+            .filter(|finished| finished.generation == generation)
+            .collect();
+        let landing = self.shape_cache.land(done, self.shape_atlas.allocator());
+        for job in landing.requeued {
+            self.shape_bake.request(job);
+        }
+
+        for (region, strip, grid) in self.shape_cache.pending_uploads() {
+            self.shape_atlas.upload(&self.queue, &region, grid);
+            if let Some(strip) = strip {
+                self.shape_atlas.upload_children(&self.queue, &strip, grid);
+            }
+            self.shape_upload_bytes += shape_atlas::upload_bytes(grid, strip.is_some());
+        }
+        self.shape_cache.clear_pending();
+
+        let flipped = self.flip_if_landed();
+        let landed: HashSet<&shape_cache::ShapeKey> = landing.landed.iter().collect();
+        if flipped || self.drawn.iter().any(|shape| landed.contains(&shape.key)) {
+            self.rebuild_draw_set();
+        }
+    }
+
+    /// Whether the shape path still owes the drawn set something: a queued
+    /// bake the latest push wants, or a wanted set not yet flipped in.
+    fn shapes_loading(&self) -> bool {
+        self.shape_cache.wanted_in_flight() || self.drawn_generation != self.wanted_generation
+    }
+
+    /// Swaps the thread pool for one a test runs by hand, and hands back the
+    /// handle it drives.
+    #[cfg(test)]
+    fn use_inline_bake_pool(&mut self) -> std::sync::Arc<shape_bake_pool::InlineBakePool> {
+        let pool = shape_bake_pool::InlineBakePool::new();
+        self.shape_bake = Box::new(std::sync::Arc::clone(&pool));
+        pool
+    }
+
+    /// Runs every queued bake and frames until the wanted set is drawn.
+    #[cfg(test)]
+    fn settle_shapes(
+        &mut self,
+        pool: &std::sync::Arc<shape_bake_pool::InlineBakePool>,
+        camera: &Camera,
+    ) {
+        for _ in 0..8 {
+            pool.complete_all();
+            self.prepare_frame(camera);
+            if !self.shapes_loading() {
+                return;
+            }
+        }
+        panic!("the shape set never settled");
     }
 
     /// Last `set_shapes` call's shapes and stacks. A rejected push never
@@ -1466,9 +1698,11 @@ impl Engine {
     }
 
     /// Dev dial: sets the texel count every shape bakes at, drops every
-    /// retained bake and re-pushes the last `set_shapes` call, so the change
-    /// shows at once. With nothing pushed it just stores the count.
+    /// retained bake, retires every queued one, and re-pushes the last
+    /// `set_shapes` call at the new count. With nothing pushed it just
+    /// stores the count.
     pub fn set_bake_texels_across(&mut self, texels_across: u32) -> ShapePushStats {
+        self.shape_bake.cancel_all();
         self.shape_cache
             .set_texels_across(texels_across, self.shape_atlas.allocator());
         let shapes = self.last_shapes.clone();
@@ -1505,7 +1739,8 @@ impl Engine {
         self.location_visible = visible;
     }
 
-    /// Tile-load activity as of the last `prepare_frame`.
+    /// Content activity as of the last `prepare_frame`: tile loads and
+    /// queued shape bakes together.
     pub fn content_activity(&self) -> Activity {
         self.content_activity
     }
@@ -1791,6 +2026,14 @@ impl Engine {
         self.last_frame_timings.prepare_frame = now.elapsed().saturating_sub(tile_upload);
         self.last_frame_timings.tile_upload = tile_upload;
         self.last_frame_timings.tile_upload_count = tile_upload_count;
+
+        self.ground_bounds = Some(quad_bounds(&camera.visible_ground_quad()));
+        self.land_shape_bakes();
+        // Shapes keep the caller ticking on the same terms tiles do: there is
+        // more of this frame's content still to come.
+        if self.shapes_loading() {
+            self.content_activity = Activity::Loading;
+        }
 
         FrameSetup {
             resident,
@@ -2772,6 +3015,8 @@ mod offscreen_tests {
     #[test]
     fn set_shapes_retains_unchanged_shapes_and_holds_departed_ones() {
         let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let pool = engine.use_inline_bake_pool();
+        let camera = test_camera();
         let stacks = vec![demo_stack()];
         let a = square_shape(0.5, 0.5, 1e-4, 0);
         let b = square_shape(0.5006, 0.5, 1e-4, 0);
@@ -2779,21 +3024,26 @@ mod offscreen_tests {
         let first = engine.set_shapes(&[a.clone(), b.clone()], &stacks);
         assert_eq!(first.shapes, 2);
         assert_eq!(first.arrivals, 2, "both shapes are new");
-        assert_eq!(first.instances, 2);
+        assert_eq!(first.instances, 0, "nothing draws until they land");
         assert_eq!(first.rows_baked, 1, "one stack, one row");
         assert_eq!(first.rows_in_use, 1);
-        assert!(first.upload_bytes > 0 && first.atlas.regions > 0);
+        engine.settle_shapes(&pool, &camera);
+
+        let landed = engine.set_shapes(&[a.clone(), b.clone()], &stacks);
+        assert_eq!(landed.arrivals, 0, "nothing was re-traced or re-baked");
+        assert_eq!(landed.instances, 2, "both are drawn now");
+        assert!(landed.upload_bytes > 0 && landed.atlas.regions > 0);
 
         let again = engine.set_shapes(&[a.clone(), b.clone()], &stacks);
-        assert_eq!(again.arrivals, 0, "nothing was re-traced or re-baked");
+        assert_eq!(again.arrivals, 0);
         assert_eq!(again.upload_bytes, 0, "and nothing was re-uploaded");
         assert_eq!(again.rows_baked, 0, "nor the row rebaked");
-        assert_eq!(again.atlas, first.atlas, "the atlas is holding the same");
+        assert_eq!(again.atlas, landed.atlas, "the atlas is holding the same");
 
         let departed = engine.set_shapes(std::slice::from_ref(&a), &stacks);
         assert_eq!(departed.instances, 1, "b is no longer drawn");
         assert_eq!(
-            departed.atlas, first.atlas,
+            departed.atlas, landed.atlas,
             "b's regions stay held, not freed"
         );
 
@@ -2812,10 +3062,12 @@ mod offscreen_tests {
     #[test]
     fn set_shapes_releases_a_placed_entrys_cpu_build_once_uploaded() {
         let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let pool = engine.use_inline_bake_pool();
         let stacks = vec![demo_stack()];
         let a = square_shape(0.5, 0.5, 1e-4, 0);
 
         engine.set_shapes(std::slice::from_ref(&a), &stacks);
+        engine.settle_shapes(&pool, &test_camera());
         let key = shape_cache::ShapeKey::from(&a.geometry);
         let cached = engine.shape_cache.get(&key).expect("a is retained");
 
@@ -2838,11 +3090,15 @@ mod offscreen_tests {
     #[test]
     fn set_bake_texels_across_rebakes_the_last_push_at_the_new_count() {
         let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let pool = engine.use_inline_bake_pool();
+        let camera = test_camera();
         let stacks = vec![demo_stack()];
         let shapes = vec![
             square_shape(0.5, 0.5, 1e-4, 0),
             square_shape(0.5006, 0.5, 1e-4, 0),
         ];
+        engine.set_shapes(&shapes, &stacks);
+        engine.settle_shapes(&pool, &camera);
         let first = engine.set_shapes(&shapes, &stacks);
         assert_eq!(first.instances, 2);
         let old_grid_texels = first.retained.grid_texels;
@@ -2850,13 +3106,17 @@ mod offscreen_tests {
         let new_count = engine.bake_texels_across() * 2;
         let stats = engine.set_bake_texels_across(new_count);
         assert_eq!(engine.bake_texels_across(), new_count);
+        assert_eq!(stats.arrivals, 2, "every retained shape re-queues");
+        assert_eq!(stats.instances, 0, "and nothing draws until they land");
+
+        engine.settle_shapes(&pool, &camera);
+        let rebaked = engine.set_shapes(&shapes, &stacks);
         assert_eq!(
-            stats.instances, 2,
+            rebaked.instances, 2,
             "the last push re-instances at the new count"
         );
-        assert_eq!(stats.arrivals, 2, "every retained shape rebakes");
         assert_ne!(
-            stats.retained.grid_texels, old_grid_texels,
+            rebaked.retained.grid_texels, old_grid_texels,
             "the new count changes how many texels are retained"
         );
     }
@@ -2877,16 +3137,214 @@ mod offscreen_tests {
     #[test]
     fn a_shape_whose_stack_found_no_row_is_left_unstyled_and_counted() {
         let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let pool = engine.use_inline_bake_pool();
         let shapes = vec![
             square_shape(0.5, 0.5, 1e-4, 0),
             square_shape(0.5006, 0.5, 1e-4, 7),
         ];
 
         // Style 7 does not exist in a one-entry table.
+        engine.set_shapes(&shapes, &[demo_stack()]);
+        engine.settle_shapes(&pool, &test_camera());
         let stats = engine.set_shapes(&shapes, &[demo_stack()]);
         assert_eq!(stats.shapes, 2);
         assert_eq!(stats.instances, 1);
         assert_eq!(stats.unstyled, 1);
+    }
+
+    fn key_of(shape: &Shape) -> shape_cache::ShapeKey {
+        shape_cache::ShapeKey::from(&shape.geometry)
+    }
+
+    /// The keys the drawn set is drawing, in paint order.
+    fn drawn_keys(engine: &Engine) -> Vec<shape_cache::ShapeKey> {
+        engine.drawn.iter().map(|shape| shape.key.clone()).collect()
+    }
+
+    #[test]
+    fn a_push_queues_its_new_shapes_and_bakes_none_of_them() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let pool = engine.use_inline_bake_pool();
+        let shapes = vec![
+            square_shape(0.5, 0.5, 1e-4, 0),
+            square_shape(0.5006, 0.5, 1e-4, 0),
+        ];
+
+        let stats = engine.set_shapes(&shapes, &[demo_stack()]);
+        assert_eq!(stats.arrivals, shapes.len(), "every shape was queued");
+        assert_eq!(stats.build_total, Duration::ZERO, "no bake has run");
+        assert_eq!(stats.retained.shapes, 0, "the cache holds nothing new");
+        assert_eq!(stats.instances, 0, "and nothing is drawn");
+        assert_eq!(pool.queued(), shapes.len(), "all of it is in flight");
+    }
+
+    #[test]
+    fn completing_every_job_lands_what_a_bake_on_the_spot_would_have() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let pool = engine.use_inline_bake_pool();
+        let shapes = vec![
+            square_shape(0.5, 0.5, 1e-4, 0),
+            square_shape(0.5006, 0.5, 1e-4, 0),
+        ];
+        engine.set_shapes(&shapes, &[demo_stack()]);
+        engine.settle_shapes(&pool, &test_camera());
+        let stats = engine.set_shapes(&shapes, &[demo_stack()]);
+
+        // The same geometry through the cache alone, every bake run as the
+        // job is queued.
+        let mut allocator = shape_atlas::AtlasAllocator::new();
+        let mut cache = shape_cache::ShapeCache::new();
+        let geometry: Vec<ShapeGeometry> =
+            shapes.iter().map(|shape| shape.geometry.clone()).collect();
+        cache.settle(&geometry, &mut allocator);
+
+        assert_eq!(stats.instances, shapes.len());
+        assert_eq!(stats.retained, cache.stats(), "the same bakes are held");
+        assert_eq!(
+            stats.atlas,
+            allocator.occupancy(),
+            "occupying the atlas the same way"
+        );
+    }
+
+    #[test]
+    fn the_flip_waits_for_the_on_screen_shapes_and_no_others() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let pool = engine.use_inline_bake_pool();
+        let camera = test_camera();
+        let stacks = vec![demo_stack()];
+        let (view_min, view_max) = quad_bounds(&camera.visible_ground_quad());
+        let span = (view_max - view_min).x;
+
+        let first = square_shape(0.5, 0.5, span * 0.2, 0);
+        let inside = square_shape(0.5, 0.5, span * 0.1, 0);
+        let outside = square_shape(0.5 + span * 4.0, 0.5, span * 0.1, 0);
+        engine.set_shapes(std::slice::from_ref(&first), &stacks);
+        engine.settle_shapes(&pool, &camera);
+        assert_eq!(drawn_keys(&engine), vec![key_of(&first)]);
+
+        engine.set_shapes(&[inside.clone(), outside.clone()], &stacks);
+        assert_eq!(pool.queued(), 2);
+        // On-screen shapes queue first, so this runs `inside`'s bake alone.
+        assert!(pool.complete_next());
+        engine.prepare_frame(&camera);
+        assert_eq!(
+            drawn_keys(&engine),
+            vec![key_of(&inside), key_of(&outside)],
+            "the off-screen shape does not hold the flip up"
+        );
+        assert_eq!(engine.draw_set.instances, 1, "only `inside` is built");
+        assert_eq!(
+            engine.content_activity(),
+            Activity::Loading,
+            "the off-screen shape is still coming"
+        );
+
+        pool.complete_all();
+        engine.prepare_frame(&camera);
+        assert_eq!(engine.draw_set.instances, 2, "it joins on its own frame");
+        assert_eq!(engine.content_activity(), Activity::Settled);
+    }
+
+    #[test]
+    fn the_previous_drawn_set_stays_on_screen_while_the_next_one_bakes() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let pool = engine.use_inline_bake_pool();
+        let camera = test_camera();
+        let stacks = vec![demo_stack()];
+        // Both cover the camera's ground, so B's bake is one the flip waits on.
+        let a = square_shape(0.5, 0.5, 1e-4, 0);
+        let b = square_shape(0.5, 0.5, 2e-4, 0);
+
+        engine.set_shapes(std::slice::from_ref(&a), &stacks);
+        engine.settle_shapes(&pool, &camera);
+
+        engine.set_shapes(std::slice::from_ref(&b), &stacks);
+        engine.prepare_frame(&camera);
+        assert_eq!(drawn_keys(&engine), vec![key_of(&a)], "A is still drawn");
+        assert_eq!(engine.draw_set.instances, 1);
+
+        engine.settle_shapes(&pool, &camera);
+        assert_eq!(drawn_keys(&engine), vec![key_of(&b)]);
+    }
+
+    #[test]
+    fn a_shape_dropped_before_its_bake_ran_is_never_inserted() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let pool = engine.use_inline_bake_pool();
+        let camera = test_camera();
+        let stacks = vec![demo_stack()];
+        let a = square_shape(0.5, 0.5, 1e-4, 0);
+        let b = square_shape(0.5006, 0.5, 1e-4, 0);
+
+        engine.set_shapes(&[a.clone(), b.clone()], &stacks);
+        engine.set_shapes(std::slice::from_ref(&a), &stacks);
+        engine.settle_shapes(&pool, &camera);
+
+        assert!(engine.shape_cache.get(&key_of(&a)).is_some());
+        assert!(
+            engine.shape_cache.get(&key_of(&b)).is_none(),
+            "b was dropped before its bake ran"
+        );
+        assert_eq!(engine.draw_set.instances, 1);
+        assert!(!engine.shapes_loading(), "nothing is left in flight");
+    }
+
+    #[test]
+    fn a_bake_that_lands_after_its_push_was_replaced_is_held_not_drawn() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let pool = engine.use_inline_bake_pool();
+        let camera = test_camera();
+        let stacks = vec![demo_stack()];
+        let a = square_shape(0.5, 0.5, 1e-4, 0);
+        let b = square_shape(0.5006, 0.5, 1e-4, 0);
+
+        engine.set_shapes(std::slice::from_ref(&a), &stacks);
+        engine.settle_shapes(&pool, &camera);
+        let held = engine.set_shapes(std::slice::from_ref(&a), &stacks);
+
+        // b's bake finishes, then the push that wanted it is replaced before
+        // a frame can land the result.
+        engine.set_shapes(&[a.clone(), b.clone()], &stacks);
+        pool.complete_all();
+        engine.set_shapes(std::slice::from_ref(&a), &stacks);
+        engine.settle_shapes(&pool, &camera);
+
+        let after = engine.set_shapes(std::slice::from_ref(&a), &stacks);
+        assert!(
+            engine.shape_cache.get(&key_of(&b)).is_some(),
+            "b landed held, not dropped"
+        );
+        assert_eq!(
+            after.atlas.regions,
+            held.atlas.regions * 2,
+            "b's own regions joined the atlas alongside a's"
+        );
+        assert_eq!(after.instances, 1, "b is held but not drawn");
+        assert!(!drawn_keys(&engine).contains(&key_of(&b)));
+        assert!(!engine.shapes_loading());
+
+        let returned = engine.set_shapes(&[a.clone(), b.clone()], &stacks);
+        assert_eq!(returned.arrivals, 0, "b costs nothing on return");
+        assert_eq!(returned.instances, 2);
+    }
+
+    #[test]
+    fn content_activity_stays_loading_until_the_on_screen_shapes_have_flipped() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let pool = engine.use_inline_bake_pool();
+        let camera = test_camera();
+
+        engine.prepare_frame(&camera);
+        assert_eq!(engine.content_activity(), Activity::Settled);
+
+        engine.set_shapes(&[square_shape(0.5, 0.5, 1e-4, 0)], &[demo_stack()]);
+        engine.prepare_frame(&camera);
+        assert_eq!(engine.content_activity(), Activity::Loading);
+
+        pool.complete_all();
+        engine.prepare_frame(&camera);
+        assert_eq!(engine.content_activity(), Activity::Settled);
     }
 
     #[test]
@@ -2929,6 +3387,7 @@ mod offscreen_tests {
             ring: vec![[0.4, 0.4], [0.6, 0.4], [0.6, 0.6], [0.4, 0.6]],
             strength: 200,
         }]);
+        let pool = engine.use_inline_bake_pool();
         engine.set_shapes(
             &[square_shape(0.5, 0.5, 2e-4, 0)],
             std::slice::from_ref(&demo_stack()),
@@ -2937,6 +3396,7 @@ mod offscreen_tests {
         engine.set_gpu_timing(true);
 
         let camera = test_camera();
+        engine.settle_shapes(&pool, &camera);
         let reported: Vec<GpuPassTimings> = (0..16)
             .filter_map(|_| {
                 engine.render_offscreen(&camera);
@@ -3004,6 +3464,7 @@ mod offscreen_tests {
     #[test]
     fn the_shaders_depth_matches_the_exact_distance_to_every_test_shape() {
         let mut engine = pollster::block_on(Engine::new_offscreen(READBACK_SIZE, READBACK_SIZE));
+        let pool = engine.use_inline_bake_pool();
         let camera = Camera::new(
             Pose {
                 centre: DVec2::new(0.5, 0.5),
@@ -3024,7 +3485,7 @@ mod offscreen_tests {
         for (name, ring) in families {
             for brush in [0.02, 0.08] {
                 let geometry = readback_geometry(&ring, brush);
-                let stats = engine.set_shapes(
+                engine.set_shapes(
                     &[Shape {
                         geometry: geometry.clone(),
                         style: 0,
@@ -3032,7 +3493,11 @@ mod offscreen_tests {
                     }],
                     std::slice::from_ref(&demo_stack()),
                 );
-                assert_eq!(stats.instances, 1, "{name} at brush {brush} must draw");
+                engine.settle_shapes(&pool, &camera);
+                assert_eq!(
+                    engine.draw_set.instances, 1,
+                    "{name} at brush {brush} must draw"
+                );
 
                 let reference = engine.shape_cache.reference();
                 let cached = engine
