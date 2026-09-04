@@ -17,7 +17,7 @@ const EPS_REL: f64 = 1e-9;
 /// wrap rather than a genuine join. A genuine join at an uneven-brush corner
 /// can run well past a half turn, but a join this close to a full circle is
 /// a tiny wrong-way turn wrapped round, so it is straightened instead.
-const CORNER_WRAP_LIMIT: f64 = 330.0 * PI / 180.0;
+pub(super) const CORNER_WRAP_LIMIT: f64 = 330.0 * PI / 180.0;
 
 /// How the brush sizes itself along the path.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -25,8 +25,6 @@ const STROKE_UNIT_M: u32 = 1u;
 const STROKE_ALIGN_INSIDE: i32 = -1;
 const STROKE_ALIGN_OUTSIDE: i32 = 1;
 
-const TAU: f32 = 6.283185307179586;
-
 // Beats any real distance in world units, and squares safely in f32.
 const FAR: f32 = 3.4e38;
 
@@ -42,16 +40,18 @@ struct ShapeImmediate {
 var<immediate> shape: ShapeImmediate;
 
 // One rounded corner, grid-local: centre and radius in texel units from the
-// grid origin, sweep in radians. Flat scalars match `BakeArc`'s layout.
+// grid origin, `ax`/`ay` and `bx`/`by` the unit vectors to the wedge's two
+// end rays, `reflex` above zero past a half turn. Flat scalars match
+// `BakeArc`'s layout.
 struct ShapeArc {
     cx: f32,
     cy: f32,
     radius: f32,
-    start: f32,
-    end: f32,
-    pad0: f32,
-    pad1: f32,
-    pad2: f32,
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+    reflex: f32,
 }
 
 // One live stroke: centre line at a depth fraction, width in px or metres,
@@ -202,33 +202,22 @@ fn resolve_texel(instance: ShapeInstance, i: u32, j: u32, p: vec2f) -> Resolved 
     return out;
 }
 
-// `p`'s signed distance to one rounded corner: to the circle within the arc's
-// span, to the tangent line at the nearer endpoint outside it.
-fn arc_value(centre: vec2f, radius: f32, start: f32, end: f32, p: vec2f) -> f32 {
-    let from_centre = p - centre;
-    let angle = atan2(from_centre.y, from_centre.x);
-    var rel = (angle - start) % TAU;
-    if rel < 0.0 {
-        rel = rel + TAU;
-    }
-
-    var dir: vec2f;
-    if rel <= end - start {
-        if dot(from_centre, from_centre) > 0.0 {
-            dir = normalize(from_centre);
-        } else {
-            dir = vec2f(cos(start), sin(start));
-        }
+// `p`'s signed distance to one rounded corner: to the circle within the
+// wedge from `a` to `b`, to the tangent line at the nearer endpoint outside
+// it. `reflex` above zero means the wedge runs past a half turn, so it is
+// read as everything except the complementary wedge from `b` back to `a`.
+fn arc_value(centre: vec2f, radius: f32, a: vec2f, b: vec2f, reflex: f32, p: vec2f) -> f32 {
+    let v = p - centre;
+    var inside: bool;
+    if reflex == 0.0 {
+        inside = (a.x * v.y - a.y * v.x) >= 0.0 && (v.x * b.y - v.y * b.x) >= 0.0;
     } else {
-        let a = vec2f(cos(start), sin(start));
-        let b = vec2f(cos(end), sin(end));
-        if dot(from_centre, a) >= dot(from_centre, b) {
-            dir = a;
-        } else {
-            dir = b;
-        }
+        inside = !((b.x * v.y - b.y * v.x) > 0.0 && (v.x * a.y - v.y * a.x) > 0.0);
     }
-    return radius - dot(from_centre, dir);
+    if inside {
+        return radius - length(v);
+    }
+    return radius - max(dot(v, a), dot(v, b));
 }
 
 // One resolved texel's value at `p`: `x` the distance it reports, `y` above
@@ -247,7 +236,14 @@ fn texel_support(instance: ShapeInstance, resolved: Resolved, p: vec2f) -> vec2f
         let centre = vec2f(instance.origin_x, instance.origin_y)
             + vec2f(arc.cx, arc.cy) * instance.texel;
         return vec2f(
-            arc_value(centre, arc.radius * instance.texel, arc.start, arc.end, p),
+            arc_value(
+                centre,
+                arc.radius * instance.texel,
+                vec2f(arc.ax, arc.ay),
+                vec2f(arc.bx, arc.by),
+                arc.reflex,
+                p,
+            ),
             1.0,
         );
     }

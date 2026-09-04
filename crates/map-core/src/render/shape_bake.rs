@@ -6,7 +6,7 @@
 //! places the result, `candidate_distance` reads it back. Every shape gets
 //! `BAKE_TEXELS_ACROSS` texels a side, laid out in its own proportions.
 
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 
 use glam::DVec2;
 use half::f16;
@@ -114,17 +114,19 @@ impl BakeTexel {
 
 /// One rounded corner of a shape's outline, as the read measures against it:
 /// `centre` an offset from the grid's `origin` and `radius` a length, both in
-/// texel units, `start`/`end` the sweep in radians. Grid-local, so a rebase
-/// moves the grid and leaves the record alone. A positive radius means the
-/// centre lies inside the ink — a convex corner, the only kind baked.
+/// texel units; `a`/`b` the unit vectors from `centre` to the wedge's two end
+/// rays, `reflex` above zero when the wedge runs past a half turn. Grid-local,
+/// so a rebase moves the grid and leaves the record alone. A positive radius
+/// means the centre lies inside the ink — a convex corner, the only kind
+/// baked.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct BakeArc {
     pub centre: [f32; 2],
     pub radius: f32,
-    pub start: f32,
-    pub end: f32,
-    _pad: [f32; 3],
+    pub a: [f32; 2],
+    pub b: [f32; 2],
+    pub reflex: f32,
 }
 
 /// One shape's baked field: `values` row-major over `width` x `height` square
@@ -693,9 +695,9 @@ fn arc_table(
         arcs.push(BakeArc {
             centre: [local.x as f32, local.y as f32],
             radius: (signed / texel) as f32,
-            start: start as f32,
-            end: end as f32,
-            _pad: [0.0; 3],
+            a: [start.cos() as f32, start.sin() as f32],
+            b: [end.cos() as f32, end.sin() as f32],
+            reflex: if end - start > PI { 1.0 } else { 0.0 },
         });
     }
     (arcs, slot)
@@ -815,42 +817,36 @@ fn texel_support(
 }
 
 /// `p`'s signed distance to one rounded corner: to the circle within the
-/// arc's span, to the tangent line at the nearer endpoint outside it.
+/// wedge from `a` to `b`, to the tangent line at the nearer endpoint outside
+/// it.
 fn arc_support(grid: &BakeGrid, arc: &BakeArc, p: DVec2) -> f64 {
     let centre = grid.origin + DVec2::new(arc.centre[0] as f64, arc.centre[1] as f64) * grid.texel;
     arc_value(
         centre,
         arc.radius as f64 * grid.texel,
-        arc.start as f64,
-        arc.end as f64,
+        DVec2::new(arc.a[0] as f64, arc.a[1] as f64),
+        DVec2::new(arc.b[0] as f64, arc.b[1] as f64),
+        arc.reflex as f64,
         p,
     )
 }
 
-/// The arc branch itself, in plain geometry: one corner's circle of `radius`
-/// about `centre` sweeping `[start, end]`, valued at `p`.
-fn arc_value(centre: DVec2, radius: f64, start: f64, end: f64, p: DVec2) -> f64 {
-    let from_centre = p - centre;
-
-    let angle = from_centre.y.atan2(from_centre.x);
-    let dir = if (angle - start).rem_euclid(TAU) <= end - start {
-        if from_centre.length_squared() > 0.0 {
-            from_centre.normalize()
-        } else {
-            DVec2::new(start.cos(), start.sin())
-        }
+/// The arc branch itself: one corner's circle of `radius` about `centre`,
+/// the wedge between `a` and `b` its rounded span, valued at `p`. `reflex`
+/// above zero means the wedge runs past a half turn, so it is read as
+/// everything except the complementary wedge from `b` back to `a`.
+fn arc_value(centre: DVec2, radius: f64, a: DVec2, b: DVec2, reflex: f64, p: DVec2) -> f64 {
+    let v = p - centre;
+    let inside = if reflex == 0.0 {
+        a.perp_dot(v) >= 0.0 && v.perp_dot(b) >= 0.0
     } else {
-        let (a, b) = (
-            DVec2::new(start.cos(), start.sin()),
-            DVec2::new(end.cos(), end.sin()),
-        );
-        if from_centre.dot(a) >= from_centre.dot(b) {
-            a
-        } else {
-            b
-        }
+        !(b.perp_dot(v) > 0.0 && v.perp_dot(a) > 0.0)
     };
-    radius - from_centre.dot(dir)
+    if inside {
+        radius - v.length()
+    } else {
+        radius - v.dot(a).max(v.dot(b))
+    }
 }
 
 /// The verifier: probes the read against the analytic distance, and finds
@@ -1219,7 +1215,7 @@ mod tests {
     use crate::camera::{world_units_per_metre, world_y_to_lat};
     use crate::render::shape_atlas::{ATLAS_MAX_REGION_AXIS, AtlasAllocator};
     use crate::render::shape_cache::ShapeCache;
-    use crate::render::shape_outline::HullFit;
+    use crate::render::shape_outline::{CORNER_WRAP_LIMIT, HullFit};
     use crate::render::shape_test_shapes::{fits_rings, hull_with, square_ring, sweep_rings};
     use crate::render::shapes::HullAlign;
     use std::io::Write;
@@ -1413,11 +1409,15 @@ mod tests {
                 );
                 let (got_centre, got_radius) = arc_in_world(&grid, &grid.arcs[stored as usize]);
                 let stored_arc = grid.arcs[stored as usize];
+                let want_a = DVec2::new(want_start.cos(), want_start.sin());
+                let want_b = DVec2::new(want_end.cos(), want_end.sin());
+                let got_a = DVec2::new(stored_arc.a[0] as f64, stored_arc.a[1] as f64);
+                let got_b = DVec2::new(stored_arc.b[0] as f64, stored_arc.b[1] as f64);
                 assert!(
                     got_centre.distance(DVec2::from(want_centre)) <= slack
                         && (got_radius - want_radius).abs() <= slack
-                        && (stored_arc.start as f64 - want_start).abs() < 1e-4
-                        && (stored_arc.end as f64 - want_end).abs() < 1e-4,
+                        && got_a.distance(want_a) < 1e-4
+                        && got_b.distance(want_b) < 1e-4,
                     "leaf at {texel_centre} overlaps arc at {want_centre:?} r={want_radius} but \
                      stores a different one at {got_centre} r={got_radius}"
                 );
@@ -1706,8 +1706,12 @@ mod tests {
             let mut probes = probe_points(&grid);
             for arc in &grid.arcs {
                 let (centre, radius) = arc_in_world(&grid, arc);
-                let bisector = 0.5 * (arc.start as f64 + arc.end as f64);
-                let dir = DVec2::new(bisector.cos(), bisector.sin());
+                let (a, b) = (
+                    DVec2::new(arc.a[0] as f64, arc.a[1] as f64),
+                    DVec2::new(arc.b[0] as f64, arc.b[1] as f64),
+                );
+                let mid = if arc.reflex > 0.0 { -(a + b) } else { a + b };
+                let dir = mid.normalize();
                 let steps = 200;
                 probes.extend(
                     (0..=steps)
@@ -2051,23 +2055,25 @@ mod tests {
                     continue;
                 };
                 let (centre, radius) = arc_in_world(&grid, arc);
-                for endpoint in [arc.start as f64, arc.end as f64] {
-                    let dir = DVec2::new(endpoint.cos(), endpoint.sin());
+                let (a, b) = (
+                    DVec2::new(arc.a[0] as f64, arc.a[1] as f64),
+                    DVec2::new(arc.b[0] as f64, arc.b[1] as f64),
+                );
+                // A small turn away from each end ray, back toward `a`'s
+                // side and forward past `b`'s: just outside the span, so the
+                // nearer endpoint is the one the edge meets.
+                for (dir, turn) in [(a, -0.2f64), (b, 0.2f64)] {
                     let corner = centre + dir * radius;
-                    let Some((a, inward)) = edge_at(&elements, corner, deepest, grid.texel) else {
+                    let Some((edge_point, inward)) =
+                        edge_at(&elements, corner, deepest, grid.texel)
+                    else {
                         continue;
                     };
-                    // Just outside the span on that side, so the nearer
-                    // endpoint is the one the edge meets.
-                    let past = if endpoint == arc.start as f64 {
-                        endpoint - 0.2
-                    } else {
-                        endpoint + 0.2
-                    };
-                    let away = DVec2::new(past.cos(), past.sin());
+                    let (s, c) = turn.sin_cos();
+                    let away = DVec2::new(dir.x * c - dir.y * s, dir.x * s + dir.y * c);
                     for reach in [0.2, 0.6, 0.95] {
                         let p = centre + away * radius * reach;
-                        let want = (p - a).dot(inward);
+                        let want = (p - edge_point).dot(inward);
                         let got = candidate_support(&grid, i, j, p).expect("an arc texel supports");
                         assert!(
                             (got - want).abs() <= slack,
@@ -2183,13 +2189,81 @@ mod tests {
         assert_eq!(
             size_of::<BakeArc>(),
             32,
-            "centre (8B), radius/start/end (12B), pad to a 16-byte multiple"
+            "centre (8B), radius/a/b/reflex (20B), a 16-byte multiple"
         );
         assert_eq!(size_of::<BakeArc>() % 16, 0, "a storage buffer stride");
         assert_eq!(std::mem::offset_of!(BakeArc, centre), 0);
         assert_eq!(std::mem::offset_of!(BakeArc, radius), 8);
-        assert_eq!(std::mem::offset_of!(BakeArc, start), 12);
-        assert_eq!(std::mem::offset_of!(BakeArc, end), 16);
+        assert_eq!(std::mem::offset_of!(BakeArc, a), 12);
+        assert_eq!(std::mem::offset_of!(BakeArc, b), 20);
+        assert_eq!(std::mem::offset_of!(BakeArc, reflex), 28);
+    }
+
+    /// Signed distance to the corner computed straight from the swept angle,
+    /// independent of the wedge read — the two must agree to f64 rounding.
+    fn arc_value_by_sweep(centre: DVec2, radius: f64, start: f64, end: f64, p: DVec2) -> f64 {
+        let from_centre = p - centre;
+        let angle = from_centre.y.atan2(from_centre.x);
+        let dir = if (angle - start).rem_euclid(TAU) <= end - start {
+            if from_centre.length_squared() > 0.0 {
+                from_centre.normalize()
+            } else {
+                DVec2::new(start.cos(), start.sin())
+            }
+        } else {
+            let (a, b) = (
+                DVec2::new(start.cos(), start.sin()),
+                DVec2::new(end.cos(), end.sin()),
+            );
+            if from_centre.dot(a) >= from_centre.dot(b) {
+                a
+            } else {
+                b
+            }
+        };
+        radius - from_centre.dot(dir)
+    }
+
+    /// The wedge read agrees with the swept-angle read everywhere: random
+    /// centres, radii and sweeps spanning both the ordinary and reflex
+    /// cases, probed at random points plus each arc's own end rays and
+    /// centre.
+    #[test]
+    fn arc_value_matches_the_swept_angle() {
+        let mut state = 0x9E3779B97F4A7C15u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f64 / (1u64 << 31) as f64
+        };
+
+        for _ in 0..2000 {
+            let centre = DVec2::new(next() * 200.0 - 100.0, next() * 200.0 - 100.0);
+            let radius = 1.0 + next() * 50.0;
+            let start = next() * TAU;
+            let end = start + next() * CORNER_WRAP_LIMIT;
+            let a = DVec2::new(start.cos(), start.sin());
+            let b = DVec2::new(end.cos(), end.sin());
+            let reflex = if end - start > PI { 1.0 } else { 0.0 };
+
+            let mut points = vec![centre, centre + a * radius, centre + b * radius];
+            for _ in 0..8 {
+                let angle = next() * TAU;
+                let r = next() * radius * 2.0;
+                points.push(centre + DVec2::new(angle.cos(), angle.sin()) * r);
+            }
+
+            for p in points {
+                let want = arc_value_by_sweep(centre, radius, start, end, p);
+                let got = arc_value(centre, radius, a, b, reflex, p);
+                assert!(
+                    (got - want).abs() <= 1e-9,
+                    "centre {centre} radius {radius} start {start} end {end} at {p}: \
+                     wedge read {got} vs swept-angle read {want}"
+                );
+            }
+        }
     }
 
     /// Whether `p` and all four texels it reads from take their nearest
