@@ -1356,9 +1356,9 @@ impl Engine {
     }
 
     /// Replaces the engine's shape set. Geometry keys the retained bake and a
-    /// stack's fills key its style row, so an unchanged shape is never rebuilt
-    /// and a departed one frees its regions. An empty slice clears everything.
-    /// Returns the push's cost for a perf sink.
+    /// stack's fills key its style row, so an unchanged shape is never
+    /// rebuilt and a shape absent from this push stays held, not freed. An
+    /// empty slice clears everything. Returns the push's cost for a perf sink.
     pub fn set_shapes(&mut self, shapes: &[Shape], stacks: &[StyleStack]) -> ShapePushStats {
         self.last_shapes = shapes.to_vec();
         self.last_stacks = stacks.to_vec();
@@ -1407,7 +1407,10 @@ impl Engine {
             };
             let arc_base = arcs.len() as u32;
             arcs.extend_from_slice(&cached.grid.arcs);
-            child_blocks += cached.grid.children.len();
+            // The strip's own width names the child count directly — the
+            // grid's child blocks are released once uploaded, so this reads
+            // off the placement instead.
+            child_blocks += cached.strip.map_or(0, |strip| (strip.width / 2) as usize);
             instances.push(shape_pass::ShapeInstance::new(
                 cached,
                 arc_base,
@@ -2767,7 +2770,7 @@ mod offscreen_tests {
     }
 
     #[test]
-    fn set_shapes_retains_unchanged_shapes_and_frees_departed_ones() {
+    fn set_shapes_retains_unchanged_shapes_and_holds_departed_ones() {
         let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
         let stacks = vec![demo_stack()];
         let a = square_shape(0.5, 0.5, 1e-4, 0);
@@ -2788,17 +2791,48 @@ mod offscreen_tests {
         assert_eq!(again.atlas, first.atlas, "the atlas is holding the same");
 
         let departed = engine.set_shapes(std::slice::from_ref(&a), &stacks);
-        assert_eq!(departed.instances, 1);
-        assert!(
-            departed.atlas.slot_texels < first.atlas.slot_texels,
-            "b's regions went back to the allocator"
+        assert_eq!(departed.instances, 1, "b is no longer drawn");
+        assert_eq!(
+            departed.atlas, first.atlas,
+            "b's regions stay held, not freed"
         );
+
+        let returned = engine.set_shapes(&[a.clone(), b.clone()], &stacks);
+        assert_eq!(returned.arrivals, 0, "b costs nothing on return");
+        assert_eq!(returned.upload_bytes, 0);
+        assert_eq!(returned.instances, 2);
 
         let cleared = engine.set_shapes(&[], &stacks);
         assert_eq!(cleared.instances, 0);
         assert_eq!(cleared.atlas.regions, 0, "an empty push frees everything");
         assert_eq!(cleared.rows_in_use, 0, "and every style row with it");
         assert!(engine.shape_pass_set.is_none());
+    }
+
+    #[test]
+    fn set_shapes_releases_a_placed_entrys_cpu_build_once_uploaded() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(64, 64));
+        let stacks = vec![demo_stack()];
+        let a = square_shape(0.5, 0.5, 1e-4, 0);
+
+        engine.set_shapes(std::slice::from_ref(&a), &stacks);
+        let key = shape_cache::ShapeKey::from(&a.geometry);
+        let cached = engine.shape_cache.get(&key).expect("a is retained");
+
+        assert!(
+            cached.released,
+            "the CPU-only build data was released once queued for upload"
+        );
+        assert!(!cached.grid.arcs.is_empty(), "the arc table stays");
+        assert!(
+            cached.grid.width > 0 && cached.grid.height > 0,
+            "grid dims stay"
+        );
+        assert!(cached.depth > 0.0, "the depth stays");
+        assert!(
+            cached.region.width > 0 && cached.region.height > 0,
+            "the placement stays"
+        );
     }
 
     #[test]

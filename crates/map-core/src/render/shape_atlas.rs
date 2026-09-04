@@ -101,6 +101,10 @@ pub(super) struct AtlasAllocator {
     shelves: Vec<Shelf>,
     free: HashMap<(u32, u32), Vec<(u32, u32)>>,
     live: AtlasOccupancy,
+    /// Texels per side this allocator places into — `ATLAS_SIZE` outside
+    /// tests, a smaller stand-in for a test that needs to fill an atlas
+    /// quickly.
+    side: u32,
 }
 
 /// What the atlas currently holds: regions live, the content texels in them,
@@ -116,13 +120,25 @@ pub struct AtlasOccupancy {
 
 impl AtlasAllocator {
     pub fn new() -> Self {
+        Self::with_side(ATLAS_SIZE)
+    }
+
+    /// An allocator with a side shorter than `ATLAS_SIZE`, so a test can
+    /// fill it with a handful of regions instead of thousands.
+    #[cfg(test)]
+    pub(super) fn new_with_side(side: u32) -> Self {
+        Self::with_side(side)
+    }
+
+    fn with_side(side: u32) -> Self {
         Self {
             shelves: Vec::new(),
             free: HashMap::new(),
             live: AtlasOccupancy {
-                capacity_texels: ATLAS_SIZE as u64 * ATLAS_SIZE as u64,
+                capacity_texels: side as u64 * side as u64,
                 ..Default::default()
             },
+            side,
         }
     }
 
@@ -137,7 +153,7 @@ impl AtlasAllocator {
         let gutter = 2 * ATLAS_GUTTER;
         let slot_w = round_up(width + gutter);
         let slot_h = round_up(height + gutter);
-        if slot_w > ATLAS_SIZE || slot_h > ATLAS_SIZE {
+        if slot_w > self.side || slot_h > self.side {
             return None;
         }
 
@@ -178,7 +194,7 @@ impl AtlasAllocator {
     /// above the topmost.
     fn place_on_a_shelf(&mut self, slot_w: u32, slot_h: u32) -> Option<(u32, u32)> {
         for shelf in &mut self.shelves {
-            if shelf.height == slot_h && shelf.cursor + slot_w <= ATLAS_SIZE {
+            if shelf.height == slot_h && shelf.cursor + slot_w <= self.side {
                 let origin = (shelf.cursor, shelf.y);
                 shelf.cursor += slot_w;
                 return Some(origin);
@@ -188,7 +204,7 @@ impl AtlasAllocator {
             .shelves
             .last()
             .map_or(0, |shelf| shelf.y + shelf.height);
-        if y + slot_h > ATLAS_SIZE {
+        if y + slot_h > self.side {
             return None;
         }
         self.shelves.push(Shelf {
