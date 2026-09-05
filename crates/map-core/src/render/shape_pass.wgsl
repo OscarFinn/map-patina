@@ -68,10 +68,12 @@ struct StrokeRecord {
 // One shape as the pass draws it, positions reference-relative. Flat scalars
 // match `ShapeInstance`'s `#[repr(C)]` layout.
 struct ShapeInstance {
-    bbox_min_x: f32,
-    bbox_min_y: f32,
-    bbox_max_x: f32,
-    bbox_max_y: f32,
+    centre_x: f32,
+    centre_y: f32,
+    axis_x: f32,
+    axis_y: f32,
+    half_along: f32,
+    half_across: f32,
     region_x: u32,
     region_y: u32,
     region_w: u32,
@@ -138,15 +140,20 @@ struct VsOut {
     @location(1) @interpolate(flat) instance: u32,
 }
 
-// One instance per shape: the shared unit quad over this shape's box, grown
-// by whatever its own style reaches outside the rim.
+// One instance per shape: the shared unit quad over this shape's own box,
+// which need not lie on the map axes. Reach is the same in every direction,
+// so both half-extents grow by it and every pixel the fragment stage can
+// paint stays inside.
 @vertex
 fn vs_main(@location(0) unit_pos: vec2f, @builtin(instance_index) index: u32) -> VsOut {
     let instance = instances[index];
-    let margin = vec2f(outward_reach(instance));
-    let lo = vec2f(instance.bbox_min_x, instance.bbox_min_y) - margin;
-    let hi = vec2f(instance.bbox_max_x, instance.bbox_max_y) + margin;
-    let world_pos = mix(lo, hi, unit_pos);
+    let along = vec2f(instance.axis_x, instance.axis_y);
+    let across = vec2f(-along.y, along.x);
+    let half = vec2f(instance.half_along, instance.half_across) + vec2f(outward_reach(instance));
+    let corner = half * (2.0 * unit_pos - vec2f(1.0));
+    let world_pos = vec2f(instance.centre_x, instance.centre_y)
+        + along * corner.x
+        + across * corner.y;
 
     var out: VsOut;
     out.pos = shape.transform * vec4f(world_pos, 0.0, 1.0);

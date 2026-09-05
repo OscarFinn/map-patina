@@ -60,10 +60,12 @@ impl ShapeImmediate {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct ShapeInstance {
-    bbox_min_x: f32,
-    bbox_min_y: f32,
-    bbox_max_x: f32,
-    bbox_max_y: f32,
+    centre_x: f32,
+    centre_y: f32,
+    axis_x: f32,
+    axis_y: f32,
+    half_along: f32,
+    half_across: f32,
     region_x: u32,
     region_y: u32,
     region_w: u32,
@@ -98,10 +100,12 @@ impl ShapeInstance {
         // origin does; zero keeps the record honest about holding nothing.
         let (strip_x, strip_y) = cached.strip.map_or((0, 0), |strip| (strip.x, strip.y));
         Self {
-            bbox_min_x: cached.bbox_min.x as f32,
-            bbox_min_y: cached.bbox_min.y as f32,
-            bbox_max_x: cached.bbox_max.x as f32,
-            bbox_max_y: cached.bbox_max.y as f32,
+            centre_x: cached.oriented.centre.x as f32,
+            centre_y: cached.oriented.centre.y as f32,
+            axis_x: cached.oriented.axis.x as f32,
+            axis_y: cached.oriented.axis.y as f32,
+            half_along: cached.oriented.half.x as f32,
+            half_across: cached.oriented.half.y as f32,
             region_x: region.origin_x,
             region_y: region.origin_y,
             region_w: region.width,
@@ -411,20 +415,24 @@ mod tests {
 
     #[test]
     fn shape_pass_layouts_are_pinned() {
-        assert_eq!(size_of::<ShapeInstance>(), 80, "twenty 4-byte scalars");
-        assert_eq!(std::mem::offset_of!(ShapeInstance, bbox_min_x), 0);
-        assert_eq!(std::mem::offset_of!(ShapeInstance, bbox_max_y), 12);
-        assert_eq!(std::mem::offset_of!(ShapeInstance, region_x), 16);
-        assert_eq!(std::mem::offset_of!(ShapeInstance, region_h), 28);
-        assert_eq!(std::mem::offset_of!(ShapeInstance, strip_x), 32);
-        assert_eq!(std::mem::offset_of!(ShapeInstance, arc_base), 40);
-        assert_eq!(std::mem::offset_of!(ShapeInstance, style_row), 44);
-        assert_eq!(std::mem::offset_of!(ShapeInstance, origin_x), 48);
-        assert_eq!(std::mem::offset_of!(ShapeInstance, texel), 56);
-        assert_eq!(std::mem::offset_of!(ShapeInstance, depth), 60);
-        assert_eq!(std::mem::offset_of!(ShapeInstance, stroke_base), 64);
-        assert_eq!(std::mem::offset_of!(ShapeInstance, stroke_count), 68);
-        assert_eq!(std::mem::offset_of!(ShapeInstance, opacity), 72);
+        assert_eq!(size_of::<ShapeInstance>(), 88, "twenty-two 4-byte scalars");
+        assert_eq!(std::mem::offset_of!(ShapeInstance, centre_x), 0);
+        assert_eq!(std::mem::offset_of!(ShapeInstance, centre_y), 4);
+        assert_eq!(std::mem::offset_of!(ShapeInstance, axis_x), 8);
+        assert_eq!(std::mem::offset_of!(ShapeInstance, axis_y), 12);
+        assert_eq!(std::mem::offset_of!(ShapeInstance, half_along), 16);
+        assert_eq!(std::mem::offset_of!(ShapeInstance, half_across), 20);
+        assert_eq!(std::mem::offset_of!(ShapeInstance, region_x), 24);
+        assert_eq!(std::mem::offset_of!(ShapeInstance, region_h), 36);
+        assert_eq!(std::mem::offset_of!(ShapeInstance, strip_x), 40);
+        assert_eq!(std::mem::offset_of!(ShapeInstance, arc_base), 48);
+        assert_eq!(std::mem::offset_of!(ShapeInstance, style_row), 52);
+        assert_eq!(std::mem::offset_of!(ShapeInstance, origin_x), 56);
+        assert_eq!(std::mem::offset_of!(ShapeInstance, texel), 64);
+        assert_eq!(std::mem::offset_of!(ShapeInstance, depth), 68);
+        assert_eq!(std::mem::offset_of!(ShapeInstance, stroke_base), 72);
+        assert_eq!(std::mem::offset_of!(ShapeInstance, stroke_count), 76);
+        assert_eq!(std::mem::offset_of!(ShapeInstance, opacity), 80);
 
         assert_eq!(
             size_of::<ShapeImmediate>(),
@@ -457,10 +465,12 @@ mod tests {
         assert_eq!(
             fields,
             vec![
-                "bbox_min_x",
-                "bbox_min_y",
-                "bbox_max_x",
-                "bbox_max_y",
+                "centre_x",
+                "centre_y",
+                "axis_x",
+                "axis_y",
+                "half_along",
+                "half_across",
                 "region_x",
                 "region_y",
                 "region_w",

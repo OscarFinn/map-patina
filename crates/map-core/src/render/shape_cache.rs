@@ -18,7 +18,7 @@ use crate::camera::{world_units_per_metre, world_y_to_lat};
 use super::shape_atlas::{
     ATLAS_GUTTER, ATLAS_SLOT_GRANULARITY, AtlasAllocator, AtlasRegion, child_strip_size,
 };
-use super::shape_bake::{BAKE_TEXELS_ACROSS, BakeGrid};
+use super::shape_bake::{BAKE_TEXELS_ACROSS, BakeGrid, OrientedBox};
 use super::shape_bake_pool::{BakeDone, BakeJob, BakeProducts, BuiltShape};
 use super::shape_outline::{HullFit, OutlineElement};
 use super::shapes::{HullAlign, ShapeGeometry};
@@ -100,6 +100,9 @@ pub(super) struct CachedShape {
     pub outline: Vec<OutlineElement>,
     pub bbox_min: DVec2,
     pub bbox_max: DVec2,
+    /// The box the pass lays its quad on; the axis-aligned pair above is what
+    /// the cull works from.
+    pub oriented: OrientedBox,
     pub depth: f64,
     pub grid: BakeGrid,
     pub region: AtlasRegion,
@@ -145,6 +148,8 @@ fn translate(cached: &mut CachedShape, delta: DVec2) {
     }
     cached.bbox_min += delta;
     cached.bbox_max += delta;
+    // A move cannot turn or resize a box, so only its centre travels.
+    cached.oriented.centre += delta;
     cached.grid.origin += delta;
 }
 
@@ -423,6 +428,7 @@ impl ShapeCache {
             outline,
             bbox_min,
             bbox_max,
+            oriented,
             grid,
         } = built;
         let Some(region) = self.allocate_with_eviction(allocator, grid.width, grid.height) else {
@@ -451,6 +457,7 @@ impl ShapeCache {
             outline,
             bbox_min,
             bbox_max,
+            oriented,
             depth: grid.depth,
             grid,
             region,
@@ -976,6 +983,20 @@ mod tests {
         assert!(
             world(before.bbox_min, old_reference).distance(world(after.bbox_min, new_reference))
                 < 1e-12
+        );
+        assert!(
+            world(before.oriented.centre, old_reference)
+                .distance(world(after.oriented.centre, new_reference))
+                < 1e-12,
+            "the oriented box stayed where the shape is"
+        );
+        assert_eq!(
+            after.oriented.axis, before.oriented.axis,
+            "a move cannot turn the box"
+        );
+        assert_eq!(
+            after.oriented.half, before.oriented.half,
+            "a move cannot resize the box"
         );
         for (a, b) in before.outline.iter().zip(&after.outline) {
             let anchor = |e: &OutlineElement| match *e {

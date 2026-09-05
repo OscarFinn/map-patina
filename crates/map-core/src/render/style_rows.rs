@@ -41,13 +41,13 @@ const ROW_TEXEL_BYTES: u32 = 8;
 
 /// `StrokeRecord::unit`, mirrored in `shape_pass.wgsl`.
 const STROKE_UNIT_PX: u32 = 0;
-const STROKE_UNIT_M: u32 = 1;
+pub(super) const STROKE_UNIT_M: u32 = 1;
 
 /// `StrokeRecord::align`, mirrored in `shape_pass.wgsl`: which way the band
 /// is pushed off its centre line, deeper or shallower.
-const STROKE_ALIGN_INSIDE: i32 = -1;
+pub(super) const STROKE_ALIGN_INSIDE: i32 = -1;
 const STROKE_ALIGN_CENTRE: i32 = 0;
-const STROKE_ALIGN_OUTSIDE: i32 = 1;
+pub(super) const STROKE_ALIGN_OUTSIDE: i32 = 1;
 
 /// One stroke as the shader reads it: the depth fraction its centre line sits
 /// at, its width in `unit`'s own lengths, which side of the line the band

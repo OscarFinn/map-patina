@@ -80,6 +80,37 @@ pub(super) fn fits_rings() -> Vec<(&'static str, Vec<[f64; 2]>)> {
     ]
 }
 
+/// Brush radii the readback and box tests sweep, as fractions of a ring's
+/// widest axis: a hairline and a heavy edge.
+pub(super) const BRUSH_FRACTIONS: [f64; 2] = [0.02, 0.08];
+
+/// Turn the box tests apply to a ring so its own long axis leaves the map
+/// axes, in degrees.
+pub(super) const OFF_AXIS_DEGREES: f64 = 27.0;
+
+/// The widest of `ring`'s two axis extents.
+pub(super) fn ring_span(ring: &[[f64; 2]]) -> f64 {
+    let extent = |axis: usize| {
+        let values = ring.iter().map(|p| p[axis]);
+        values.clone().fold(f64::MIN, f64::max) - values.fold(f64::MAX, f64::min)
+    };
+    extent(0).max(extent(1))
+}
+
+/// `ring` turned by `degrees` about its own centroid.
+pub(super) fn rotated_ring(ring: &[[f64; 2]], degrees: f64) -> Vec<[f64; 2]> {
+    let n = ring.len() as f64;
+    let cx = ring.iter().map(|p| p[0]).sum::<f64>() / n;
+    let cy = ring.iter().map(|p| p[1]).sum::<f64>() / n;
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    ring.iter()
+        .map(|&[x, y]| {
+            let (dx, dy) = (x - cx, y - cy);
+            [cx + dx * cos - dy * sin, cy + dx * sin + dy * cos]
+        })
+        .collect()
+}
+
 /// A hull at inside alignment with a brush of radius `half` (so its trace
 /// offset is `half` too), at the adjusting fit and the plain spread.
 pub(super) fn hull_with(ring: Vec<[f64; 2]>, half: f64) -> ShapeGeometry {

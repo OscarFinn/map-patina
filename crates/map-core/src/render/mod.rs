@@ -3458,6 +3458,16 @@ mod offscreen_tests {
         }
     }
 
+    /// The rings the readback tests run over: the fit families and the square.
+    fn readback_rings() -> Vec<(String, Vec<[f64; 2]>)> {
+        let mut rings: Vec<(String, Vec<[f64; 2]>)> = shape_test_shapes::fits_rings()
+            .into_iter()
+            .map(|(name, ring)| (name.to_string(), ring))
+            .collect();
+        rings.push(("square".into(), shape_test_shapes::square_ring(1.0)));
+        rings
+    }
+
     /// The acceptance check: the shader's own per-pixel depth against the
     /// exact distance to the shape it was baked from. Runs the real pass
     /// through a float target, so what is compared is what the draw computes.
@@ -3475,15 +3485,10 @@ mod offscreen_tests {
             Viewport::new(READBACK_SIZE as f64, READBACK_SIZE as f64),
         );
 
-        let mut families: Vec<(String, Vec<[f64; 2]>)> = shape_test_shapes::fits_rings()
-            .into_iter()
-            .map(|(name, ring)| (name.to_string(), ring))
-            .collect();
-        families.push(("square".into(), shape_test_shapes::square_ring(1.0)));
-
+        let families = readback_rings();
         let mut worst = Vec::new();
         for (name, ring) in families {
-            for brush in [0.02, 0.08] {
+            for brush in shape_test_shapes::BRUSH_FRACTIONS {
                 let geometry = readback_geometry(&ring, brush);
                 engine.set_shapes(
                     &[Shape {
@@ -3567,6 +3572,158 @@ mod offscreen_tests {
             assert!(
                 *error <= *bound,
                 "{name}: worst depth error {error} exceeds the read's bound {bound}"
+            );
+        }
+    }
+
+    /// How far past the rim one style's ink can reach, mirroring the shader's
+    /// `outward_reach`: one screen pixel for the rim's own fade, plus the
+    /// widest outward stroke.
+    fn outward_reach(
+        strokes: &[style_rows::StrokeRecord],
+        run: (u32, u32),
+        depth: f64,
+        world_per_px: f64,
+        world_per_m: f64,
+    ) -> f64 {
+        let mut reach = world_per_px;
+        for stroke in &strokes[run.0 as usize..(run.0 + run.1) as usize] {
+            let per_unit = if stroke.unit == style_rows::STROKE_UNIT_M {
+                world_per_m
+            } else {
+                world_per_px
+            };
+            let half_width = stroke.width as f64 * 0.5 * per_unit;
+            let centre = stroke.offset as f64 * depth;
+            let outermost = if stroke.align == style_rows::STROKE_ALIGN_INSIDE {
+                centre
+            } else if stroke.align == style_rows::STROKE_ALIGN_OUTSIDE {
+                centre - 2.0 * half_width
+            } else {
+                centre - half_width
+            };
+            reach = reach.max(world_per_px - outermost);
+        }
+        reach
+    }
+
+    /// The quad's one promise: every pixel within outward reach of the ink
+    /// is rasterised, for each test shape and its turned copy. Uncovered
+    /// pixels report no world position, so at bearing 0 and pitch 0 the
+    /// camera's own inverse maps them.
+    #[test]
+    fn the_quad_covers_every_pixel_within_reach_of_every_test_shape() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(READBACK_SIZE, READBACK_SIZE));
+        let pool = engine.use_inline_bake_pool();
+        let camera = Camera::new(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom: READBACK_ZOOM,
+                bearing: 0.0,
+                pitch: 0.0,
+            },
+            Viewport::new(READBACK_SIZE as f64, READBACK_SIZE as f64),
+        );
+
+        let mut families = Vec::new();
+        for (name, ring) in readback_rings() {
+            let turned =
+                shape_test_shapes::rotated_ring(&ring, shape_test_shapes::OFF_AXIS_DEGREES);
+            families.push((name.clone(), ring));
+            families.push((format!("{name} turned"), turned));
+        }
+
+        let world_per_px = 1.0 / camera.scale();
+        let mut counts = Vec::new();
+        for (name, ring) in families {
+            for brush in shape_test_shapes::BRUSH_FRACTIONS {
+                let geometry = readback_geometry(&ring, brush);
+                engine.set_shapes(
+                    &[Shape {
+                        geometry: geometry.clone(),
+                        style: 0,
+                        opacity: 1.0,
+                    }],
+                    std::slice::from_ref(&demo_stack()),
+                );
+                engine.settle_shapes(&pool, &camera);
+                assert_eq!(
+                    engine.draw_set.instances, 1,
+                    "{name} at brush {brush} must draw"
+                );
+
+                let reference = engine.shape_cache.reference();
+                let cached = engine
+                    .shape_cache
+                    .get(&shape_cache::ShapeKey::from(&geometry))
+                    .expect("the shape is retained");
+                let (depth, bbox_min, bbox_max) = (cached.depth, cached.bbox_min, cached.bbox_max);
+                let local = ShapeGeometry {
+                    ring: geometry
+                        .ring
+                        .iter()
+                        .map(|&[x, y]| [x - reference.x, y - reference.y])
+                        .collect(),
+                    ..geometry.clone()
+                };
+                let (pieces, elements) = shape_bake::resolve(&local);
+                let reach = outward_reach(
+                    &engine.shape_rows.strokes,
+                    engine.shape_rows.stroke_run[0],
+                    depth,
+                    world_per_px,
+                    crate::camera::world_units_per_metre(world_y_to_lat(reference.y)),
+                );
+
+                let pixels = engine.read_shape_depth(&camera, READBACK_SIZE);
+                let (mut quad, mut axis_box, mut missed) = (0usize, 0usize, 0usize);
+                for (index, pixel) in pixels.iter().enumerate() {
+                    let screen = DVec2::new(
+                        (index as u32 % READBACK_SIZE) as f64 + 0.5,
+                        (index as u32 / READBACK_SIZE) as f64 + 0.5,
+                    );
+                    let p = camera.screen_to_world(screen.x, screen.y) - reference;
+                    let rasterised = pixel[3] >= 1.0;
+                    if rasterised {
+                        quad += 1;
+                        let reported = DVec2::new(pixel[1] as f64, pixel[2] as f64);
+                        assert!(
+                            reported.distance(p) <= world_per_px,
+                            "{name} at brush {brush}: the pixel-to-world map puts {screen} at \
+                             {p}, the shader at {reported}"
+                        );
+                    }
+                    // Past the axis-aligned box by more than the reach, the
+                    // ink is further still: nothing to paint there.
+                    if p.cmplt(bbox_min - DVec2::splat(reach)).any()
+                        || p.cmpgt(bbox_max + DVec2::splat(reach)).any()
+                    {
+                        continue;
+                    }
+                    axis_box += 1;
+                    let distance = shape_bake::outline_distance(p, &elements);
+                    let signed = if shape_bake::coverage(p, &pieces) > 0.0 {
+                        distance
+                    } else {
+                        -distance
+                    };
+                    if signed > -reach && !rasterised {
+                        missed += 1;
+                    }
+                }
+                assert_eq!(
+                    missed, 0,
+                    "{name} at brush {brush}: {missed} pixels within reach of the ink went \
+                     unrasterised"
+                );
+                counts.push((format!("{name}@{brush}"), quad, axis_box));
+            }
+        }
+
+        for (name, quad, axis_box) in &counts {
+            println!(
+                "coverage {name}: the quad rasterised {quad} pixels, \
+                 the axis-aligned box plus reach holds {axis_box}"
             );
         }
     }

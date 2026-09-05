@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use glam::DVec2;
 
-use super::shape_bake::{BakeGrid, bake, bbox, resolve};
+use super::shape_bake::{BakeGrid, OrientedBox, bake, bbox, oriented_box, resolve};
 use super::shape_cache::ShapeKey;
 use super::shape_outline::OutlineElement;
 use super::shapes::ShapeGeometry;
@@ -48,10 +48,13 @@ pub(super) struct BuiltShape {
     pub outline: Vec<OutlineElement>,
     pub bbox_min: DVec2,
     pub bbox_max: DVec2,
+    pub oriented: OrientedBox,
     pub grid: BakeGrid,
 }
 
-/// What one job produced.
+/// What one job produced. One travels per shape baked, so the built
+/// variant stays inline rather than boxed.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum BakeProducts {
     Built(BuiltShape),
     /// No ink or no depth of its own: there is nothing to place.
@@ -85,20 +88,27 @@ impl BakeGate {
     }
 }
 
-/// Runs `job` unless the gate turns it away. The three calls are the whole
-/// bake: resolve the geometry into pieces and an outline, measure its box,
+/// Runs `job` unless the gate turns it away. The calls are the whole bake:
+/// resolve the geometry into pieces and an outline, measure its two boxes,
 /// fill its grid.
 fn run_job(job: BakeJob, gate: &Mutex<BakeGate>) -> BakeDone {
     let started = Instant::now();
     let products = if gate.lock().unwrap().allows(&job) {
         let (pieces, outline) = resolve(&job.geometry);
-        match (bbox(&pieces), bake(&pieces, &outline, job.texels_across)) {
-            (Some((bbox_min, bbox_max)), Some(grid)) => BakeProducts::Built(BuiltShape {
-                outline,
-                bbox_min,
-                bbox_max,
-                grid,
-            }),
+        match (
+            bbox(&pieces),
+            oriented_box(&pieces),
+            bake(&pieces, &outline, job.texels_across),
+        ) {
+            (Some((bbox_min, bbox_max)), Some(oriented), Some(grid)) => {
+                BakeProducts::Built(BuiltShape {
+                    outline,
+                    bbox_min,
+                    bbox_max,
+                    oriented,
+                    grid,
+                })
+            }
             _ => BakeProducts::NoInk,
         }
     } else {

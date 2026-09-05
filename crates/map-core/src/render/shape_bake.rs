@@ -1032,6 +1032,80 @@ pub(super) fn bbox(pieces: &[Piece]) -> Option<(DVec2, DVec2)> {
     (min.x <= max.x).then_some((min, max))
 }
 
+/// A box around the ink that need not lie on the map axes: `centre` its
+/// middle, `axis` the unit vector along its first side, and `half` the two
+/// half-extents, `x` along `axis` and `y` along the quarter turn from it.
+/// Same frame as `bbox`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct OrientedBox {
+    pub centre: DVec2,
+    pub axis: DVec2,
+    pub half: DVec2,
+}
+
+impl OrientedBox {
+    /// The quarter turn from `axis`, the direction `half.y` runs along.
+    pub fn across(&self) -> DVec2 {
+        DVec2::new(-self.axis.y, self.axis.x)
+    }
+}
+
+/// The smallest-area box around the ink over a fixed set of directions: every
+/// edge of every piece, plus the map x-axis. A least-area box always lies
+/// flush against an edge, and keeping the x-axis in the set means the answer
+/// is never worse than `bbox`. `None` when the pieces carry no points at all.
+pub(super) fn oriented_box(pieces: &[Piece]) -> Option<OrientedBox> {
+    let mut points: Vec<(DVec2, f64)> = Vec::new();
+    let mut axes = vec![DVec2::X];
+    for piece in pieces {
+        match piece {
+            Piece::Poly { pts, radii } => {
+                for (i, (&p, &r)) in pts.iter().zip(radii).enumerate() {
+                    points.push((p, r));
+                    if let Some(axis) = (pts[(i + 1) % pts.len()] - p).try_normalize() {
+                        axes.push(axis);
+                    }
+                }
+            }
+            Piece::Seg { a, b, ra, rb } => {
+                points.push((*a, *ra));
+                points.push((*b, *rb));
+                if let Some(axis) = (*b - *a).try_normalize() {
+                    axes.push(axis);
+                }
+            }
+        }
+    }
+    if points.is_empty() {
+        return None;
+    }
+
+    let mut best: Option<OrientedBox> = None;
+    let mut best_area = f64::INFINITY;
+    for axis in axes {
+        let across = DVec2::new(-axis.y, axis.x);
+        let mut min = DVec2::splat(f64::INFINITY);
+        let mut max = DVec2::splat(f64::NEG_INFINITY);
+        for &(p, r) in &points {
+            let projected = DVec2::new(p.dot(axis), p.dot(across));
+            min = min.min(projected - DVec2::splat(r));
+            max = max.max(projected + DVec2::splat(r));
+        }
+        let half = (max - min) * 0.5;
+        let area = half.x * half.y;
+        if area < best_area {
+            best_area = area;
+            let mid = (min + max) * 0.5;
+            best = Some(OrientedBox {
+                centre: axis * mid.x + across * mid.y,
+                axis,
+                half,
+            });
+        }
+    }
+    best
+}
+
 /// Lower bound on the ink's deepest point: outline distance sampled at the
 /// moved polygon's own points and their centroid. Never the true inradius,
 /// so a normalised 1.0 can sit a touch short of the real deepest texel.
@@ -1216,7 +1290,10 @@ mod tests {
     use crate::render::shape_atlas::{ATLAS_MAX_REGION_AXIS, AtlasAllocator};
     use crate::render::shape_cache::ShapeCache;
     use crate::render::shape_outline::{CORNER_WRAP_LIMIT, HullFit};
-    use crate::render::shape_test_shapes::{fits_rings, hull_with, square_ring, sweep_rings};
+    use crate::render::shape_test_shapes::{
+        BRUSH_FRACTIONS, OFF_AXIS_DEGREES, fits_rings, hull_with, ring_span, rotated_ring,
+        square_ring, sweep_rings,
+    };
     use crate::render::shapes::HullAlign;
     use std::io::Write;
     use std::time::Instant;
@@ -1259,6 +1336,117 @@ mod tests {
             }
         }
         hulls
+    }
+
+    /// Every point the boxes are built from, with the radius it carries.
+    fn piece_points(pieces: &[Piece]) -> Vec<(DVec2, f64)> {
+        let mut points = Vec::new();
+        for piece in pieces {
+            match piece {
+                Piece::Poly { pts, radii } => {
+                    points.extend(pts.iter().copied().zip(radii.iter().copied()));
+                }
+                Piece::Seg { a, b, ra, rb } => points.extend([(*a, *ra), (*b, *rb)]),
+            }
+        }
+        points
+    }
+
+    /// Every hull the oriented box is checked over: the fit families and the
+    /// square, each also turned off the map axes, at both brushes.
+    fn box_hulls() -> Vec<(String, ShapeGeometry)> {
+        let mut rings: Vec<(String, Vec<[f64; 2]>)> = fits_rings()
+            .into_iter()
+            .map(|(name, ring)| (name.to_string(), ring))
+            .collect();
+        rings.push(("square".into(), square_ring(1.0)));
+
+        let mut hulls = Vec::new();
+        for (name, ring) in rings {
+            for turned in [false, true] {
+                let ring = if turned {
+                    rotated_ring(&ring, OFF_AXIS_DEGREES)
+                } else {
+                    ring.clone()
+                };
+                for fraction in BRUSH_FRACTIONS {
+                    let label = if turned {
+                        format!("{name} turned@{fraction}")
+                    } else {
+                        format!("{name}@{fraction}")
+                    };
+                    let brush = ring_span(&ring) * fraction;
+                    hulls.push((label, hull_with(ring.clone(), brush)));
+                }
+            }
+        }
+        hulls
+    }
+
+    /// The oriented box's two promises: the ink sits inside it, and it never
+    /// covers more ground than `bbox`.
+    #[test]
+    fn the_oriented_box_holds_every_point_and_never_beats_the_bbox() {
+        for (name, hull) in box_hulls() {
+            let (pieces, _) = resolve(&hull);
+            let (min, max) = bbox(&pieces).expect("the hull has ink");
+            let oriented = oriented_box(&pieces).expect("the hull has ink");
+            let slack = (max - min).max_element() * 1e-12;
+
+            for (p, r) in piece_points(&pieces) {
+                let from_centre = p - oriented.centre;
+                let along = from_centre.dot(oriented.axis).abs() + r;
+                let across = from_centre.dot(oriented.across()).abs() + r;
+                assert!(
+                    along <= oriented.half.x + slack,
+                    "{name}: {p} reaches {along} along the axis, past {}",
+                    oriented.half.x
+                );
+                assert!(
+                    across <= oriented.half.y + slack,
+                    "{name}: {p} reaches {across} across the axis, past {}",
+                    oriented.half.y
+                );
+            }
+
+            let bbox_area = (max.x - min.x) * (max.y - min.y);
+            let box_area = 4.0 * oriented.half.x * oriented.half.y;
+            assert!(
+                box_area <= bbox_area * (1.0 + 1e-12),
+                "{name}: the oriented box covers {box_area} against the bbox's {bbox_area}"
+            );
+        }
+    }
+
+    /// A shape already lying on the map axes keeps the box it had.
+    #[test]
+    fn an_axis_aligned_squares_box_is_its_bbox() {
+        let ring = square_ring(1.0);
+        for fraction in BRUSH_FRACTIONS {
+            let (pieces, _) = resolve(&hull_with(ring.clone(), ring_span(&ring) * fraction));
+            let (min, max) = bbox(&pieces).expect("the square has ink");
+            let oriented = oriented_box(&pieces).expect("the square has ink");
+            assert_eq!(oriented.axis, DVec2::X);
+            assert_eq!(oriented.centre, (min + max) * 0.5);
+            assert_eq!(oriented.half, (max - min) * 0.5);
+        }
+    }
+
+    /// A lone disc names no direction of its own, so it takes the x-axis.
+    #[test]
+    fn a_lone_discs_box_is_its_bbox() {
+        let at = DVec2::new(3.0, -1.0);
+        let pieces = vec![Piece::Seg {
+            a: at,
+            b: at,
+            ra: 2.0,
+            rb: 2.0,
+        }];
+        let (min, max) = bbox(&pieces).expect("the disc has ink");
+        let oriented = oriented_box(&pieces).expect("the disc has ink");
+        assert_eq!(oriented.axis, DVec2::X);
+        assert_eq!(oriented.centre, (min + max) * 0.5);
+        assert_eq!(oriented.half, (max - min) * 0.5);
     }
 
     /// Four cases the cone test has to get right: a cell with a corner
