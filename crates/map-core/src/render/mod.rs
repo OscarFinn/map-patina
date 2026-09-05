@@ -3754,10 +3754,10 @@ mod offscreen_tests {
     const READBACK_SIZE: u32 = 128;
 
     /// How far the shader may sit from the CPU read it mirrors, as a
-    /// fraction of depth: the same stored halves feeding f32 arithmetic
-    /// instead of f64, over a lever arm the read bounds at a couple of
-    /// texels.
-    const SHADER_MIRROR_SLACK_DEPTH: f64 = 1e-4;
+    /// fraction of depth: four half-float steps at a value near one. The
+    /// field is stored and filtered as halves, so the sample carries a few
+    /// steps of rounding the mirror cannot reproduce.
+    const SHADER_MIRROR_SLACK_DEPTH: f64 = 4.0 * (1.0 / 1024.0);
 
     /// `ring` recentred on the map's middle and scaled so its widest axis
     /// spans `READBACK_SPAN_WORLD`, brushed at `brush` of that span.
