@@ -1,8 +1,10 @@
-// Shape pass, see shape_pass.rs. One instanced quad per shape: the fragment
-// rebuilds the signed distance from the baked grid, reads the fill colour
-// from the style row at that depth, then walks the live strokes. The read
-// mirrors shape_bake.rs's `candidate_distance` exactly; every constant below
-// is pinned against its Rust source.
+// Shape pass, see shape_pass.rs. One instanced quad per shape: the vertex
+// stage resolves the shape's frame and strokes once per corner, the fragment
+// samples the cached distance field, reads the fill colour from the style
+// row at that depth and lays the strokes over it without touching a storage
+// buffer. The field pass fills the cache with `candidate_distance`, which
+// mirrors shape_bake.rs exactly; every constant below is pinned against its
+// Rust source.
 
 // `BakeTexel::arc` sentinels: a footpoint on a straight edge, and a pointer
 // at a 2x2 block of children instead of a boundary.
@@ -154,10 +156,40 @@ fn outward_reach(instance: ShapeInstance) -> f32 {
     return reach;
 }
 
+// Strokes a shape can carry, mirroring `SHAPE_STROKES_PER_STACK_CAP`.
+const SHAPE_STROKES_PER_STACK_CAP: u32 = 8u;
+
+// Everything the fragment stage needs, resolved once per corner and carried
+// flat: the fragment never touches a storage buffer. `frame` is the box
+// centre and axis; `field` the field's width, height, texel and the shape's
+// depth; `style` its opacity and outward reach; `ids` the field layer, style
+// row, stroke count and instance index. Bands pack two strokes per vector,
+// colours two half-float channels per word. Thirteen locations, under the
+// device request in shape_pass.rs's `request_adapter_and_device`.
 struct VsOut {
     @builtin(position) pos: vec4f,
     @location(0) world_pos: vec2f,
-    @location(1) @interpolate(flat) instance: u32,
+    @location(1) @interpolate(flat) frame: vec4f,
+    @location(2) @interpolate(flat) field: vec4f,
+    @location(3) @interpolate(flat) style: vec4f,
+    @location(4) @interpolate(flat) ids: vec4u,
+    @location(5) @interpolate(flat) band01: vec4f,
+    @location(6) @interpolate(flat) band23: vec4f,
+    @location(7) @interpolate(flat) band45: vec4f,
+    @location(8) @interpolate(flat) band67: vec4f,
+    @location(9) @interpolate(flat) color01: vec4u,
+    @location(10) @interpolate(flat) color23: vec4u,
+    @location(11) @interpolate(flat) color45: vec4u,
+    @location(12) @interpolate(flat) color67: vec4u,
+}
+
+// A premultiplied colour as two words of half-float pairs.
+fn pack_color(color: vec4f) -> vec2u {
+    return vec2u(pack2x16float(color.rg), pack2x16float(color.ba));
+}
+
+fn unpack_color(packed: vec2u) -> vec4f {
+    return vec4f(unpack2x16float(packed.x), unpack2x16float(packed.y));
 }
 
 // One instance per shape: the shared unit quad over this shape's own box,
@@ -167,9 +199,22 @@ struct VsOut {
 @vertex
 fn vs_main(@location(0) unit_pos: vec2f, @builtin(instance_index) index: u32) -> VsOut {
     let instance = instances[index];
+    let record = field_records[index];
     let along = vec2f(instance.axis_x, instance.axis_y);
     let across = vec2f(-along.y, along.x);
-    let half = vec2f(instance.half_along, instance.half_across) + vec2f(outward_reach(instance));
+
+    var bands: array<vec2f, SHAPE_STROKES_PER_STACK_CAP>;
+    var colors: array<vec2u, SHAPE_STROKES_PER_STACK_CAP>;
+    var reach = shape.world_per_px;
+    let count = min(instance.stroke_count, SHAPE_STROKES_PER_STACK_CAP);
+    for (var k: u32 = 0u; k < count; k = k + 1u) {
+        let stroke = strokes[instance.stroke_base + k];
+        bands[k] = stroke_band(stroke, instance.depth);
+        colors[k] = pack_color(stroke.color);
+        reach = max(reach, shape.world_per_px - bands[k].x);
+    }
+
+    let half = vec2f(instance.half_along, instance.half_across) + vec2f(reach);
     let corner = half * (2.0 * unit_pos - vec2f(1.0));
     let world_pos = vec2f(instance.centre_x, instance.centre_y)
         + along * corner.x
@@ -178,7 +223,18 @@ fn vs_main(@location(0) unit_pos: vec2f, @builtin(instance_index) index: u32) ->
     var out: VsOut;
     out.pos = shape.transform * vec4f(world_pos, 0.0, 1.0);
     out.world_pos = world_pos;
-    out.instance = index;
+    out.frame = vec4f(instance.centre_x, instance.centre_y, along);
+    out.field = vec4f(f32(record.w), f32(record.h), record.texel, instance.depth);
+    out.style = vec4f(instance.opacity, reach, 0.0, 0.0);
+    out.ids = vec4u(record.layer, instance.style_row, count, index);
+    out.band01 = vec4f(bands[0], bands[1]);
+    out.band23 = vec4f(bands[2], bands[3]);
+    out.band45 = vec4f(bands[4], bands[5]);
+    out.band67 = vec4f(bands[6], bands[7]);
+    out.color01 = vec4u(colors[0], colors[1]);
+    out.color23 = vec4u(colors[2], colors[3]);
+    out.color45 = vec4u(colors[4], colors[5]);
+    out.color67 = vec4u(colors[6], colors[7]);
     return out;
 }
 
@@ -332,20 +388,40 @@ fn field_centre(instance: ShapeInstance, record: FieldRecord, ij: vec2f) -> vec2
     return vec2f(instance.centre_x, instance.centre_y) + along * offset.x + across * offset.y;
 }
 
-// The field's signed distance at `p`, world units. Discards where the
-// bilinear footprint would leave the region: past the pad there is no field.
-fn field_distance(instance: ShapeInstance, record: FieldRecord, p: vec2f) -> f32 {
-    let along = vec2f(instance.axis_x, instance.axis_y);
+// The field's signed distance at `p`, world units, from the frame's own
+// values. Discards where the bilinear footprint would leave the region: past
+// the pad there is no field.
+fn field_distance_in(
+    centre: vec2f,
+    along: vec2f,
+    size: vec2f,
+    texel: f32,
+    layer: u32,
+    depth: f32,
+    p: vec2f,
+) -> f32 {
     let across = vec2f(-along.y, along.x);
-    let size = vec2f(f32(record.w), f32(record.h));
-    let q = p - vec2f(instance.centre_x, instance.centre_y);
-    let f = vec2f(dot(q, along), dot(q, across)) / record.texel + size * 0.5;
+    let q = p - centre;
+    let f = vec2f(dot(q, along), dot(q, across)) / texel + size * 0.5;
     if any(f < vec2f(0.5)) || any(f > size - vec2f(0.5)) {
         discard;
     }
     let uv = f / f32(SHAPE_FIELD_LAYER_TEXELS);
-    return textureSampleLevel(field_layers, style_sampler, uv, record.layer, 0.0).r
-        * instance.depth;
+    return textureSampleLevel(field_layers, style_sampler, uv, layer, 0.0).r * depth;
+}
+
+// `field_distance_in` off the storage records, for the entry points that
+// still read them.
+fn field_distance(instance: ShapeInstance, record: FieldRecord, p: vec2f) -> f32 {
+    return field_distance_in(
+        vec2f(instance.centre_x, instance.centre_y),
+        vec2f(instance.axis_x, instance.axis_y),
+        vec2f(f32(record.w), f32(record.h)),
+        record.texel,
+        record.layer,
+        instance.depth,
+        p,
+    );
 }
 
 struct FieldVsOut {
@@ -385,31 +461,95 @@ fn row_sample(row: u32, d: f32) -> vec4f {
     return textureSampleLevel(style_rows, style_sampler, vec2f(u, v), 0.0);
 }
 
+// The field's signed distance at this fragment, off the carried frame.
+fn carried_distance(in: VsOut) -> f32 {
+    return field_distance_in(
+        in.frame.xy,
+        in.frame.zw,
+        in.field.xy,
+        in.field.z,
+        in.ids.x,
+        in.field.w,
+        in.world_pos,
+    );
+}
+
+// One stroke's band laid over `color`: coverage from the band's two edges,
+// then source-over.
+fn stroke_over(color: vec4f, s: f32, edge: f32, band: vec2f, packed: vec2u) -> vec4f {
+    let coverage = smoothstep(band.x - edge, band.x + edge, s)
+        * (1.0 - smoothstep(band.y - edge, band.y + edge, s));
+    let src = unpack_color(packed) * coverage;
+    return src + color * (1.0 - src.a);
+}
+
+// The shape's strokes laid over `fill`, innermost last. Each step sits inside
+// the previous one's branch, so a shape with two strokes leaves after two:
+// eight independent guards can be flattened into running every step masked,
+// a nest cannot.
+fn strokes_over_carried(in: VsOut, s: f32, edge: f32, fill: vec4f) -> vec4f {
+    let count = in.ids.z;
+    var color = fill;
+    if count > 0u {
+        color = stroke_over(color, s, edge, in.band01.xy, in.color01.xy);
+        if count > 1u {
+            color = stroke_over(color, s, edge, in.band01.zw, in.color01.zw);
+            if count > 2u {
+                color = stroke_over(color, s, edge, in.band23.xy, in.color23.xy);
+                if count > 3u {
+                    color = stroke_over(color, s, edge, in.band23.zw, in.color23.zw);
+                    if count > 4u {
+                        color = stroke_over(color, s, edge, in.band45.xy, in.color45.xy);
+                        if count > 5u {
+                            color = stroke_over(color, s, edge, in.band45.zw, in.color45.zw);
+                            if count > 6u {
+                                color = stroke_over(color, s, edge, in.band67.xy, in.color67.xy);
+                                if count > 7u {
+                                    color = stroke_over(color, s, edge, in.band67.zw, in.color67.zw);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return color;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4f {
-    let instance = instances[in.instance];
-    let s = field_distance(instance, field_records[in.instance], in.world_pos);
-    let edge = max(fwidth(s) * 0.5, instance.depth * 1e-6);
+    let depth = in.field.w;
+    let s = carried_distance(in);
+    let edge = max(fwidth(s) * 0.5, depth * 1e-6);
 
-    if s < -outward_reach(instance) {
+    if s < -in.style.y {
         discard;
     }
 
     // Fill, faded over the last screen pixel outside the rim. Strokes carry
     // their own edge, so they composite over a fill that is already resolved.
-    var color = row_sample(instance.style_row, clamp(s / instance.depth, 0.0, 1.0));
+    var color = row_sample(in.ids.y, clamp(s / depth, 0.0, 1.0));
     color = color * smoothstep(-shape.world_per_px, 0.0, s);
 
-    for (var k: u32 = 0u; k < instance.stroke_count; k = k + 1u) {
-        let stroke = strokes[instance.stroke_base + k];
-        let band = stroke_band(stroke, instance.depth);
-        let coverage = smoothstep(band.x - edge, band.x + edge, s)
-            * (1.0 - smoothstep(band.y - edge, band.y + edge, s));
-        let src = stroke.color * coverage;
-        color = src + color * (1.0 - src.a);
-    }
+    color = strokes_over_carried(in, s, edge, color);
 
-    return color * instance.opacity;
+    return color * in.style.x;
+}
+
+// Measurement entry point: `fs_main` with its eight stroke steps removed and
+// nothing else changed, so the carried varyings still cross to the fragment.
+@fragment
+fn fs_carried_no_strokes(in: VsOut) -> @location(0) vec4f {
+    let depth = in.field.w;
+    let s = carried_distance(in);
+    let edge = max(fwidth(s) * 0.5, depth * 1e-6);
+    if s < -in.style.y {
+        discard;
+    }
+    var color = row_sample(in.ids.y, clamp(s / depth, 0.0, 1.0));
+    color = color * smoothstep(-shape.world_per_px, 0.0, s);
+    return color * in.style.x + vec4f(edge * 1e-7);
 }
 
 // Readback entry point: the shader's own normalised depth and the world
@@ -417,9 +557,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
 // the shape without inverting the camera.
 @fragment
 fn fs_depth(in: VsOut) -> @location(0) vec4f {
-    let instance = instances[in.instance];
-    let s = field_distance(instance, field_records[in.instance], in.world_pos);
-    return vec4f(s / instance.depth, in.world_pos.x, in.world_pos.y, 1.0);
+    let s = carried_distance(in);
+    return vec4f(s / in.field.w, in.world_pos.x, in.world_pos.y, 1.0);
 }
 
 // Measurement entry point: one flat premultiplied colour over the whole quad,
@@ -436,8 +575,8 @@ fn fs_flat(in: VsOut) -> @location(0) vec4f {
 // the loads can be dropped.
 @fragment
 fn fs_flat_loads(in: VsOut) -> @location(0) vec4f {
-    let instance = instances[in.instance];
-    let record = field_records[in.instance];
+    let instance = instances[in.ids.w];
+    let record = field_records[in.ids.w];
     let touched = instance.centre_x + instance.centre_y + instance.axis_x + instance.axis_y
         + instance.half_along + instance.half_across + instance.depth + instance.opacity
         + f32(instance.style_row + instance.stroke_base + instance.stroke_count)
@@ -451,8 +590,8 @@ fn fs_flat_loads(in: VsOut) -> @location(0) vec4f {
 // edge exactly as the real path.
 @fragment
 fn fs_no_strokes(in: VsOut) -> @location(0) vec4f {
-    let instance = instances[in.instance];
-    let s = field_distance(instance, field_records[in.instance], in.world_pos);
+    let instance = instances[in.ids.w];
+    let s = field_distance(instance, field_records[in.ids.w], in.world_pos);
     let edge = max(fwidth(s) * 0.5, instance.depth * 1e-6);
 
     if s < -shape.world_per_px {
@@ -484,8 +623,8 @@ fn strokes_over(instance: ShapeInstance, s: f32, edge: f32, fill: vec4f) -> vec4
 // path.
 @fragment
 fn fs_no_fill(in: VsOut) -> @location(0) vec4f {
-    let instance = instances[in.instance];
-    let s = field_distance(instance, field_records[in.instance], in.world_pos);
+    let instance = instances[in.ids.w];
+    let s = field_distance(instance, field_records[in.ids.w], in.world_pos);
     let edge = max(fwidth(s) * 0.5, instance.depth * 1e-6);
     if s < -outward_reach(instance) {
         discard;
@@ -499,7 +638,7 @@ fn fs_no_fill(in: VsOut) -> @location(0) vec4f {
 // other step as the real path.
 @fragment
 fn fs_no_field(in: VsOut) -> @location(0) vec4f {
-    let instance = instances[in.instance];
+    let instance = instances[in.ids.w];
     let along = vec2f(instance.axis_x, instance.axis_y);
     let q = in.world_pos - vec2f(instance.centre_x, instance.centre_y);
     let s = min(
@@ -520,8 +659,8 @@ fn fs_no_field(in: VsOut) -> @location(0) vec4f {
 // where the real path discards.
 @fragment
 fn fs_no_discard(in: VsOut) -> @location(0) vec4f {
-    let instance = instances[in.instance];
-    let record = field_records[in.instance];
+    let instance = instances[in.ids.w];
+    let record = field_records[in.ids.w];
     let along = vec2f(instance.axis_x, instance.axis_y);
     let across = vec2f(-along.y, along.x);
     let size = vec2f(f32(record.w), f32(record.h));
@@ -545,8 +684,8 @@ fn fs_no_discard(in: VsOut) -> @location(0) vec4f {
 // the real path.
 @fragment
 fn fs_no_edge(in: VsOut) -> @location(0) vec4f {
-    let instance = instances[in.instance];
-    let s = field_distance(instance, field_records[in.instance], in.world_pos);
+    let instance = instances[in.ids.w];
+    let s = field_distance(instance, field_records[in.ids.w], in.world_pos);
     let edge = max(shape.world_per_px * 0.5, instance.depth * 1e-6);
     if s < -outward_reach(instance) {
         discard;

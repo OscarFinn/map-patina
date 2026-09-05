@@ -230,7 +230,7 @@ pub(super) fn bind_group_layout(device: &Device) -> BindGroupLayout {
             storage_entry(4, wgpu::ShaderStages::VERTEX_FRAGMENT),
             storage_entry(5, wgpu::ShaderStages::VERTEX_FRAGMENT),
             texture_entry(6, true, wgpu::TextureViewDimension::D2Array),
-            storage_entry(7, wgpu::ShaderStages::FRAGMENT),
+            storage_entry(7, wgpu::ShaderStages::VERTEX_FRAGMENT),
         ],
     })
 }
@@ -420,8 +420,10 @@ fn field_bind_group(
 /// Which fragment entry point the shape pass draws through. Anything but
 /// `Full` is a measurement build: `Flat` is the quads as one colour with no
 /// per-pixel work, `FlatLoads` the same plus the instance and field record
-/// loads `fs_main` makes, `NoStrokes` the real path with every stroke read
-/// removed. Never anything but `Full` in a build that ships.
+/// loads `fs_main` makes, `NoStrokes` the storage-read path with every
+/// stroke read removed, `CarriedNoStrokes` the real path with its stroke
+/// steps removed, and the `No*` rest the storage-read path with one step
+/// each replaced. Never anything but `Full` in a build that ships.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub(super) enum ShapePassFragment {
@@ -429,6 +431,11 @@ pub(super) enum ShapePassFragment {
     Flat,
     FlatLoads,
     NoStrokes,
+    CarriedNoStrokes,
+    NoFill,
+    NoField,
+    NoDiscard,
+    NoEdge,
 }
 
 pub(super) const SHAPE_PASS_FRAGMENT: ShapePassFragment = ShapePassFragment::Full;
@@ -446,6 +453,11 @@ pub(super) fn build_pipeline(
         ShapePassFragment::Flat => "fs_flat",
         ShapePassFragment::FlatLoads => "fs_flat_loads",
         ShapePassFragment::NoStrokes => "fs_no_strokes",
+        ShapePassFragment::CarriedNoStrokes => "fs_carried_no_strokes",
+        ShapePassFragment::NoFill => "fs_no_fill",
+        ShapePassFragment::NoField => "fs_no_field",
+        ShapePassFragment::NoDiscard => "fs_no_discard",
+        ShapePassFragment::NoEdge => "fs_no_edge",
     };
     build_pipeline_with(device, layout, color_format, "vs_main", fragment, true)
 }

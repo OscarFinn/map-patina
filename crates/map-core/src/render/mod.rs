@@ -538,12 +538,13 @@ async fn request_adapter_and_device(
         .await
         .unwrap();
 
-    // Every shader here passes one flat u32 (the paint row) between vertex
-    // and fragment stages: the iOS Simulator's Metal device offers 15
-    // inter-stage variables where wgpu's default request (16) gets refused
-    // outright, so ask for only what's used, with headroom to spare.
+    // The shape pass carries its frame and strokes from vertex to fragment
+    // in thirteen flat variables (`VsOut` in shape_pass.wgsl); every other
+    // shader passes one. The iOS Simulator's Metal device offers 15, where
+    // wgpu's default request (16) gets refused outright, so ask for what is
+    // used and no more.
     let required_limits = wgpu::Limits {
-        max_inter_stage_shader_variables: 4,
+        max_inter_stage_shader_variables: 13,
         max_immediate_size: BAND_OVERLAY_IMMEDIATE_BYTES,
         ..Default::default()
     };
@@ -2637,11 +2638,45 @@ impl Engine {
     #[cfg(test)]
     fn read_shape_depth(&mut self, camera: &Camera, size: u32) -> Vec<[f32; 4]> {
         const FORMAT: TextureFormat = TextureFormat::Rgba32Float;
-        const CHANNELS: u32 = 4;
-        let bytes_per_row = size * CHANNELS * 4;
+        let pipeline = shape_pass::build_depth_pipeline(&self.device, &self.shape_pass_bgl, FORMAT);
+        let bytes = self.read_shape_target(camera, size, &pipeline, FORMAT, 16, false);
+        bytemuck::cast_slice::<u8, f32>(&bytes)
+            .chunks_exact(4)
+            .map(|px| [px[0], px[1], px[2], px[3]])
+            .collect()
+    }
+
+    /// Renders the current shape set through the real, blended `fs_main`
+    /// pipeline over a transparent `size`x`size` target and hands back every
+    /// pixel: the premultiplied colour the pass actually draws.
+    #[cfg(test)]
+    fn read_shape_color(&mut self, camera: &Camera, size: u32) -> Vec<[f32; 4]> {
+        const FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+        let pipeline = shape_pass::build_pipeline(&self.device, &self.shape_pass_bgl, FORMAT);
+        let bytes = self.read_shape_target(camera, size, &pipeline, FORMAT, 8, true);
+        bytemuck::cast_slice::<u8, u16>(&bytes)
+            .chunks_exact(4)
+            .map(|px| [px[0], px[1], px[2], px[3]].map(|bits| half::f16::from_bits(bits).to_f32()))
+            .collect()
+    }
+
+    /// One shape draw through `pipeline` onto a fresh `size`x`size` target of
+    /// `format`, fields built first, read back as raw bytes. `with_stencil`
+    /// attaches the engine's stencil for a pipeline whose state expects one.
+    #[cfg(test)]
+    fn read_shape_target(
+        &mut self,
+        camera: &Camera,
+        size: u32,
+        pipeline: &RenderPipeline,
+        format: TextureFormat,
+        bytes_per_texel: u32,
+        with_stencil: bool,
+    ) -> Vec<u8> {
+        let bytes_per_row = size * bytes_per_texel;
 
         let texture = self.device.create_texture(&TextureDescriptor {
-            label: Some("Shape Depth Readback Target"),
+            label: Some("Shape Readback Target"),
             size: Extent3d {
                 width: size,
                 height: size,
@@ -2650,26 +2685,33 @@ impl Engine {
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
-            format: FORMAT,
+            format,
             usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Shape Depth Readback Buffer"),
+            label: Some("Shape Readback Buffer"),
             size: (bytes_per_row * size) as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let pipeline = shape_pass::build_depth_pipeline(&self.device, &self.shape_pass_bgl, FORMAT);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
         if self.encode_field_pass(&mut encoder, camera, None) {
             self.shape_fields.mark_built();
         }
         {
+            let stencil = with_stencil.then_some(RenderPassDepthStencilAttachment {
+                view: &self.stencil_view,
+                depth_ops: None,
+                stencil_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+            });
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("Shape Depth Readback Pass"),
+                label: Some("Shape Readback Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
                     depth_slice: None,
@@ -2679,10 +2721,11 @@ impl Engine {
                         store: wgpu::StoreOp::Store,
                     },
                 })],
+                depth_stencil_attachment: stencil,
                 ..Default::default()
             });
             if let Some(set) = &self.shape_pass_set {
-                pass.set_pipeline(&pipeline);
+                pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, Some(&set.bind_group), &[]);
                 let immediate = self.shape_immediate(camera);
                 pass.set_immediates(0, bytemuck::bytes_of(&immediate));
@@ -2724,15 +2767,13 @@ impl Engine {
                 timeout: None,
             })
             .expect("the readback submission completes");
-        let pixels: Vec<[f32; 4]> = {
-            let view = readback.slice(..).get_mapped_range().expect("mapped");
-            bytemuck::cast_slice::<u8, f32>(&view)
-                .chunks_exact(CHANNELS as usize)
-                .map(|px| [px[0], px[1], px[2], px[3]])
-                .collect()
-        };
+        let bytes = readback
+            .slice(..)
+            .get_mapped_range()
+            .expect("mapped")
+            .to_vec();
         readback.unmap();
-        pixels
+        bytes
     }
 
     /// The shape pass's immediate block for this frame: the shape set's own
@@ -4170,5 +4211,139 @@ mod offscreen_tests {
         let reported = engine.last_frame_timings().shape_field_jobs;
         let rechecked = engine.reconcile_shape_fields(&camera);
         assert_eq!(reported, rechecked);
+    }
+
+    /// `shape_pass.wgsl`'s `stroke_band` on the CPU: the `(outermost,
+    /// innermost)` signed distances one pixel-width stroke paints between.
+    fn cpu_stroke_band(stroke: &Stroke, depth: f64, world_per_px: f64) -> (f64, f64) {
+        let Length::Px(px) = stroke.width else {
+            unreachable!("the band test's strokes are pixel widths")
+        };
+        let half_width = px as f64 * 0.5 * world_per_px;
+        let centre = stroke.offset as f64 * depth;
+        match stroke.align {
+            StrokeAlign::Inside => (centre, centre + 2.0 * half_width),
+            StrokeAlign::Outside => (centre - 2.0 * half_width, centre),
+            StrokeAlign::Centre => (centre - half_width, centre + half_width),
+        }
+    }
+
+    /// Two strokes over no fill: an outside-aligned white rim and a centred
+    /// red ring at half depth, wide enough that a pixel can sit well inside
+    /// either band.
+    fn bands_only_stack() -> StyleStack {
+        StyleStack {
+            fills: Vec::new(),
+            strokes: vec![
+                Stroke {
+                    offset: 0.0,
+                    width: Length::Px(6.0),
+                    rgba: [255, 255, 255, 255],
+                    align: StrokeAlign::Outside,
+                },
+                Stroke {
+                    offset: 0.5,
+                    width: Length::Px(6.0),
+                    rgba: [255, 0, 0, 255],
+                    align: StrokeAlign::Centre,
+                },
+            ],
+        }
+    }
+
+    /// Through the real blended pipeline, every pixel the exact geometry puts
+    /// well inside a stroke's band carries that stroke's colour, and every
+    /// pixel well outside both bands carries nothing: the strokes the vertex
+    /// stage resolves land where the fragment stage expects them.
+    #[test]
+    fn the_strokes_paint_their_bands_and_nothing_else() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(READBACK_SIZE, READBACK_SIZE));
+        let pool = engine.use_inline_bake_pool();
+        let camera = readback_camera(READBACK_ZOOM);
+        let world_per_px = 1.0 / camera.scale();
+        let margin = 1.5 * world_per_px;
+        let stack = bands_only_stack();
+
+        let mut families = Vec::new();
+        for (name, ring) in readback_rings() {
+            let turned =
+                shape_test_shapes::rotated_ring(&ring, shape_test_shapes::OFF_AXIS_DEGREES);
+            families.push((name.clone(), ring));
+            families.push((format!("{name} turned"), turned));
+        }
+
+        for (name, ring) in families {
+            let geometry = readback_geometry(&ring, shape_test_shapes::BRUSH_FRACTIONS[1]);
+            engine.set_shapes(
+                &[Shape {
+                    geometry: geometry.clone(),
+                    style: 0,
+                    opacity: 1.0,
+                }],
+                std::slice::from_ref(&stack),
+            );
+            engine.settle_shapes(&pool, &camera);
+            assert_eq!(engine.draw_set.instances, 1, "{name} must draw");
+
+            let reference = engine.shape_cache.reference();
+            let depth = engine
+                .shape_cache
+                .get(&shape_cache::ShapeKey::from(&geometry))
+                .expect("the shape is retained")
+                .depth;
+            let local = ShapeGeometry {
+                ring: geometry
+                    .ring
+                    .iter()
+                    .map(|&[x, y]| [x - reference.x, y - reference.y])
+                    .collect(),
+                ..geometry.clone()
+            };
+            let (pieces, elements) = shape_bake::resolve(&local);
+            let rim = cpu_stroke_band(&stack.strokes[0], depth, world_per_px);
+            let ring = cpu_stroke_band(&stack.strokes[1], depth, world_per_px);
+
+            let pixels = engine.read_shape_color(&camera, READBACK_SIZE);
+            let (mut in_rim, mut in_ring, mut blank) = (0usize, 0usize, 0usize);
+            for (index, pixel) in pixels.iter().enumerate() {
+                let screen = DVec2::new(
+                    (index as u32 % READBACK_SIZE) as f64 + 0.5,
+                    (index as u32 / READBACK_SIZE) as f64 + 0.5,
+                );
+                let p = camera.screen_to_world(screen.x, screen.y) - reference;
+                let distance = shape_bake::outline_distance(p, &elements);
+                let s = if shape_bake::coverage(p, &pieces) > 0.0 {
+                    distance
+                } else {
+                    -distance
+                };
+                let alpha = pixel[3] as f64;
+                let well_inside = |band: (f64, f64)| s > band.0 + margin && s < band.1 - margin;
+                let well_outside = |band: (f64, f64)| s < band.0 - margin || s > band.1 + margin;
+                if well_inside(rim) {
+                    in_rim += 1;
+                    assert!(
+                        alpha > 0.99 && pixel[1] > 0.99,
+                        "{name}: rim pixel at s={s:.3e} reads {pixel:?}"
+                    );
+                } else if well_inside(ring) {
+                    in_ring += 1;
+                    assert!(
+                        alpha > 0.99 && pixel[0] > 0.99 && pixel[1] < 0.01,
+                        "{name}: ring pixel at s={s:.3e} reads {pixel:?}"
+                    );
+                } else if well_outside(rim) && well_outside(ring) {
+                    blank += 1;
+                    assert!(
+                        alpha < 1e-3,
+                        "{name}: blank pixel at s={s:.3e} reads {pixel:?}"
+                    );
+                }
+            }
+            assert!(
+                in_rim > 50 && in_ring > 50 && blank > 500,
+                "{name}: rim {in_rim}, ring {in_ring}, blank {blank} — too few to judge"
+            );
+        }
     }
 }
