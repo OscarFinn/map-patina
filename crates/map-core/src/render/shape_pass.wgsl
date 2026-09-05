@@ -20,6 +20,11 @@ const BAKE_FOOTPOINT_DIRECTION_MIN_TEXELS: f32 = 5.96e-8;
 const SHAPE_ROW_TEXELS: u32 = 256u;
 const SHAPE_STYLE_ROW_CAP: u32 = 64u;
 
+// A field layer's side, and the texels of field one carries past the shape's
+// own box on every side. Mirrors shape_field.rs.
+const SHAPE_FIELD_LAYER_TEXELS: u32 = 128u;
+const SHAPE_FIELD_PAD_TEXELS: u32 = 8u;
+
 // `StrokeRecord::unit` and `::align`, mirroring style_rows.rs.
 const STROKE_UNIT_M: u32 = 1u;
 const STROKE_ALIGN_INSIDE: i32 = -1;
@@ -92,12 +97,27 @@ struct ShapeInstance {
     pad: f32,
 }
 
+// Which layer instance `i`'s field sits in and how to read it: the grid it
+// fills the layer's corner with, and the world size of one of its texels. A
+// zeroed record names no field. Flat scalars match `FieldRecord`'s
+// `#[repr(C)]` layout.
+struct FieldRecord {
+    layer: u32,
+    w: u32,
+    h: u32,
+    texel: f32,
+    pad: array<u32, 4>,
+}
+
 @group(0) @binding(0) var bake_atlas: texture_2d<f32>;
 @group(0) @binding(1) var style_rows: texture_2d<f32>;
 @group(0) @binding(2) var style_sampler: sampler;
 @group(0) @binding(3) var<storage, read> arcs: array<ShapeArc>;
 @group(0) @binding(4) var<storage, read> strokes: array<StrokeRecord>;
 @group(0) @binding(5) var<storage, read> instances: array<ShapeInstance>;
+@group(0) @binding(6) var field_layers: texture_2d_array<f32>;
+@group(0) @binding(7) var<storage, read> field_records: array<FieldRecord>;
+@group(0) @binding(8) var<storage, read> field_jobs: array<u32>;
 
 // Where child `k` of a block sits, as a fraction of the parent texel's size:
 // row-major from the top-left, the order the quadrant test picks by.
@@ -301,6 +321,63 @@ fn candidate_distance(instance: ShapeInstance, p: vec2f) -> f32 {
     return fallback;
 }
 
+// Texel `(i, j)`'s world centre. This is the field's whole coordinate system:
+// the field pass places its texels by it and the sampler below inverts it,
+// and neither uses anything else.
+fn field_centre(instance: ShapeInstance, record: FieldRecord, ij: vec2f) -> vec2f {
+    let along = vec2f(instance.axis_x, instance.axis_y);
+    let across = vec2f(-along.y, along.x);
+    let size = vec2f(f32(record.w), f32(record.h));
+    let offset = (ij + vec2f(0.5) - size * 0.5) * record.texel;
+    return vec2f(instance.centre_x, instance.centre_y) + along * offset.x + across * offset.y;
+}
+
+// The field's signed distance at `p`, world units. Discards where the
+// bilinear footprint would leave the region: past the pad there is no field.
+fn field_distance(instance: ShapeInstance, record: FieldRecord, p: vec2f) -> f32 {
+    let along = vec2f(instance.axis_x, instance.axis_y);
+    let across = vec2f(-along.y, along.x);
+    let size = vec2f(f32(record.w), f32(record.h));
+    let q = p - vec2f(instance.centre_x, instance.centre_y);
+    let f = vec2f(dot(q, along), dot(q, across)) / record.texel + size * 0.5;
+    if any(f < vec2f(0.5)) || any(f > size - vec2f(0.5)) {
+        discard;
+    }
+    let uv = f / f32(SHAPE_FIELD_LAYER_TEXELS);
+    return textureSampleLevel(field_layers, style_sampler, uv, record.layer, 0.0).r
+        * instance.depth;
+}
+
+struct FieldVsOut {
+    @builtin(position) pos: vec4f,
+    @location(0) @interpolate(flat) instance: u32,
+}
+
+// One field per pass, drawn into its layer's corner: the shared unit quad
+// laid over the field's `w` by `h` texels, then mapped to NDC.
+@vertex
+fn vs_field(@location(0) unit_pos: vec2f, @builtin(instance_index) job: u32) -> FieldVsOut {
+    let index = field_jobs[job];
+    let record = field_records[index];
+    let corner = unit_pos * vec2f(f32(record.w), f32(record.h));
+    let ndc = corner / f32(SHAPE_FIELD_LAYER_TEXELS) * 2.0 - vec2f(1.0);
+
+    var out: FieldVsOut;
+    out.pos = vec4f(ndc.x, -ndc.y, 0.0, 1.0);
+    out.instance = index;
+    return out;
+}
+
+// One field texel: the exact read at its world centre, over the shape's depth
+// — the same value the bake's own r channel holds.
+@fragment
+fn fs_field(in: FieldVsOut) -> @location(0) vec4f {
+    let instance = instances[in.instance];
+    let record = field_records[in.instance];
+    let s = candidate_distance(instance, field_centre(instance, record, floor(in.pos.xy)));
+    return vec4f(s / instance.depth, 0.0, 0.0, 1.0);
+}
+
 // The style row's colour at normalised depth `d`, premultiplied.
 fn row_sample(row: u32, d: f32) -> vec4f {
     let u = (0.5 + d * f32(SHAPE_ROW_TEXELS - 1u)) / f32(SHAPE_ROW_TEXELS);
@@ -311,7 +388,7 @@ fn row_sample(row: u32, d: f32) -> vec4f {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4f {
     let instance = instances[in.instance];
-    let s = candidate_distance(instance, in.world_pos);
+    let s = field_distance(instance, field_records[in.instance], in.world_pos);
     let edge = max(fwidth(s) * 0.5, instance.depth * 1e-6);
 
     if s < -outward_reach(instance) {
@@ -341,6 +418,140 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
 @fragment
 fn fs_depth(in: VsOut) -> @location(0) vec4f {
     let instance = instances[in.instance];
-    let s = candidate_distance(instance, in.world_pos);
+    let s = field_distance(instance, field_records[in.instance], in.world_pos);
     return vec4f(s / instance.depth, in.world_pos.x, in.world_pos.y, 1.0);
+}
+
+// Measurement entry point: one flat premultiplied colour over the whole quad,
+// no sample, no discard, so a run times rasterising and blending the quads
+// and nothing else.
+@fragment
+fn fs_flat(in: VsOut) -> @location(0) vec4f {
+    return vec4f(0.25, 0.0, 0.0, 0.25);
+}
+
+// Measurement entry point: the flat colour above, plus the per-pixel storage
+// loads `fs_main` makes of its instance and field record. Every field the
+// real path touches feeds the colour at a scale too small to see, so none of
+// the loads can be dropped.
+@fragment
+fn fs_flat_loads(in: VsOut) -> @location(0) vec4f {
+    let instance = instances[in.instance];
+    let record = field_records[in.instance];
+    let touched = instance.centre_x + instance.centre_y + instance.axis_x + instance.axis_y
+        + instance.half_along + instance.half_across + instance.depth + instance.opacity
+        + f32(instance.style_row + instance.stroke_base + instance.stroke_count)
+        + f32(record.layer + record.w + record.h) + record.texel;
+    return vec4f(0.25 + 1e-7 * touched, 0.0, 0.0, 0.25);
+}
+
+// Measurement entry point: `fs_main` with every stroke read gone — no stroke
+// loop, and the reach discard at the rim fade alone instead of
+// `outward_reach`'s walk over the strokes. Fill, field sample, discard and
+// edge exactly as the real path.
+@fragment
+fn fs_no_strokes(in: VsOut) -> @location(0) vec4f {
+    let instance = instances[in.instance];
+    let s = field_distance(instance, field_records[in.instance], in.world_pos);
+    let edge = max(fwidth(s) * 0.5, instance.depth * 1e-6);
+
+    if s < -shape.world_per_px {
+        discard;
+    }
+
+    var color = row_sample(instance.style_row, clamp(s / instance.depth, 0.0, 1.0));
+    color = color * smoothstep(-shape.world_per_px, 0.0, s);
+    return color * instance.opacity + vec4f(edge * 1e-7);
+}
+
+// The strokes laid over `color` exactly as `fs_main` lays them; shared by the
+// measurement entry points that keep the strokes.
+fn strokes_over(instance: ShapeInstance, s: f32, edge: f32, fill: vec4f) -> vec4f {
+    var color = fill;
+    for (var k: u32 = 0u; k < instance.stroke_count; k = k + 1u) {
+        let stroke = strokes[instance.stroke_base + k];
+        let band = stroke_band(stroke, instance.depth);
+        let coverage = smoothstep(band.x - edge, band.x + edge, s)
+            * (1.0 - smoothstep(band.y - edge, band.y + edge, s));
+        let src = stroke.color * coverage;
+        color = src + color * (1.0 - src.a);
+    }
+    return color * instance.opacity;
+}
+
+// Measurement entry point: `fs_main` with the style row sample replaced by
+// one flat fill colour. Field sample, discards, edge and strokes as the real
+// path.
+@fragment
+fn fs_no_fill(in: VsOut) -> @location(0) vec4f {
+    let instance = instances[in.instance];
+    let s = field_distance(instance, field_records[in.instance], in.world_pos);
+    let edge = max(fwidth(s) * 0.5, instance.depth * 1e-6);
+    if s < -outward_reach(instance) {
+        discard;
+    }
+    let fill = vec4f(0.3, 0.3, 0.6, 0.6) * smoothstep(-shape.world_per_px, 0.0, s);
+    return strokes_over(instance, s, edge, fill);
+}
+
+// Measurement entry point: `fs_main` with the field sample replaced by the
+// signed distance to the instance's own box, so no texture array read. Every
+// other step as the real path.
+@fragment
+fn fs_no_field(in: VsOut) -> @location(0) vec4f {
+    let instance = instances[in.instance];
+    let along = vec2f(instance.axis_x, instance.axis_y);
+    let q = in.world_pos - vec2f(instance.centre_x, instance.centre_y);
+    let s = min(
+        instance.half_along - abs(dot(q, along)),
+        instance.half_across - abs(dot(q, vec2f(-along.y, along.x))),
+    );
+    let edge = max(fwidth(s) * 0.5, instance.depth * 1e-6);
+    if s < -outward_reach(instance) {
+        discard;
+    }
+    var color = row_sample(instance.style_row, clamp(s / instance.depth, 0.0, 1.0));
+    color = color * smoothstep(-shape.world_per_px, 0.0, s);
+    return strokes_over(instance, s, edge, color);
+}
+
+// Measurement entry point: `fs_main` with both discards replaced by writing
+// zero, which blends to nothing. The field read clamps to the region edge
+// where the real path discards.
+@fragment
+fn fs_no_discard(in: VsOut) -> @location(0) vec4f {
+    let instance = instances[in.instance];
+    let record = field_records[in.instance];
+    let along = vec2f(instance.axis_x, instance.axis_y);
+    let across = vec2f(-along.y, along.x);
+    let size = vec2f(f32(record.w), f32(record.h));
+    let q = in.world_pos - vec2f(instance.centre_x, instance.centre_y);
+    let f = vec2f(dot(q, along), dot(q, across)) / record.texel + size * 0.5;
+    let outside = any(f < vec2f(0.5)) || any(f > size - vec2f(0.5));
+    let uv = clamp(f, vec2f(0.5), size - vec2f(0.5)) / f32(SHAPE_FIELD_LAYER_TEXELS);
+    let s = textureSampleLevel(field_layers, style_sampler, uv, record.layer, 0.0).r
+        * instance.depth;
+    let edge = max(fwidth(s) * 0.5, instance.depth * 1e-6);
+    if outside || s < -outward_reach(instance) {
+        return vec4f(0.0);
+    }
+    var color = row_sample(instance.style_row, clamp(s / instance.depth, 0.0, 1.0));
+    color = color * smoothstep(-shape.world_per_px, 0.0, s);
+    return strokes_over(instance, s, edge, color);
+}
+
+// Measurement entry point: `fs_main` with the derivative-based edge replaced
+// by half a screen pixel in world units at the reference. Everything else as
+// the real path.
+@fragment
+fn fs_no_edge(in: VsOut) -> @location(0) vec4f {
+    let instance = instances[in.instance];
+    let s = field_distance(instance, field_records[in.instance], in.world_pos);
+    let edge = max(shape.world_per_px * 0.5, instance.depth * 1e-6);
+    if s < -outward_reach(instance) {
+        discard;
+    }
+    var color = row_sample(instance.style_row, clamp(s / instance.depth, 0.0, 1.0));
+    color = color * smoothstep(-shape.world_per_px, 0.0, s);
+    return strokes_over(instance, s, edge, color);
 }

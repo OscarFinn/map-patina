@@ -40,6 +40,7 @@ mod shape_atlas;
 mod shape_bake;
 mod shape_bake_pool;
 mod shape_cache;
+mod shape_field;
 mod shape_outline;
 mod shape_pass;
 mod shape_path;
@@ -336,6 +337,22 @@ pub struct Engine {
     shape_pass_bgl: wgpu::BindGroupLayout,
     shape_pass_pipeline: RenderPipeline,
     shape_pass_set: Option<shape_pass::ShapePassSet>,
+    /// The field path: the layer array the fields live in, which shape holds
+    /// which layer, and the pipeline that draws them. `shape_field_shapes` is
+    /// what the reconcile matches against — one entry per drawn instance, in
+    /// the same order.
+    shape_field_layers: shape_field::FieldLayers,
+    shape_fields: shape_field::ShapeFields,
+    shape_field_bgl: wgpu::BindGroupLayout,
+    shape_field_pipeline: RenderPipeline,
+    shape_field_shapes: Vec<shape_field::FieldShape>,
+    /// One retained entry per drawn instance, in the same order as
+    /// `shape_field_shapes` — what `shape_quad_screen_px` rebuilds this
+    /// frame's quads from.
+    shape_quad_shapes: Vec<DrawnShapeQuad>,
+    /// Set when the draw set is rebuilt, so the next reconcile refills the
+    /// records even where no field moved.
+    shape_fields_stale: bool,
     /// Where queued bakes run.
     shape_bake: Box<dyn shape_bake_pool::ShapeBakeSource>,
     /// The latest push, in paint order, and the set actually being drawn —
@@ -463,6 +480,9 @@ struct Pipelines {
     style_row_texture: style_rows::StyleRowTexture,
     shape_pass_bgl: wgpu::BindGroupLayout,
     shape_pass_pipeline: RenderPipeline,
+    shape_field_layers: shape_field::FieldLayers,
+    shape_field_bgl: wgpu::BindGroupLayout,
+    shape_field_pipeline: RenderPipeline,
 
     checkerboard_pipeline: RenderPipeline,
     checkerboard_vertex_buffer: Buffer,
@@ -562,6 +582,9 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
     let style_row_texture = style_rows::StyleRowTexture::new(device);
     let shape_pass_bgl = shape_pass::bind_group_layout(device);
     let shape_pass_pipeline = shape_pass::build_pipeline(device, &shape_pass_bgl, color_format);
+    let shape_field_layers = shape_field::FieldLayers::new(device);
+    let shape_field_bgl = shape_pass::field_bind_group_layout(device);
+    let shape_field_pipeline = shape_pass::build_field_pipeline(device, &shape_field_bgl);
 
     let checkerboard_shader = device.create_shader_module(ShaderModuleDescriptor {
         label: Some("Checkerboard Shader"),
@@ -936,6 +959,9 @@ fn build_pipelines(device: &Device, color_format: TextureFormat) -> Pipelines {
         style_row_texture,
         shape_pass_bgl,
         shape_pass_pipeline,
+        shape_field_layers,
+        shape_field_bgl,
+        shape_field_pipeline,
 
         checkerboard_pipeline,
         checkerboard_vertex_buffer,
@@ -997,6 +1023,15 @@ struct DrawSetStats {
     unstyled: usize,
 }
 
+/// One drawn instance's oriented box, depth and stroke run: enough to lay
+/// the same quad `shape_pass.wgsl`'s vertex stage draws, on the CPU.
+#[derive(Clone, Copy)]
+struct DrawnShapeQuad {
+    oriented: shape_bake::OrientedBox,
+    depth: f64,
+    stroke_run: (u32, u32),
+}
+
 /// The world-space box `quad`'s four corners cover.
 fn quad_bounds(quad: &[DVec2; 4]) -> (DVec2, DVec2) {
     quad.iter().fold(
@@ -1023,6 +1058,144 @@ fn on_screen(view: Option<(DVec2, DVec2)>, (min, max): (DVec2, DVec2)) -> bool {
         return true;
     };
     min.x <= view_max.x && max.x >= view_min.x && min.y <= view_max.y && max.y >= view_min.y
+}
+
+/// How far past the rim one style's ink can reach, mirroring the shader's
+/// `outward_reach`: one screen pixel for the rim's own fade, plus the
+/// widest outward stroke.
+fn outward_reach(
+    strokes: &[style_rows::StrokeRecord],
+    run: (u32, u32),
+    depth: f64,
+    world_per_px: f64,
+    world_per_m: f64,
+) -> f64 {
+    let mut reach = world_per_px;
+    for stroke in &strokes[run.0 as usize..(run.0 + run.1) as usize] {
+        let per_unit = if stroke.unit == style_rows::STROKE_UNIT_M {
+            world_per_m
+        } else {
+            world_per_px
+        };
+        let half_width = stroke.width as f64 * 0.5 * per_unit;
+        let centre = stroke.offset as f64 * depth;
+        let outermost = if stroke.align == style_rows::STROKE_ALIGN_INSIDE {
+            centre
+        } else if stroke.align == style_rows::STROKE_ALIGN_OUTSIDE {
+            centre - 2.0 * half_width
+        } else {
+            centre - half_width
+        };
+        reach = reach.max(world_per_px - outermost);
+    }
+    reach
+}
+
+/// Screen pixels the drawn quads cover this frame: each oriented box grown
+/// by `outward_reach` as the vertex stage grows it, projected through
+/// `camera`, clipped to the viewport. Overlap counts twice: these are the
+/// pixels the fragment stage runs, not final coverage.
+fn shape_quad_screen_px(
+    shapes: &[DrawnShapeQuad],
+    strokes: &[style_rows::StrokeRecord],
+    reference: DVec2,
+    camera: &Camera,
+) -> usize {
+    let world_per_px = 1.0 / camera.scale();
+    let world_per_m = crate::camera::world_units_per_metre(world_y_to_lat(reference.y));
+    let viewport = camera.viewport().size;
+    let total: f64 = shapes
+        .iter()
+        .map(|shape| {
+            let reach = outward_reach(
+                strokes,
+                shape.stroke_run,
+                shape.depth,
+                world_per_px,
+                world_per_m,
+            );
+            let half = shape.oriented.half + DVec2::splat(reach);
+            let across = shape.oriented.across();
+            let centre = shape.oriented.centre + reference;
+            let corners = [
+                centre + shape.oriented.axis * half.x + across * half.y,
+                centre - shape.oriented.axis * half.x + across * half.y,
+                centre - shape.oriented.axis * half.x - across * half.y,
+                centre + shape.oriented.axis * half.x - across * half.y,
+            ];
+            let Some(screen) = corners
+                .iter()
+                .map(|&corner| camera.world_to_screen(corner))
+                .collect::<Option<Vec<DVec2>>>()
+            else {
+                return 0.0;
+            };
+            clipped_quad_px(&screen, viewport)
+        })
+        .sum();
+    total.round() as usize
+}
+
+/// The area of convex polygon `corners`, clipped to the rectangle `[0,
+/// viewport.x] x [0, viewport.y]` — the same edges a rasteriser discards
+/// past.
+fn clipped_quad_px(corners: &[DVec2], viewport: DVec2) -> f64 {
+    let edges = [
+        (DVec2::new(1.0, 0.0), 0.0),
+        (DVec2::new(-1.0, 0.0), -viewport.x),
+        (DVec2::new(0.0, 1.0), 0.0),
+        (DVec2::new(0.0, -1.0), -viewport.y),
+    ];
+    let mut poly = corners.to_vec();
+    for (normal, offset) in edges {
+        if poly.is_empty() {
+            break;
+        }
+        poly = clip_polygon_edge(&poly, normal, offset);
+    }
+    shoelace_area(&poly).abs()
+}
+
+/// One Sutherland-Hodgman clip step: `poly` cut to the half-plane where
+/// `normal.dot(p) >= offset`.
+fn clip_polygon_edge(poly: &[DVec2], normal: DVec2, offset: f64) -> Vec<DVec2> {
+    let mut output = Vec::with_capacity(poly.len() + 1);
+    for i in 0..poly.len() {
+        let curr = poly[i];
+        let prev = poly[(i + poly.len() - 1) % poly.len()];
+        let curr_in = normal.dot(curr) >= offset;
+        let prev_in = normal.dot(prev) >= offset;
+        if curr_in {
+            if !prev_in {
+                output.push(edge_crossing(prev, curr, normal, offset));
+            }
+            output.push(curr);
+        } else if prev_in {
+            output.push(edge_crossing(prev, curr, normal, offset));
+        }
+    }
+    output
+}
+
+/// Where segment `a`-`b` crosses the line `normal.dot(p) == offset`.
+fn edge_crossing(a: DVec2, b: DVec2, normal: DVec2, offset: f64) -> DVec2 {
+    let da = normal.dot(a) - offset;
+    let db = normal.dot(b) - offset;
+    a + (b - a) * (da / (da - db))
+}
+
+/// Signed area of the closed polygon `pts` (shoelace); 0 below 3 points.
+fn shoelace_area(pts: &[DVec2]) -> f64 {
+    let n = pts.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..n {
+        let (a, b) = (pts[i], pts[(i + 1) % n]);
+        sum += a.x * b.y - b.x * a.y;
+    }
+    sum * 0.5
 }
 
 /// One `set_shapes` call's own cost and what the shape path is holding
@@ -1098,6 +1271,14 @@ pub struct FrameTimings {
     /// `encode_pass`'s "Shape Pass": the shape draw, then the accuracy
     /// circle, which stays topmost.
     pub shape_pass: Duration,
+    /// Screen pixels the shape pass's quads cover this frame, summed over
+    /// every drawn instance's oriented box grown by its reach and clipped to
+    /// the viewport. Overlap between quads counts twice: it is pixels the
+    /// fragment stage runs, not final coverage.
+    pub shape_quad_px: usize,
+    /// Fields the field pass builds this frame — the reconcile's job list
+    /// length.
+    pub shape_field_jobs: usize,
     /// `get_current_texture` wait, surface route only — stays zero for the
     /// lifetime of an offscreen `Engine` (never on that path).
     pub surface_acquire: Duration,
@@ -1259,6 +1440,13 @@ impl Engine {
             shape_pass_bgl: pipelines.shape_pass_bgl,
             shape_pass_pipeline: pipelines.shape_pass_pipeline,
             shape_pass_set: None,
+            shape_field_layers: pipelines.shape_field_layers,
+            shape_fields: shape_field::ShapeFields::new(),
+            shape_field_bgl: pipelines.shape_field_bgl,
+            shape_field_pipeline: pipelines.shape_field_pipeline,
+            shape_field_shapes: Vec::new(),
+            shape_quad_shapes: Vec::new(),
+            shape_fields_stale: false,
             shape_bake: Box::new(shape_bake_pool::ShapeBakePool::new(
                 shape_bake_pool::bake_thread_count(),
             )),
@@ -1575,9 +1763,12 @@ impl Engine {
     /// the live strokes. `None` where the set draws nothing.
     fn rebuild_draw_set(&mut self) {
         let mut instances = Vec::with_capacity(self.drawn.len());
+        let mut field_shapes = Vec::with_capacity(self.drawn.len());
+        let mut quad_shapes = Vec::with_capacity(self.drawn.len());
         let mut arcs: Vec<shape_bake::BakeArc> = Vec::new();
         let mut child_blocks = 0usize;
         let mut unstyled = 0usize;
+        let reference = self.shape_cache.reference();
         for shape in &self.drawn {
             let Some(cached) = self.shape_cache.get(&shape.key) else {
                 continue;
@@ -1605,6 +1796,16 @@ impl Engine {
                 self.shape_rows.stroke_run[shape.style as usize],
                 shape.opacity,
             ));
+            field_shapes.push(shape_field::FieldShape {
+                key: shape.key.clone(),
+                half: cached.oriented.half,
+                bounds: (cached.bbox_min + reference, cached.bbox_max + reference),
+            });
+            quad_shapes.push(DrawnShapeQuad {
+                oriented: cached.oriented,
+                depth: cached.depth,
+                stroke_run: self.shape_rows.stroke_run[shape.style as usize],
+            });
         }
         self.draw_set = DrawSetStats {
             instances: instances.len(),
@@ -1612,18 +1813,57 @@ impl Engine {
             child_blocks,
             unstyled,
         };
+        self.shape_field_shapes = field_shapes;
+        self.shape_quad_shapes = quad_shapes;
+        self.shape_fields_stale = true;
         self.shape_pass_set = (!instances.is_empty()).then(|| {
             shape_pass::upload_set(
                 &self.device,
-                &self.shape_pass_bgl,
-                &self.shape_atlas.view,
-                &self.style_row_texture.view,
-                &self.style_row_texture.sampler,
+                &self.shape_pass_bindings(),
                 instances,
                 arcs,
                 self.shape_rows.strokes.clone(),
             )
         });
+    }
+
+    /// The textures and layouts the pass's bind groups are built against.
+    fn shape_pass_bindings(&self) -> shape_pass::ShapePassBindings<'_> {
+        shape_pass::ShapePassBindings {
+            layout: &self.shape_pass_bgl,
+            field_layout: &self.shape_field_bgl,
+            bake_atlas: &self.shape_atlas.view,
+            rows: &self.style_row_texture.view,
+            sampler: &self.style_row_texture.sampler,
+            field_layers: &self.shape_field_layers.view,
+        }
+    }
+
+    /// Brings the field cache in line with the shapes this camera can see: a
+    /// layer for every drawn shape the view reaches, sized from this frame's
+    /// scale, and the freed layers of every shape that left either. Hands the
+    /// pass the records and the build list.
+    fn reconcile_shape_fields(&mut self, camera: &Camera) -> usize {
+        let view = Some(quad_bounds(&camera.visible_ground_quad()));
+        let outcome = self
+            .shape_fields
+            .reconcile(&self.shape_field_shapes, view, camera.scale());
+        let jobs = outcome.jobs.len();
+        let Some(mut set) = self.shape_pass_set.take() else {
+            self.shape_fields_stale = false;
+            return jobs;
+        };
+        if self.shape_fields_stale || outcome.changed || set.field_jobs != outcome.jobs {
+            set.set_fields(
+                &self.device,
+                &self.shape_pass_bindings(),
+                &outcome.records,
+                &outcome.jobs,
+            );
+        }
+        self.shape_fields_stale = false;
+        self.shape_pass_set = Some(set);
+        jobs
     }
 
     /// Places every bake the pool has finished, uploads what they produced,
@@ -2029,6 +2269,14 @@ impl Engine {
 
         self.ground_bounds = Some(quad_bounds(&camera.visible_ground_quad()));
         self.land_shape_bakes();
+        let shape_field_jobs = self.reconcile_shape_fields(camera);
+        self.last_frame_timings.shape_quad_px = shape_quad_screen_px(
+            &self.shape_quad_shapes,
+            &self.shape_rows.strokes,
+            self.shape_cache.reference(),
+            camera,
+        );
+        self.last_frame_timings.shape_field_jobs = shape_field_jobs;
         // Shapes keep the caller ticking on the same terms tiles do: there is
         // more of this frame's content still to come.
         if self.shapes_loading() {
@@ -2244,6 +2492,15 @@ impl Engine {
         self.last_frame_timings.basemap_pass = basemap_start.elapsed();
 
         let shape_start = Instant::now();
+        // The field builds are shape work, so they sit inside the shape span:
+        // the field pass opens it and the shape pass closes it.
+        let field_timestamp = queries
+            .zip(self.gpu_timing.as_ref())
+            .map(|(q, t)| (t.query_set(), q.shape_begin()));
+        let field_ran = self.encode_field_pass(&mut encoder, camera, field_timestamp);
+        if field_ran {
+            self.shape_fields.mark_built();
+        }
         {
             // Shape pass: the same colour and stencil attachments as the tile
             // pass, both loaded, so shapes composite over the finished
@@ -2270,7 +2527,7 @@ impl Engine {
                 timestamp_writes: queries.zip(self.gpu_timing.as_ref()).map(|(q, t)| {
                     wgpu::RenderPassTimestampWrites {
                         query_set: t.query_set(),
-                        beginning_of_pass_write_index: Some(q.shape_begin()),
+                        beginning_of_pass_write_index: (!field_ran).then(|| q.shape_begin()),
                         end_of_pass_write_index: Some(q.shape_end()),
                     }
                 }),
@@ -2319,6 +2576,59 @@ impl Engine {
         encoder.finish()
     }
 
+    /// Draws every field the reconcile asked for, one pass per field onto its
+    /// own layer. The first of them opens the shape span. `false` where
+    /// nothing was waiting, in which case no pass is encoded at all.
+    fn encode_field_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        camera: &Camera,
+        timestamp: Option<(&wgpu::QuerySet, u32)>,
+    ) -> bool {
+        let Some(set) = &self.shape_pass_set else {
+            return false;
+        };
+        if set.field_jobs.is_empty() {
+            return false;
+        }
+
+        let immediate = self.shape_immediate(camera);
+        for (slot, job) in set.field_jobs.iter().enumerate() {
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("Shape Field Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.shape_field_layers.layers[job.layer as usize],
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: timestamp.filter(|_| slot == 0).map(|(query_set, begin)| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set,
+                        beginning_of_pass_write_index: Some(begin),
+                        end_of_pass_write_index: None,
+                    }
+                }),
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.shape_field_pipeline);
+            pass.set_bind_group(0, Some(&set.field_bind_group), &[]);
+            pass.set_immediates(0, bytemuck::bytes_of(&immediate));
+            pass.set_vertex_buffer(0, self.unit_quad_vertex_buffer.slice(..));
+            pass.set_index_buffer(
+                self.unit_quad_index_buffer.slice(..),
+                wgpu::IndexFormat::Uint32,
+            );
+            let slot = slot as u32;
+            pass.draw_indexed(0..UNIT_QUAD_INDICES.len() as u32, 0, slot..slot + 1);
+        }
+        true
+    }
+
     /// Renders the current shape set through the pass's readback entry point
     /// and hands back every pixel of a `size`x`size` float target: the
     /// shader's own normalised depth in R, the reference-relative world
@@ -2354,6 +2664,9 @@ impl Engine {
         let pipeline = shape_pass::build_depth_pipeline(&self.device, &self.shape_pass_bgl, FORMAT);
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        if self.encode_field_pass(&mut encoder, camera, None) {
+            self.shape_fields.mark_built();
+        }
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("Shape Depth Readback Pass"),
@@ -3413,6 +3726,25 @@ mod offscreen_tests {
             "a drawing shape pass has to report its own span ({})",
             support.backend
         );
+
+        // A push replaces the set, so the next frames build fields: the span
+        // then opens in the field pass and still has to be reported.
+        engine.set_shapes(
+            &[square_shape(0.45, 0.55, 3e-4, 0)],
+            std::slice::from_ref(&demo_stack()),
+        );
+        engine.settle_shapes(&pool, &camera);
+        let after: Vec<GpuPassTimings> = (0..16)
+            .filter_map(|_| {
+                engine.render_offscreen(&camera);
+                engine.last_gpu_pass_timings()
+            })
+            .collect();
+        assert!(
+            after.iter().any(|t| t.shape_us.is_some()),
+            "the field build's own span belongs to the shapes ({})",
+            support.backend
+        );
     }
 
     /// The world span every readback shape is scaled to, and the camera zoom
@@ -3468,6 +3800,47 @@ mod offscreen_tests {
         rings
     }
 
+    /// A readback camera at `zoom`, square on the map's middle.
+    fn readback_camera(zoom: f64) -> Camera {
+        Camera::new(
+            Pose {
+                centre: DVec2::new(0.5, 0.5),
+                zoom,
+                bearing: 0.0,
+                pitch: 0.0,
+            },
+            Viewport::new(READBACK_SIZE as f64, READBACK_SIZE as f64),
+        )
+    }
+
+    /// The field as the shader samples it: the CPU read at the field's own
+    /// texel centres, stored as halves, interpolated bilinearly. A field on
+    /// the wrong frame or in the wrong region shows up here as drift.
+    fn field_mirror(
+        grid: &shape_bake::BakeGrid,
+        oriented: &shape_bake::OrientedBox,
+        record: &shape_field::FieldRecord,
+        depth: f64,
+        p: DVec2,
+    ) -> f64 {
+        let frame = record.frame();
+        // The shader reads the box off the instance, in f32.
+        let centre = oriented.centre.as_vec2().as_dvec2();
+        let axis = oriented.axis.as_vec2().as_dvec2();
+        let f = shape_field::texel_at(centre, axis, &frame, p) - DVec2::splat(0.5);
+        let base = f.floor();
+        let t = f - base;
+        let mut value = 0.0;
+        for (di, dj) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let weight =
+                (di * t.x + (1.0 - di) * (1.0 - t.x)) * (dj * t.y + (1.0 - dj) * (1.0 - t.y));
+            let q = shape_field::texel_centre(centre, axis, &frame, base.x + di, base.y + dj);
+            let stored = shape_bake::candidate_distance(grid, q) / depth;
+            value += weight * half::f16::from_f32(stored as f32).to_f64();
+        }
+        value
+    }
+
     /// The acceptance check: the shader's own per-pixel depth against the
     /// exact distance to the shape it was baked from. Runs the real pass
     /// through a float target, so what is compared is what the draw computes.
@@ -3475,15 +3848,10 @@ mod offscreen_tests {
     fn the_shaders_depth_matches_the_exact_distance_to_every_test_shape() {
         let mut engine = pollster::block_on(Engine::new_offscreen(READBACK_SIZE, READBACK_SIZE));
         let pool = engine.use_inline_bake_pool();
-        let camera = Camera::new(
-            Pose {
-                centre: DVec2::new(0.5, 0.5),
-                zoom: READBACK_ZOOM,
-                bearing: 0.0,
-                pitch: 0.0,
-            },
-            Viewport::new(READBACK_SIZE as f64, READBACK_SIZE as f64),
-        );
+        let camera = readback_camera(READBACK_ZOOM);
+        // The field is built once, at the first zoom, and read again half a
+        // level in — root two magnified, and never rebuilt for it.
+        let magnified = readback_camera(READBACK_ZOOM + 0.5);
 
         let families = readback_rings();
         let mut worst = Vec::new();
@@ -3522,49 +3890,70 @@ mod offscreen_tests {
                 let (pieces, elements) = shape_bake::resolve(&local);
 
                 let grid = cached.grid.clone();
-                let pixels = engine.read_shape_depth(&camera, READBACK_SIZE);
-                let mut error: f64 = 0.0;
-                let mut drift: f64 = 0.0;
-                let mut checked = 0usize;
-                for pixel in pixels {
-                    if pixel[3] < 1.0 {
-                        continue;
+                let oriented = cached.oriented;
+                let record = engine
+                    .shape_fields
+                    .record_of(&shape_cache::ShapeKey::from(&geometry))
+                    .expect("the drawn shape holds a field");
+                // The read's own hard bound, plus how far a bilinear sample
+                // can sit from the nearest field texel centre it was built
+                // from — both in world units, both over this shape's depth.
+                let bound = (shape_bake::BAKE_CANDIDATE_ERROR_BOUND_TEXELS * texel
+                    + 0.5 * 2f64.sqrt() * record.frame().texel)
+                    / depth;
+
+                for (view, label) in [(&camera, "at zoom"), (&magnified, "magnified")] {
+                    let pixels = engine.read_shape_depth(view, READBACK_SIZE);
+                    let mut error: f64 = 0.0;
+                    let mut drift: f64 = 0.0;
+                    let mut checked = 0usize;
+                    for pixel in pixels {
+                        if pixel[3] < 1.0 {
+                            continue;
+                        }
+                        let p = DVec2::new(pixel[1] as f64, pixel[2] as f64);
+                        // Only inside the grid: past it the read extrapolates
+                        // a border texel's wall, which the bake promises
+                        // nothing about.
+                        if p.cmplt(origin).any() || p.cmpgt(origin + span).any() {
+                            continue;
+                        }
+                        checked += 1;
+                        let distance = shape_bake::outline_distance(p, &elements);
+                        let want = if shape_bake::coverage(p, &pieces) > 0.0 {
+                            distance
+                        } else {
+                            -distance
+                        } / depth;
+                        error = error.max((pixel[0] as f64 - want).abs());
+                        let cpu = field_mirror(&grid, &oriented, &record, depth, p);
+                        drift = drift.max((pixel[0] as f64 - cpu).abs());
                     }
-                    let p = DVec2::new(pixel[1] as f64, pixel[2] as f64);
-                    // Only inside the grid: past it the read extrapolates a
-                    // border texel's wall, which the bake promises nothing
-                    // about.
-                    if p.cmplt(origin).any() || p.cmpgt(origin + span).any() {
-                        continue;
-                    }
-                    checked += 1;
-                    let distance = shape_bake::outline_distance(p, &elements);
-                    let want = if shape_bake::coverage(p, &pieces) > 0.0 {
-                        distance
-                    } else {
-                        -distance
-                    } / depth;
-                    error = error.max((pixel[0] as f64 - want).abs());
-                    let cpu = shape_bake::candidate_distance(&grid, p) / depth;
-                    drift = drift.max((pixel[0] as f64 - cpu).abs());
+                    assert!(
+                        checked > 500,
+                        "{name} at brush {brush} {label} covered too little"
+                    );
+                    worst.push((
+                        format!("{name}@{brush} {label}"),
+                        error,
+                        drift,
+                        checked,
+                        bound,
+                        (record.w, record.h),
+                    ));
                 }
-                assert!(checked > 500, "{name} at brush {brush} covered too little");
-                // The read's own hard bound: the nearest of the four texels
-                // sits within a couple of spacings of the query, and this
-                // shape's own texel size fixes how much depth one spacing is
-                // worth.
-                let bound = shape_bake::BAKE_CANDIDATE_ERROR_BOUND_TEXELS * texel / depth;
-                worst.push((format!("{name}@{brush}"), error, drift, checked, bound));
             }
         }
 
-        for (name, error, drift, checked, _) in &worst {
+        for (name, error, drift, checked, _, field) in &worst {
             println!(
                 "readback {name}: worst {error:.5} of depth vs the shape, \
-                 {drift:.5} vs the CPU read, over {checked} pixels"
+                 {drift:.5} vs the CPU read, over {checked} pixels, \
+                 field {} x {}",
+                field.0, field.1
             );
         }
-        for (name, error, drift, _, bound) in &worst {
+        for (name, error, drift, _, bound, _) in &worst {
             assert!(
                 *drift <= SHADER_MIRROR_SLACK_DEPTH,
                 "{name}: the shader drifted {drift} from the CPU read it mirrors"
@@ -3574,37 +3963,6 @@ mod offscreen_tests {
                 "{name}: worst depth error {error} exceeds the read's bound {bound}"
             );
         }
-    }
-
-    /// How far past the rim one style's ink can reach, mirroring the shader's
-    /// `outward_reach`: one screen pixel for the rim's own fade, plus the
-    /// widest outward stroke.
-    fn outward_reach(
-        strokes: &[style_rows::StrokeRecord],
-        run: (u32, u32),
-        depth: f64,
-        world_per_px: f64,
-        world_per_m: f64,
-    ) -> f64 {
-        let mut reach = world_per_px;
-        for stroke in &strokes[run.0 as usize..(run.0 + run.1) as usize] {
-            let per_unit = if stroke.unit == style_rows::STROKE_UNIT_M {
-                world_per_m
-            } else {
-                world_per_px
-            };
-            let half_width = stroke.width as f64 * 0.5 * per_unit;
-            let centre = stroke.offset as f64 * depth;
-            let outermost = if stroke.align == style_rows::STROKE_ALIGN_INSIDE {
-                centre
-            } else if stroke.align == style_rows::STROKE_ALIGN_OUTSIDE {
-                centre - 2.0 * half_width
-            } else {
-                centre - half_width
-            };
-            reach = reach.max(world_per_px - outermost);
-        }
-        reach
     }
 
     /// The quad's one promise: every pixel within outward reach of the ink
@@ -3726,5 +4084,91 @@ mod offscreen_tests {
                  the axis-aligned box plus reach holds {axis_box}"
             );
         }
+    }
+
+    /// A square filling a known fraction of the viewport reports
+    /// `shape_quad_px` within one pixel row of the box `outward_reach`
+    /// grows it to, at this camera's scale.
+    #[test]
+    fn shape_quad_px_matches_a_square_shapes_grown_box_area() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(READBACK_SIZE, READBACK_SIZE));
+        let pool = engine.use_inline_bake_pool();
+        let camera = readback_camera(READBACK_ZOOM);
+        let geometry = readback_geometry(
+            &shape_test_shapes::square_ring(1.0),
+            shape_test_shapes::BRUSH_FRACTIONS[0],
+        );
+        engine.set_shapes(
+            &[Shape {
+                geometry: geometry.clone(),
+                style: 0,
+                opacity: 1.0,
+            }],
+            std::slice::from_ref(&demo_stack()),
+        );
+        engine.settle_shapes(&pool, &camera);
+
+        let reference = engine.shape_cache.reference();
+        let cached = engine
+            .shape_cache
+            .get(&shape_cache::ShapeKey::from(&geometry))
+            .expect("the shape is retained");
+        let world_per_px = 1.0 / camera.scale();
+        let world_per_m = crate::camera::world_units_per_metre(world_y_to_lat(reference.y));
+        let reach = outward_reach(
+            &engine.shape_rows.strokes,
+            engine.shape_rows.stroke_run[0],
+            cached.depth,
+            world_per_px,
+            world_per_m,
+        );
+        let width_px = 2.0 * (cached.oriented.half.x + reach) * camera.scale();
+        let height_px = 2.0 * (cached.oriented.half.y + reach) * camera.scale();
+        let expected = width_px * height_px;
+        let tolerance = 2.0 * (width_px + height_px);
+
+        let actual = engine.last_frame_timings().shape_quad_px as f64;
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "shape_quad_px {actual} is more than one pixel row from the expected {expected}"
+        );
+    }
+
+    /// A frame with nothing drawn reports zero quad pixels and zero field
+    /// jobs.
+    #[test]
+    fn a_frame_with_nothing_drawn_reports_zero_quad_px_and_zero_field_jobs() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(READBACK_SIZE, READBACK_SIZE));
+        let camera = readback_camera(READBACK_ZOOM);
+        engine.prepare_frame(&camera);
+        let timings = engine.last_frame_timings();
+        assert_eq!(timings.shape_quad_px, 0);
+        assert_eq!(timings.shape_field_jobs, 0);
+    }
+
+    /// `shape_field_jobs` is the same count a direct reconcile call reports,
+    /// once the drawn set has settled and nothing else has run in between.
+    #[test]
+    fn shape_field_jobs_matches_the_reconciles_job_count() {
+        let mut engine = pollster::block_on(Engine::new_offscreen(READBACK_SIZE, READBACK_SIZE));
+        let pool = engine.use_inline_bake_pool();
+        let camera = readback_camera(READBACK_ZOOM);
+        let geometry = readback_geometry(
+            &shape_test_shapes::square_ring(1.0),
+            shape_test_shapes::BRUSH_FRACTIONS[0],
+        );
+        engine.set_shapes(
+            &[Shape {
+                geometry,
+                style: 0,
+                opacity: 1.0,
+            }],
+            std::slice::from_ref(&demo_stack()),
+        );
+        engine.settle_shapes(&pool, &camera);
+
+        let reported = engine.last_frame_timings().shape_field_jobs;
+        let rechecked = engine.reconcile_shape_fields(&camera);
+        assert_eq!(reported, rechecked);
     }
 }

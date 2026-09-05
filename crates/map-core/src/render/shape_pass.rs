@@ -3,7 +3,6 @@
 //! field, colours it from its style row and lays the live strokes over it.
 //! Per frame this encodes a single draw and nothing else.
 
-use bytemuck::Zeroable;
 use glam::{DMat4, DVec2, Mat4, dvec3};
 use wgpu::util::DeviceExt;
 use wgpu::{
@@ -24,6 +23,7 @@ fn shape_transform(camera: &Camera, anchor: DVec2) -> Mat4 {
 
 use super::shape_bake::BakeArc;
 use super::shape_cache::CachedShape;
+use super::shape_field::{FieldJob, FieldRecord};
 use super::style_rows::StrokeRecord;
 
 /// The pass's WGSL, kept as a constant so the tests can hold its mirrored
@@ -126,27 +126,61 @@ impl ShapeInstance {
     }
 }
 
+/// The textures and layouts a set's bind groups are built against, gathered
+/// so a rebuild of the field half asks for the same things the first build
+/// did.
+pub(super) struct ShapePassBindings<'a> {
+    pub layout: &'a BindGroupLayout,
+    pub field_layout: &'a BindGroupLayout,
+    pub bake_atlas: &'a wgpu::TextureView,
+    pub rows: &'a wgpu::TextureView,
+    pub sampler: &'a wgpu::Sampler,
+    pub field_layers: &'a wgpu::TextureView,
+}
+
 /// One push's GPU-resident draw resources: the instance list in paint order,
-/// the concatenated arc table and stroke buffer, and the bind group holding
-/// them beside the bake atlas and the style rows.
+/// the concatenated arc table and stroke buffer, the per-instance field
+/// records and this frame's field job list, and the two bind groups the shape
+/// and field pipelines draw through.
 pub(super) struct ShapePassSet {
-    // Held only so the buffers outlive `bind_group`'s use each frame.
+    // Held only so the buffers outlive the bind groups' use each frame.
     #[allow(dead_code)]
     instance_buffer: Buffer,
     #[allow(dead_code)]
     arc_buffer: Buffer,
     #[allow(dead_code)]
     stroke_buffer: Buffer,
+    #[allow(dead_code)]
+    field_record_buffer: Buffer,
+    #[allow(dead_code)]
+    field_job_buffer: Buffer,
     pub bind_group: BindGroup,
+    pub field_bind_group: BindGroup,
     pub instance_count: u32,
+    /// The fields the field pass draws next, empty once every on-screen
+    /// shape's field is built.
+    pub field_jobs: Vec<FieldJob>,
 }
 
-/// Bind group layout: the bake atlas (integer loads, no sampler), the style
-/// row texture with its filtering sampler, then the arc, stroke and instance
-/// buffers. The vertex stage needs the instances to place its quad and the
-/// strokes to know how far past the rim to grow it.
-pub(super) fn bind_group_layout(device: &Device) -> BindGroupLayout {
-    let storage = |binding: u32, visibility: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
+/// One `BufferUsages::STORAGE` buffer, never empty: a zero-sized binding is
+/// invalid, so an empty array is padded with one element nothing indexes.
+fn storage_buffer<T: bytemuck::Pod>(device: &Device, label: &str, contents: &[T]) -> Buffer {
+    let padding = [T::zeroed()];
+    let contents = if contents.is_empty() {
+        &padding[..]
+    } else {
+        contents
+    };
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label),
+        contents: bytemuck::cast_slice(contents),
+        usage: BufferUsages::STORAGE,
+    })
+}
+
+/// A read-only storage buffer entry.
+fn storage_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
         binding,
         visibility,
         ty: wgpu::BindingType::Buffer {
@@ -155,109 +189,249 @@ pub(super) fn bind_group_layout(device: &Device) -> BindGroupLayout {
             min_binding_size: None,
         },
         count: None,
-    };
-    let texture = |binding: u32, filterable: bool| wgpu::BindGroupLayoutEntry {
+    }
+}
+
+/// A sampled-texture entry, fragment stage only.
+fn texture_entry(
+    binding: u32,
+    filterable: bool,
+    view_dimension: wgpu::TextureViewDimension,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
         ty: wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable },
-            view_dimension: wgpu::TextureViewDimension::D2,
+            view_dimension,
             multisampled: false,
         },
         count: None,
-    };
+    }
+}
+
+/// Bind group layout: the bake atlas (integer loads, no sampler), the style
+/// rows with their filtering sampler, the arc, stroke and instance buffers,
+/// then the field layers and their records. The vertex stage reads instances
+/// and strokes to place and grow its quad.
+pub(super) fn bind_group_layout(device: &Device) -> BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("Shape Pass Bind Group Layout"),
         entries: &[
-            texture(0, false),
-            texture(1, true),
+            texture_entry(0, false, wgpu::TextureViewDimension::D2),
+            texture_entry(1, true, wgpu::TextureViewDimension::D2),
             wgpu::BindGroupLayoutEntry {
                 binding: 2,
                 visibility: wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
-            storage(3, wgpu::ShaderStages::FRAGMENT),
-            storage(4, wgpu::ShaderStages::VERTEX_FRAGMENT),
-            storage(5, wgpu::ShaderStages::VERTEX_FRAGMENT),
+            storage_entry(3, wgpu::ShaderStages::FRAGMENT),
+            storage_entry(4, wgpu::ShaderStages::VERTEX_FRAGMENT),
+            storage_entry(5, wgpu::ShaderStages::VERTEX_FRAGMENT),
+            texture_entry(6, true, wgpu::TextureViewDimension::D2Array),
+            storage_entry(7, wgpu::ShaderStages::FRAGMENT),
+        ],
+    })
+}
+
+/// The field pass's own layout over the same binding numbers, minus the field
+/// layers: that texture is the pass's render target, so it cannot also be
+/// bound. Adds the job list the vertex stage steps through.
+pub(super) fn field_bind_group_layout(device: &Device) -> BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Shape Field Bind Group Layout"),
+        entries: &[
+            texture_entry(0, false, wgpu::TextureViewDimension::D2),
+            storage_entry(3, wgpu::ShaderStages::FRAGMENT),
+            storage_entry(5, wgpu::ShaderStages::FRAGMENT),
+            storage_entry(7, wgpu::ShaderStages::VERTEX_FRAGMENT),
+            storage_entry(8, wgpu::ShaderStages::VERTEX),
         ],
     })
 }
 
 /// Uploads one push's instance, arc and stroke arrays and builds the bind
-/// group around them and the two textures the shader reads.
-#[allow(clippy::too_many_arguments)]
+/// groups around them. The field half starts empty; `set_fields` fills it in
+/// once the frame's reconcile has run.
 pub(super) fn upload_set(
     device: &Device,
-    layout: &BindGroupLayout,
-    atlas: &wgpu::TextureView,
-    rows: &wgpu::TextureView,
-    sampler: &wgpu::Sampler,
+    bindings: &ShapePassBindings,
     instances: Vec<ShapeInstance>,
-    mut arcs: Vec<BakeArc>,
-    mut strokes: Vec<StrokeRecord>,
+    arcs: Vec<BakeArc>,
+    strokes: Vec<StrokeRecord>,
 ) -> ShapePassSet {
     let instance_count = instances.len() as u32;
-    // A set whose shapes have no rounded corners carries no arcs, and one
-    // whose styles are fills only no strokes — neither can be a zero-sized
-    // buffer, so pad with one element the instances never index.
-    if arcs.is_empty() {
-        arcs.push(BakeArc::zeroed());
-    }
-    if strokes.is_empty() {
-        strokes.push(StrokeRecord::zeroed());
-    }
-
-    let buffer = |label: &str, contents: &[u8]| {
-        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents,
-            usage: BufferUsages::STORAGE,
-        })
-    };
-    let instance_buffer = buffer("Shape Instance Buffer", bytemuck::cast_slice(&instances));
-    let arc_buffer = buffer("Shape Arc Buffer", bytemuck::cast_slice(&arcs));
-    let stroke_buffer = buffer("Shape Stroke Buffer", bytemuck::cast_slice(&strokes));
-
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("Shape Pass Bind Group"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(atlas),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(rows),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: arc_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: stroke_buffer.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: instance_buffer.as_entire_binding(),
-            },
-        ],
-    });
+    let instance_buffer = storage_buffer(device, "Shape Instance Buffer", &instances);
+    let arc_buffer = storage_buffer(device, "Shape Arc Buffer", &arcs);
+    let stroke_buffer = storage_buffer(device, "Shape Stroke Buffer", &strokes);
+    let field_record_buffer = storage_buffer::<FieldRecord>(device, "Shape Field Records", &[]);
+    let field_job_buffer = storage_buffer::<u32>(device, "Shape Field Jobs", &[]);
 
     ShapePassSet {
+        bind_group: bind_group(
+            device,
+            bindings,
+            &instance_buffer,
+            &arc_buffer,
+            &stroke_buffer,
+            &field_record_buffer,
+        ),
+        field_bind_group: field_bind_group(
+            device,
+            bindings,
+            &instance_buffer,
+            &arc_buffer,
+            &field_record_buffer,
+            &field_job_buffer,
+        ),
         instance_buffer,
         arc_buffer,
         stroke_buffer,
-        bind_group,
+        field_record_buffer,
+        field_job_buffer,
         instance_count,
+        field_jobs: Vec::new(),
     }
 }
+
+impl ShapePassSet {
+    /// Replaces the field record and job buffers with this frame's, and the
+    /// bind groups reading them. The instance, arc and stroke buffers are
+    /// untouched — they only change at a push.
+    pub fn set_fields(
+        &mut self,
+        device: &Device,
+        bindings: &ShapePassBindings,
+        records: &[FieldRecord],
+        jobs: &[FieldJob],
+    ) {
+        // The shader only needs each job's instance; the layer it goes in is
+        // the pass's own attachment, chosen on the CPU.
+        let instances: Vec<u32> = jobs.iter().map(|job| job.instance).collect();
+        let field_record_buffer = storage_buffer(device, "Shape Field Records", records);
+        let field_job_buffer = storage_buffer(device, "Shape Field Jobs", &instances);
+        self.bind_group = bind_group(
+            device,
+            bindings,
+            &self.instance_buffer,
+            &self.arc_buffer,
+            &self.stroke_buffer,
+            &field_record_buffer,
+        );
+        self.field_bind_group = field_bind_group(
+            device,
+            bindings,
+            &self.instance_buffer,
+            &self.arc_buffer,
+            &field_record_buffer,
+            &field_job_buffer,
+        );
+        self.field_record_buffer = field_record_buffer;
+        self.field_job_buffer = field_job_buffer;
+        self.field_jobs = jobs.to_vec();
+    }
+}
+
+fn bind_group(
+    device: &Device,
+    bindings: &ShapePassBindings,
+    instances: &Buffer,
+    arcs: &Buffer,
+    strokes: &Buffer,
+    field_records: &Buffer,
+) -> BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Shape Pass Bind Group"),
+        layout: bindings.layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(bindings.bake_atlas),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(bindings.rows),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(bindings.sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: arcs.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: strokes.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: instances.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(bindings.field_layers),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: field_records.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+fn field_bind_group(
+    device: &Device,
+    bindings: &ShapePassBindings,
+    instances: &Buffer,
+    arcs: &Buffer,
+    field_records: &Buffer,
+    field_jobs: &Buffer,
+) -> BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Shape Field Bind Group"),
+        layout: bindings.field_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(bindings.bake_atlas),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: arcs.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: instances.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: field_records.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: field_jobs.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+/// Which fragment entry point the shape pass draws through. Anything but
+/// `Full` is a measurement build: `Flat` is the quads as one colour with no
+/// per-pixel work, `FlatLoads` the same plus the instance and field record
+/// loads `fs_main` makes, `NoStrokes` the real path with every stroke read
+/// removed. Never anything but `Full` in a build that ships.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) enum ShapePassFragment {
+    Full,
+    Flat,
+    FlatLoads,
+    NoStrokes,
+}
+
+pub(super) const SHAPE_PASS_FRAGMENT: ShapePassFragment = ShapePassFragment::Full;
 
 /// Builds the shape pass's pipeline: premultiplied source-over onto the
 /// colour target, blind to tile ownership, sharing the tile pass's stencil
@@ -267,7 +441,26 @@ pub(super) fn build_pipeline(
     layout: &BindGroupLayout,
     color_format: TextureFormat,
 ) -> RenderPipeline {
-    build_pipeline_with(device, layout, color_format, "fs_main", true)
+    let fragment = match SHAPE_PASS_FRAGMENT {
+        ShapePassFragment::Full => "fs_main",
+        ShapePassFragment::Flat => "fs_flat",
+        ShapePassFragment::FlatLoads => "fs_flat_loads",
+        ShapePassFragment::NoStrokes => "fs_no_strokes",
+    };
+    build_pipeline_with(device, layout, color_format, "vs_main", fragment, true)
+}
+
+/// The field pass's pipeline: one quad onto one field layer, unblended, no
+/// stencil.
+pub(super) fn build_field_pipeline(device: &Device, layout: &BindGroupLayout) -> RenderPipeline {
+    build_pipeline_with(
+        device,
+        layout,
+        super::shape_field::FIELD_FORMAT,
+        "vs_field",
+        "fs_field",
+        false,
+    )
 }
 
 /// The pipeline shared by the real pass and the readback entry point, which
@@ -276,6 +469,7 @@ fn build_pipeline_with(
     device: &Device,
     layout: &BindGroupLayout,
     color_format: TextureFormat,
+    vertex_entry: &str,
     fragment_entry: &str,
     blended: bool,
 ) -> RenderPipeline {
@@ -293,7 +487,7 @@ fn build_pipeline_with(
         })),
         vertex: VertexState {
             module: &shader,
-            entry_point: Some("vs_main"),
+            entry_point: Some(vertex_entry),
             buffers: &[Some(wgpu::VertexBufferLayout {
                 array_stride: size_of::<[f32; 2]>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
@@ -333,7 +527,7 @@ pub(super) fn build_depth_pipeline(
     layout: &BindGroupLayout,
     color_format: TextureFormat,
 ) -> RenderPipeline {
-    build_pipeline_with(device, layout, color_format, "fs_depth", false)
+    build_pipeline_with(device, layout, color_format, "vs_main", "fs_depth", false)
 }
 
 #[cfg(test)]
@@ -342,6 +536,7 @@ mod tests {
     use crate::render::shape_bake::{
         BAKE_FOOTPOINT_DIRECTION_MIN_TEXELS, BAKE_SPLIT_MAX_LEVELS, NO_ARC, SPLIT, child_offset,
     };
+    use crate::render::shape_field::{SHAPE_FIELD_LAYER_TEXELS, SHAPE_FIELD_PAD_TEXELS};
     use crate::render::style_rows::{SHAPE_ROW_TEXELS, SHAPE_STYLE_ROW_CAP};
 
     /// The value the shader declares for `name`, as written in the WGSL.
@@ -384,6 +579,16 @@ mod tests {
         assert_eq!(
             wgsl_const("SHAPE_STYLE_ROW_CAP").parse::<u32>().unwrap(),
             SHAPE_STYLE_ROW_CAP
+        );
+        assert_eq!(
+            wgsl_const("SHAPE_FIELD_LAYER_TEXELS")
+                .parse::<u32>()
+                .unwrap(),
+            SHAPE_FIELD_LAYER_TEXELS
+        );
+        assert_eq!(
+            wgsl_const("SHAPE_FIELD_PAD_TEXELS").parse::<u32>().unwrap(),
+            SHAPE_FIELD_PAD_TEXELS
         );
     }
 
@@ -444,26 +649,36 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ShapeImmediate, world_per_m), 68);
 
         assert_eq!(size_of::<BakeArc>(), 32, "the arc table's stride");
+
+        assert_eq!(size_of::<FieldRecord>(), 32, "eight 4-byte scalars");
+        assert_eq!(std::mem::offset_of!(FieldRecord, layer), 0);
+        assert_eq!(std::mem::offset_of!(FieldRecord, w), 4);
+        assert_eq!(std::mem::offset_of!(FieldRecord, h), 8);
+        assert_eq!(std::mem::offset_of!(FieldRecord, texel), 12);
+        assert_eq!(std::mem::offset_of!(FieldRecord, pad), 16);
+    }
+
+    /// The field names the shader declares for `name`, in order.
+    fn wgsl_fields(name: &str) -> Vec<&'static str> {
+        SHAPE_PASS_SHADER
+            .split(&format!("struct {name} {{"))
+            .nth(1)
+            .unwrap_or_else(|| panic!("the shader declares no struct {name}"))
+            .split('}')
+            .next()
+            .expect("the struct closes")
+            .lines()
+            .filter_map(|line| line.trim().split(':').next())
+            .filter(|field| !field.is_empty())
+            .collect()
     }
 
     /// Every struct the shader declares is a flat scalar mirror of a Rust
     /// `#[repr(C)]`: same field names, same order.
     #[test]
     fn the_shaders_instance_fields_match_the_rust_record() {
-        let source = SHAPE_PASS_SHADER
-            .split("struct ShapeInstance {")
-            .nth(1)
-            .expect("the shader declares ShapeInstance")
-            .split('}')
-            .next()
-            .expect("the struct closes");
-        let fields: Vec<&str> = source
-            .lines()
-            .filter_map(|line| line.trim().split(':').next())
-            .filter(|name| !name.is_empty())
-            .collect();
         assert_eq!(
-            fields,
+            wgsl_fields("ShapeInstance"),
             vec![
                 "centre_x",
                 "centre_y",
@@ -488,6 +703,14 @@ mod tests {
                 "opacity",
                 "pad",
             ]
+        );
+    }
+
+    #[test]
+    fn the_shaders_field_record_matches_the_rust_record() {
+        assert_eq!(
+            wgsl_fields("FieldRecord"),
+            vec!["layer", "w", "h", "texel", "pad"]
         );
     }
 }
