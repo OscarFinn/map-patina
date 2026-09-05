@@ -240,7 +240,7 @@ pub unsafe extern "C" fn map_render(engine: *mut MapEngine) -> i32 {
         if e.perf_logging {
             let t = e.engine.last_frame_timings();
             perf::perf_line(format_args!(
-                r#"{{"metric":"frame_stages","frame":{},"prepare_us":{},"tile_upload_us":{},"tile_upload_n":{},"strength_us":{},"basemap_us":{},"shape_us":{},"shape_quad_px":{},"shape_field_jobs":{},"surface_acquire_us":{},"submit_present_us":{},"clock":"rust_instant"}}"#,
+                r#"{{"metric":"frame_stages","frame":{},"prepare_us":{},"tile_upload_us":{},"tile_upload_n":{},"strength_us":{},"basemap_us":{},"shape_us":{},"shape_quad_px":{},"shape_field_jobs":{},"shape_row_bake_us":{},"surface_acquire_us":{},"submit_present_us":{},"clock":"rust_instant"}}"#,
                 frame,
                 t.prepare_frame.as_micros(),
                 t.tile_upload.as_micros(),
@@ -250,6 +250,7 @@ pub unsafe extern "C" fn map_render(engine: *mut MapEngine) -> i32 {
                 t.shape_pass.as_micros(),
                 t.shape_quad_px,
                 t.shape_field_jobs,
+                t.shape_row_bake.as_micros(),
                 t.surface_acquire.as_micros(),
                 t.submit_and_present.as_micros(),
             ));

@@ -1,11 +1,13 @@
-//! Per-shape distance fields: the bake read's output cached as a plain
-//! texture, one layer per on-screen shape, rendered once and sampled once per
-//! pixel afterwards. This module owns the layer array, which shape holds
-//! which layer, and the records the shader reads them through.
+//! Per-shape distance fields and style rows: the bake read's output cached
+//! as a plain texture, one layer per on-screen shape, beside the row its look
+//! bakes to at the current scales. This module owns the layer array, which
+//! shape holds which layer and row, and the records the shader reads.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use glam::DVec2;
+use half::f16;
 use wgpu::{
     Device, Extent3d, Texture, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
     TextureView,
@@ -13,6 +15,8 @@ use wgpu::{
 
 use super::on_screen;
 use super::shape_cache::ShapeKey;
+use super::shapes::StyleStack;
+use super::style_rows::{self, FillCache, RowScales, SHAPE_STYLE_ROW_CAP};
 
 /// Screen pixels one field texel covers at the zoom the field is built at.
 pub(super) const SHAPE_FIELD_PX_PER_TEXEL: f64 = 2.0;
@@ -96,9 +100,10 @@ pub(super) fn texel_at(centre: DVec2, axis: DVec2, frame: &FieldFrame, p: DVec2)
         + DVec2::new(frame.w as f64, frame.h as f64) * 0.5
 }
 
-/// Which layer one shape's field sits in and how to read it. A zeroed record
-/// names no field: its empty grid discards every sample. Flat scalars
-/// matching `shape_pass.wgsl`'s `FieldRecord` byte for byte.
+/// Which layer one shape's field sits in and how to read it, and which style
+/// row covers its signed distance `-reach` to `span - reach`. A zeroed
+/// record names no field: its empty grid discards every sample. Flat
+/// scalars matching `shape_pass.wgsl`'s `FieldRecord` byte for byte.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(super) struct FieldRecord {
@@ -106,27 +111,21 @@ pub(super) struct FieldRecord {
     pub w: u32,
     pub h: u32,
     pub texel: f32,
-    pub pad: [u32; 4],
-}
-
-impl FieldRecord {
-    /// The grid this record names, as the shader reconstructs it.
-    #[cfg(test)]
-    pub fn frame(&self) -> FieldFrame {
-        FieldFrame {
-            w: self.w,
-            h: self.h,
-            texel: self.texel as f64,
-        }
-    }
+    pub row: u32,
+    pub reach: f32,
+    pub span: f32,
+    pub pad: u32,
 }
 
 /// A drawn shape as the field cache sees it: the key its field is held
-/// under, the oriented box half-extents the field has to cover, and the
-/// axis-aligned box the view is tested against.
+/// under, the style its row bakes from, its depth, the oriented box
+/// half-extents the field has to cover, and the axis-aligned box the view is
+/// tested against.
 #[derive(Clone, Debug)]
 pub(super) struct FieldShape {
     pub key: ShapeKey,
+    pub style: u32,
+    pub depth: f64,
     pub half: DVec2,
     pub bounds: (DVec2, DVec2),
 }
@@ -145,23 +144,37 @@ struct Field {
     frame: FieldFrame,
 }
 
+/// One shape's held style row and the distance range it was baked over.
+#[derive(Clone, Copy)]
+struct Row {
+    index: u32,
+    reach: f64,
+    span: f64,
+}
+
 impl Field {
-    fn record(&self) -> FieldRecord {
+    fn record(&self, row: Row) -> FieldRecord {
         FieldRecord {
             layer: self.layer,
             w: self.frame.w,
             h: self.frame.h,
             texel: self.frame.texel as f32,
-            pad: [0; 4],
+            row: row.index,
+            reach: row.reach as f32,
+            span: row.span as f32,
+            pad: 0,
         }
     }
 }
 
 /// One reconcile's output: a record per drawn instance, the fields still to
-/// be drawn, and whether anything moved.
+/// be drawn, the rows baked this frame ready for the texture with the time
+/// they took, and whether anything moved.
 pub(super) struct FieldReconcile {
     pub records: Vec<FieldRecord>,
     pub jobs: Vec<FieldJob>,
+    pub row_bakes: Vec<(u32, Vec<[f16; 4]>)>,
+    pub row_bake: Duration,
     pub changed: bool,
 }
 
@@ -216,46 +229,65 @@ impl FieldLayers {
     }
 }
 
-/// Which shape holds which layer. A field lives while its shape is drawn and
-/// on screen, and its layer returns to the free list the frame either stops
-/// being true.
+/// Which shape holds which layer and which row, held per shape and style
+/// while the shape is drawn and on screen. Every held row is rebaked on the
+/// first frame whose scales have drifted past `SHAPE_ROW_REBAKE_TOLERANCE`
+/// from the ones they were baked at.
 pub(super) struct ShapeFields {
     free: Vec<u32>,
     fields: HashMap<ShapeKey, Field>,
     /// Keys whose layer is claimed but not yet drawn by the field pass.
     pending: Vec<ShapeKey>,
-}
-
-impl Default for ShapeFields {
-    fn default() -> Self {
-        Self::new()
-    }
+    row_free: Vec<u32>,
+    rows: HashMap<(ShapeKey, u32), Row>,
+    baked_at: Option<RowScales>,
+    fills: FillCache,
+    srgb_target: bool,
 }
 
 impl ShapeFields {
-    pub fn new() -> Self {
+    /// `srgb_target` says the colour attachment re-encodes on write, so rows
+    /// bake linear light; otherwise they bake sRGB.
+    pub fn new(srgb_target: bool) -> Self {
         Self {
             free: (0..SHAPE_FIELD_LAYERS).rev().collect(),
             fields: HashMap::new(),
             pending: Vec::new(),
+            row_free: (0..SHAPE_STYLE_ROW_CAP).rev().collect(),
+            rows: HashMap::new(),
+            baked_at: None,
+            fills: FillCache::default(),
+            srgb_target,
         }
     }
 
-    /// Frees the layer of every shape that left the drawn set or the view,
-    /// and claims one for every on-screen drawn shape without one, sized from
-    /// this frame's `scale`. A shape that finds no free layer keeps a zeroed
-    /// record and draws nothing.
+    /// Brings the fill cache in line with a push's stacks; rows bake off it
+    /// from here on.
+    pub fn refresh_fills(&mut self, stacks: &[StyleStack]) {
+        self.fills.refresh(stacks);
+    }
+
+    /// Frees the layer and row of every shape that left the drawn set or the
+    /// view, claims both for every on-screen shape without them at this
+    /// frame's `scales`, and rebakes every held row when the scales moved. A
+    /// shape that finds no free layer or row keeps a zeroed record.
     pub fn reconcile(
         &mut self,
         shapes: &[FieldShape],
         view: Option<(DVec2, DVec2)>,
-        scale: f64,
+        scales: RowScales,
+        stacks: &[StyleStack],
     ) -> FieldReconcile {
         let mut changed = false;
         let live: HashSet<&ShapeKey> = shapes
             .iter()
             .filter(|shape| on_screen(view, shape.bounds))
             .map(|shape| &shape.key)
+            .collect();
+        let live_rows: HashSet<(&ShapeKey, u32)> = shapes
+            .iter()
+            .filter(|shape| live.contains(&shape.key))
+            .map(|shape| (&shape.key, shape.style))
             .collect();
         let stale: Vec<ShapeKey> = self
             .fields
@@ -270,19 +302,72 @@ impl ShapeFields {
             self.pending.retain(|held| held != &key);
             changed = true;
         }
+        let stale_rows: Vec<(ShapeKey, u32)> = self
+            .rows
+            .keys()
+            .filter(|(key, style)| !live_rows.contains(&(key, *style)))
+            .cloned()
+            .collect();
+        for pair in stale_rows {
+            if let Some(row) = self.rows.remove(&pair) {
+                self.row_free.push(row.index);
+            }
+            changed = true;
+        }
 
-        let texel = texel_for(scale);
+        // Held rows stay as baked until either scale has drifted past the
+        // tolerance; a row claimed this frame bakes at this frame's scales.
+        let rebake_all = self
+            .baked_at
+            .is_none_or(|baked| style_rows::scales_drifted(baked, scales));
+        if rebake_all {
+            self.baked_at = Some(scales);
+        }
+        let texel = texel_for(1.0 / scales.world_per_px);
+        let mut row_bakes = Vec::new();
+        let mut row_bake = Duration::ZERO;
+        let mut baked: HashSet<(ShapeKey, u32)> = HashSet::new();
+        let empty = StyleStack::default();
         for shape in shapes {
-            if !live.contains(&shape.key) || self.fields.contains_key(&shape.key) {
+            if !live.contains(&shape.key) {
                 continue;
             }
-            let Some(layer) = self.free.pop() else {
-                continue;
+            if !self.fields.contains_key(&shape.key)
+                && let Some(layer) = self.free.pop()
+            {
+                let frame = frame_for(shape.half, texel);
+                self.fields
+                    .insert(shape.key.clone(), Field { layer, frame });
+                self.pending.push(shape.key.clone());
+                changed = true;
+            }
+
+            let pair = (shape.key.clone(), shape.style);
+            let held = self.rows.get(&pair).copied();
+            let index = match held {
+                Some(_) if !rebake_all => continue,
+                Some(row) => row.index,
+                None => match self.row_free.pop() {
+                    Some(index) => index,
+                    None => continue,
+                },
             };
-            let frame = frame_for(shape.half, texel);
-            self.fields
-                .insert(shape.key.clone(), Field { layer, frame });
-            self.pending.push(shape.key.clone());
+            if !baked.insert(pair.clone()) {
+                continue;
+            }
+            let stack = stacks.get(shape.style as usize).unwrap_or(&empty);
+            let row =
+                style_rows::bake_row(stack, shape.depth, scales, self.srgb_target, &self.fills);
+            row_bake += row.bake;
+            row_bakes.push((index, row.texels));
+            self.rows.insert(
+                pair,
+                Row {
+                    index,
+                    reach: row.reach,
+                    span: row.span,
+                },
+            );
             changed = true;
         }
 
@@ -292,9 +377,12 @@ impl ShapeFields {
             .enumerate()
             .map(|(index, shape)| {
                 first.entry(&shape.key).or_insert(index as u32);
-                self.fields
-                    .get(&shape.key)
-                    .map_or_else(FieldRecord::default, Field::record)
+                let field = self.fields.get(&shape.key);
+                let row = self.rows.get(&(shape.key.clone(), shape.style));
+                match (field, row) {
+                    (Some(field), Some(row)) => field.record(*row),
+                    _ => FieldRecord::default(),
+                }
             })
             .collect();
         let jobs = self
@@ -311,8 +399,15 @@ impl ShapeFields {
         FieldReconcile {
             records,
             jobs,
+            row_bakes,
+            row_bake,
             changed,
         }
+    }
+
+    /// Rows held right now.
+    pub fn rows_in_use(&self) -> usize {
+        self.rows.len()
     }
 
     /// Marks every pending field as drawn — called once the field passes that
@@ -321,10 +416,16 @@ impl ShapeFields {
         self.pending.clear();
     }
 
-    /// `key`'s record, absent while the shape holds no layer.
+    /// Whether `key` holds a layer right now.
     #[cfg(test)]
-    pub fn record_of(&self, key: &ShapeKey) -> Option<FieldRecord> {
-        self.fields.get(key).map(Field::record)
+    pub fn holds_layer(&self, key: &ShapeKey) -> bool {
+        self.fields.contains_key(key)
+    }
+
+    /// The grid `key`'s field fills, absent while the shape holds no layer.
+    #[cfg(test)]
+    pub fn frame_of(&self, key: &ShapeKey) -> Option<FieldFrame> {
+        self.fields.get(key).map(|field| field.frame)
     }
 }
 
@@ -359,10 +460,13 @@ mod tests {
     }
 
     /// Shape `seed`, a unit box at `x` on the x axis — one per integer step,
-    /// so a view of a given width holds a known number of them.
+    /// so a view of a given width holds a known number of them. Every shape
+    /// paints with style 0.
     fn at(seed: u32, x: f64) -> FieldShape {
         FieldShape {
             key: shape_key(seed),
+            style: 0,
+            depth: 0.2,
             half: DVec2::new(0.2, 0.2),
             bounds: (DVec2::new(x - 0.25, -0.25), DVec2::new(x + 0.25, 0.25)),
         }
@@ -377,6 +481,36 @@ mod tests {
     /// A row of shapes one unit apart, seeded in order.
     fn row(count: u32) -> Vec<FieldShape> {
         (0..count).map(|seed| at(seed, seed as f64)).collect()
+    }
+
+    /// The scales at `scale` pixels per world unit, a metre a fixed tenth of
+    /// a pixel.
+    fn scales(scale: f64) -> RowScales {
+        RowScales {
+            world_per_px: 1.0 / scale,
+            world_per_m: 0.1 / scale,
+        }
+    }
+
+    /// The one style every test shape paints with: a solid fill, no strokes.
+    fn stacks() -> Vec<StyleStack> {
+        vec![StyleStack {
+            fills: vec![crate::render::shapes::Fill::Solid {
+                rgba: [10, 20, 30, 255],
+            }],
+            strokes: Vec::new(),
+        }]
+    }
+
+    fn reconcile(
+        fields: &mut ShapeFields,
+        shapes: &[FieldShape],
+        view: Option<(DVec2, DVec2)>,
+        scale: f64,
+    ) -> FieldReconcile {
+        let stacks = stacks();
+        fields.refresh_fills(&stacks);
+        fields.reconcile(shapes, view, scales(scale), &stacks)
     }
 
     #[test]
@@ -457,9 +591,9 @@ mod tests {
 
     #[test]
     fn only_the_shapes_the_view_reaches_hold_a_layer() {
-        let mut fields = ShapeFields::new();
+        let mut fields = ShapeFields::new(true);
         let shapes = row(8);
-        let outcome = fields.reconcile(&shapes, view(1.5, 3.5), 1e6);
+        let outcome = reconcile(&mut fields, &shapes, view(1.5, 3.5), 1e6);
 
         // Shapes 2 and 3 straddle the view; nothing else comes near it.
         assert_eq!(
@@ -482,13 +616,13 @@ mod tests {
 
     #[test]
     fn a_pan_builds_only_what_entered_and_frees_only_what_left() {
-        let mut fields = ShapeFields::new();
+        let mut fields = ShapeFields::new(true);
         let shapes = row(8);
-        let before = fields.reconcile(&shapes, view(1.5, 4.5), 1e6);
+        let before = reconcile(&mut fields, &shapes, view(1.5, 4.5), 1e6);
         fields.mark_built();
         assert_eq!(before.jobs.len(), 3, "shapes 2, 3 and 4");
 
-        let after = fields.reconcile(&shapes, view(2.5, 5.5), 1e6);
+        let after = reconcile(&mut fields, &shapes, view(2.5, 5.5), 1e6);
         assert_eq!(
             after
                 .jobs
@@ -498,10 +632,7 @@ mod tests {
             vec![5],
             "only the shape that entered is built"
         );
-        assert!(
-            fields.record_of(&shapes[2].key).is_none(),
-            "2 left the view"
-        );
+        assert!(!fields.holds_layer(&shapes[2].key), "2 left the view");
         for index in [3, 4] {
             assert_eq!(
                 after.records[index], before.records[index],
@@ -514,10 +645,10 @@ mod tests {
 
     #[test]
     fn a_shape_that_finds_no_free_layer_waits_for_one() {
-        let mut fields = ShapeFields::new();
+        let mut fields = ShapeFields::new(true);
         let count = SHAPE_FIELD_LAYERS + 1;
         let shapes = row(count);
-        let full = fields.reconcile(&shapes, view(-1.0, count as f64), 1e6);
+        let full = reconcile(&mut fields, &shapes, view(-1.0, count as f64), 1e6);
         fields.mark_built();
         assert_eq!(full.jobs.len(), SHAPE_FIELD_LAYERS as usize);
         let held: HashSet<u32> = full
@@ -536,7 +667,7 @@ mod tests {
         // Drop the first shape out of the view: its layer is what the waiting
         // one is handed.
         let freed = full.records[0].layer;
-        let again = fields.reconcile(&shapes, view(0.5, count as f64), 1e6);
+        let again = reconcile(&mut fields, &shapes, view(0.5, count as f64), 1e6);
         assert_eq!(
             again.jobs,
             vec![FieldJob {
@@ -546,26 +677,98 @@ mod tests {
         );
     }
 
+    /// A zoom change rebuilds no field and rebakes every held row; the same
+    /// zoom again bakes nothing.
     #[test]
-    fn a_settled_view_produces_no_jobs_however_the_zoom_moves() {
-        let mut fields = ShapeFields::new();
+    fn a_settled_view_rebakes_its_rows_on_a_zoom_change_and_builds_no_field() {
+        let mut fields = ShapeFields::new(true);
         let shapes = row(6);
-        let built = fields.reconcile(&shapes, view(-1.0, 6.0), 1e6);
+        let built = reconcile(&mut fields, &shapes, view(-1.0, 6.0), 1e6);
         fields.mark_built();
+        assert_eq!(built.row_bakes.len(), 6, "one row per shape");
 
-        for scale in [1e6, 4e6, 2.5e5] {
-            let again = fields.reconcile(&shapes, view(-1.0, 6.0), scale);
-            assert!(!again.changed, "nothing moves at scale {scale}");
-            assert!(again.jobs.is_empty());
-            assert_eq!(again.records, built.records, "the same layers and grids");
+        let same = reconcile(&mut fields, &shapes, view(-1.0, 6.0), 1e6);
+        assert!(!same.changed, "the same scales again move nothing");
+        assert!(same.jobs.is_empty() && same.row_bakes.is_empty());
+        assert_eq!(same.records, built.records);
+
+        for scale in [4e6, 2.5e5] {
+            let again = reconcile(&mut fields, &shapes, view(-1.0, 6.0), scale);
+            assert!(again.jobs.is_empty(), "no field builds at scale {scale}");
+            assert_eq!(again.row_bakes.len(), 6, "every row rebakes");
+            assert!(again.changed);
+            for (index, (before, after)) in built.records.iter().zip(&again.records).enumerate() {
+                assert_eq!(
+                    (before.layer, before.w, before.h, before.texel, before.row),
+                    (after.layer, after.w, after.h, after.texel, after.row),
+                    "shape {index} keeps its layer, grid and row"
+                );
+                assert_ne!(
+                    before.reach, after.reach,
+                    "shape {index}'s row spans a new reach"
+                );
+            }
         }
+    }
+
+    /// A scale that has barely moved leaves every row and record as baked;
+    /// one past the tolerance rebakes the lot.
+    #[test]
+    fn a_scale_inside_the_tolerance_keeps_its_rows_and_past_it_rebakes_them() {
+        let mut fields = ShapeFields::new(true);
+        let shapes = row(6);
+        let scale = 1e6;
+        let seen = view(-1.0, 6.0);
+        let built = reconcile(&mut fields, &shapes, seen, scale);
+        fields.mark_built();
+        assert_eq!(built.row_bakes.len(), 6, "one row per shape");
+
+        // A scale divided by `1 + f` moves each world-per-unit scale by `f`.
+        let moved = |f: f64| scale / (1.0 + f);
+        let inside = reconcile(
+            &mut fields,
+            &shapes,
+            seen,
+            moved(style_rows::SHAPE_ROW_REBAKE_TOLERANCE / 2.0),
+        );
+        assert!(inside.row_bakes.is_empty(), "inside the tolerance: no bake");
+        assert!(!inside.changed && inside.jobs.is_empty());
+        assert_eq!(inside.records, built.records, "every record as baked");
+
+        let outside = reconcile(
+            &mut fields,
+            &shapes,
+            seen,
+            moved(2.0 * style_rows::SHAPE_ROW_REBAKE_TOLERANCE),
+        );
+        assert_eq!(outside.row_bakes.len(), 6, "past it: every row rebakes");
+        assert!(outside.changed && outside.jobs.is_empty());
+    }
+
+    /// The field is the geometry's, the row is the geometry's and the
+    /// style's: two looks on one shape share a layer and hold a row each.
+    #[test]
+    fn two_styles_on_one_geometry_hold_two_rows_and_one_layer() {
+        let mut fields = ShapeFields::new(true);
+        let mut second = at(0, 0.0);
+        second.style = 1;
+        let shapes = vec![at(0, 0.0), second];
+        let mut stacks = stacks();
+        stacks.push(StyleStack::default());
+        fields.refresh_fills(&stacks);
+        let outcome = fields.reconcile(&shapes, view(-1.0, 1.0), scales(1e6), &stacks);
+        assert_eq!(outcome.jobs.len(), 1, "one field for the pair");
+        assert_eq!(outcome.row_bakes.len(), 2, "a row each");
+        assert_eq!(outcome.records[0].layer, outcome.records[1].layer);
+        assert_ne!(outcome.records[0].row, outcome.records[1].row);
+        assert_eq!(fields.rows_in_use(), 2);
     }
 
     #[test]
     fn two_instances_of_one_shape_share_a_single_layer() {
-        let mut fields = ShapeFields::new();
+        let mut fields = ShapeFields::new(true);
         let shapes = vec![at(0, 0.0), at(0, 0.0)];
-        let outcome = fields.reconcile(&shapes, view(-1.0, 1.0), 1e6);
+        let outcome = reconcile(&mut fields, &shapes, view(-1.0, 1.0), 1e6);
         assert_eq!(
             outcome.jobs,
             vec![FieldJob {

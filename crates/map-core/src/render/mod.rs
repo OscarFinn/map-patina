@@ -328,19 +328,19 @@ pub struct Engine {
     patina_anchor: DVec2,
 
     /// The shape path: one shared bake atlas, the retained per-shape build
-    /// products keyed on geometry, the style rows keyed on fills, and the
-    /// drawn set's draw resources (`None` while nothing is drawn).
+    /// products keyed on geometry, the style row texture the per-shape rows
+    /// bake into, and the drawn set's draw resources (`None` while nothing
+    /// is drawn).
     shape_atlas: shape_atlas::ShapeAtlas,
     shape_cache: shape_cache::ShapeCache,
-    style_rows: style_rows::StyleRows,
     style_row_texture: style_rows::StyleRowTexture,
     shape_pass_bgl: wgpu::BindGroupLayout,
     shape_pass_pipeline: RenderPipeline,
     shape_pass_set: Option<shape_pass::ShapePassSet>,
     /// The field path: the layer array the fields live in, which shape holds
-    /// which layer, and the pipeline that draws them. `shape_field_shapes` is
-    /// what the reconcile matches against — one entry per drawn instance, in
-    /// the same order.
+    /// which layer and which style row, and the pipeline that draws the
+    /// fields. `shape_field_shapes` is what the reconcile matches against —
+    /// one entry per drawn instance, in the same order.
     shape_field_layers: shape_field::FieldLayers,
     shape_fields: shape_field::ShapeFields,
     shape_field_bgl: wgpu::BindGroupLayout,
@@ -362,8 +362,6 @@ pub struct Engine {
     drawn: Vec<WantedShape>,
     wanted_generation: u64,
     drawn_generation: u64,
-    /// What the drawn set's rebuild reads out of the latest style reconcile.
-    shape_rows: ShapeStyleRows,
     /// Counts the last draw-set rebuild produced, for a push's stats.
     draw_set: DrawSetStats,
     /// Bake-atlas bytes written since the last push read them.
@@ -371,9 +369,10 @@ pub struct Engine {
     /// World box the camera's ground quad covered on the last frame; `None`
     /// before the first, where every shape counts as on screen.
     ground_bounds: Option<(DVec2, DVec2)>,
-    /// Last `set_shapes` call's own arguments, kept so the dev bake-density
-    /// dial (`set_bake_texels_across`) can re-run the same push at a new
-    /// count without the caller resupplying it.
+    /// Last `set_shapes` call's own arguments: the stacks are what every
+    /// shape's style row bakes from, and both let the dev bake-density dial
+    /// (`set_bake_texels_across`) re-run the same push at a new count
+    /// without the caller resupplying it.
     last_shapes: Vec<Shape>,
     last_stacks: Vec<StyleStack>,
 
@@ -538,13 +537,12 @@ async fn request_adapter_and_device(
         .await
         .unwrap();
 
-    // The shape pass carries its frame and strokes from vertex to fragment
-    // in thirteen flat variables (`VsOut` in shape_pass.wgsl); every other
-    // shader passes one. The iOS Simulator's Metal device offers 15, where
-    // wgpu's default request (16) gets refused outright, so ask for what is
-    // used and no more.
+    // The shape pass carries five flat variables from vertex to fragment
+    // (`VsOut` in shape_pass.wgsl); every other shader passes one. The iOS
+    // Simulator's Metal device offers 15, where wgpu's default request (16)
+    // is refused outright, so ask for what is used and no more.
     let required_limits = wgpu::Limits {
-        max_inter_stage_shader_variables: 13,
+        max_inter_stage_shader_variables: 5,
         max_immediate_size: BAND_OVERLAY_IMMEDIATE_BYTES,
         ..Default::default()
     };
@@ -1006,15 +1004,6 @@ struct WantedShape {
     ring_max: DVec2,
 }
 
-/// What a draw-set rebuild reads out of the latest style reconcile: the row
-/// each stack paints from, its run in the stroke buffer, and that buffer.
-#[derive(Default)]
-struct ShapeStyleRows {
-    row_of: Vec<Option<u32>>,
-    stroke_run: Vec<(u32, u32)>,
-    strokes: Vec<style_rows::StrokeRecord>,
-}
-
 /// What the last draw-set rebuild produced.
 #[derive(Clone, Copy, Default)]
 struct DrawSetStats {
@@ -1024,13 +1013,13 @@ struct DrawSetStats {
     unstyled: usize,
 }
 
-/// One drawn instance's oriented box, depth and stroke run: enough to lay
-/// the same quad `shape_pass.wgsl`'s vertex stage draws, on the CPU.
+/// One drawn instance's oriented box, depth and style: enough to lay the
+/// same quad `shape_pass.wgsl`'s vertex stage draws, on the CPU.
 #[derive(Clone, Copy)]
 struct DrawnShapeQuad {
     oriented: shape_bake::OrientedBox,
     depth: f64,
-    stroke_run: (u32, u32),
+    style: u32,
 }
 
 /// The world-space box `quad`'s four corners cover.
@@ -1061,60 +1050,33 @@ fn on_screen(view: Option<(DVec2, DVec2)>, (min, max): (DVec2, DVec2)) -> bool {
     min.x <= view_max.x && max.x >= view_min.x && min.y <= view_max.y && max.y >= view_min.y
 }
 
-/// How far past the rim one style's ink can reach, mirroring the shader's
-/// `outward_reach`: one screen pixel for the rim's own fade, plus the
-/// widest outward stroke.
-fn outward_reach(
-    strokes: &[style_rows::StrokeRecord],
-    run: (u32, u32),
-    depth: f64,
-    world_per_px: f64,
-    world_per_m: f64,
-) -> f64 {
-    let mut reach = world_per_px;
-    for stroke in &strokes[run.0 as usize..(run.0 + run.1) as usize] {
-        let per_unit = if stroke.unit == style_rows::STROKE_UNIT_M {
-            world_per_m
-        } else {
-            world_per_px
-        };
-        let half_width = stroke.width as f64 * 0.5 * per_unit;
-        let centre = stroke.offset as f64 * depth;
-        let outermost = if stroke.align == style_rows::STROKE_ALIGN_INSIDE {
-            centre
-        } else if stroke.align == style_rows::STROKE_ALIGN_OUTSIDE {
-            centre - 2.0 * half_width
-        } else {
-            centre - half_width
-        };
-        reach = reach.max(world_per_px - outermost);
+/// The scales a row bakes against this frame: world units per screen pixel
+/// from the camera, per ground metre at the reference's latitude.
+fn row_scales(camera: &Camera, reference: DVec2) -> style_rows::RowScales {
+    style_rows::RowScales {
+        world_per_px: 1.0 / camera.scale(),
+        world_per_m: crate::camera::world_units_per_metre(world_y_to_lat(reference.y)),
     }
-    reach
 }
 
 /// Screen pixels the drawn quads cover this frame: each oriented box grown
-/// by `outward_reach` as the vertex stage grows it, projected through
-/// `camera`, clipped to the viewport. Overlap counts twice: these are the
-/// pixels the fragment stage runs, not final coverage.
+/// by its style's outward reach as the vertex stage grows it, projected
+/// through `camera`, clipped to the viewport. Overlap counts twice: these
+/// are the pixels the fragment stage runs, not final coverage.
 fn shape_quad_screen_px(
     shapes: &[DrawnShapeQuad],
-    strokes: &[style_rows::StrokeRecord],
+    stacks: &[StyleStack],
     reference: DVec2,
     camera: &Camera,
 ) -> usize {
-    let world_per_px = 1.0 / camera.scale();
-    let world_per_m = crate::camera::world_units_per_metre(world_y_to_lat(reference.y));
+    let scales = row_scales(camera, reference);
     let viewport = camera.viewport().size;
+    let empty = StyleStack::default();
     let total: f64 = shapes
         .iter()
         .map(|shape| {
-            let reach = outward_reach(
-                strokes,
-                shape.stroke_run,
-                shape.depth,
-                world_per_px,
-                world_per_m,
-            );
+            let stack = stacks.get(shape.style as usize).unwrap_or(&empty);
+            let reach = style_rows::outward_reach(&stack.strokes, shape.depth, scales);
             let half = shape.oriented.half + DVec2::splat(reach);
             let across = shape.oriented.across();
             let centre = shape.oriented.centre + reference;
@@ -1223,13 +1185,15 @@ pub struct ShapePushStats {
     /// Child blocks and arc records the drawn set carries.
     pub child_blocks: usize,
     pub arcs: usize,
-    /// Style rows baked this push, what that cost, and how many are live.
+    /// Rows baked by the push itself and what that cost, both always zero:
+    /// rows bake per frame as shapes come on screen. Then how many rows
+    /// shapes hold at the push.
     pub rows_baked: usize,
     pub row_bake: Duration,
     pub rows_in_use: usize,
-    /// Shapes that paint nothing: no style row was free for their stack.
+    /// Shapes that paint nothing: their style index names no stack.
     pub unstyled: usize,
-    /// Stroke records in the shared buffer, and the ones dropped past the
+    /// Strokes the used stacks carry, and the ones dropped past the
     /// per-stack cap.
     pub strokes: usize,
     pub strokes_dropped: usize,
@@ -1280,6 +1244,9 @@ pub struct FrameTimings {
     /// Fields the field pass builds this frame — the reconcile's job list
     /// length.
     pub shape_field_jobs: usize,
+    /// CPU time this frame's style row bakes took, zero on a frame that
+    /// baked none.
+    pub shape_row_bake: Duration,
     /// `get_current_texture` wait, surface route only — stays zero for the
     /// lifetime of an offscreen `Engine` (never on that path).
     pub surface_acquire: Duration,
@@ -1436,13 +1403,12 @@ impl Engine {
 
             shape_atlas: pipelines.shape_atlas,
             shape_cache: shape_cache::ShapeCache::new(),
-            style_rows: style_rows::StyleRows::new(pipelines.palette_srgb_target),
             style_row_texture: pipelines.style_row_texture,
             shape_pass_bgl: pipelines.shape_pass_bgl,
             shape_pass_pipeline: pipelines.shape_pass_pipeline,
             shape_pass_set: None,
             shape_field_layers: pipelines.shape_field_layers,
-            shape_fields: shape_field::ShapeFields::new(),
+            shape_fields: shape_field::ShapeFields::new(pipelines.palette_srgb_target),
             shape_field_bgl: pipelines.shape_field_bgl,
             shape_field_pipeline: pipelines.shape_field_pipeline,
             shape_field_shapes: Vec::new(),
@@ -1455,7 +1421,6 @@ impl Engine {
             drawn: Vec::new(),
             wanted_generation: 0,
             drawn_generation: 0,
-            shape_rows: ShapeStyleRows::default(),
             draw_set: DrawSetStats::default(),
             shape_upload_bytes: 0,
             ground_bounds: None,
@@ -1683,24 +1648,15 @@ impl Engine {
             self.shape_bake.request(job);
         }
 
-        // Any stack a wanted shape references earns a row: its shapes may
-        // not be built yet, and the row has to be there when they are.
-        let mut used = vec![false; stacks.len()];
-        for shape in shapes {
-            if let Some(slot) = used.get_mut(shape.style as usize) {
-                *slot = true;
-            }
-        }
-        let mut rows = self.style_rows.reconcile(stacks, &used);
-        for (row, texels) in &rows.uploads {
-            self.style_row_texture.upload(&self.queue, *row, texels);
-        }
-        self.shape_rows = ShapeStyleRows {
-            row_of: std::mem::take(&mut rows.row_of),
-            stroke_run: std::mem::take(&mut rows.stroke_run),
-            strokes: std::mem::take(&mut rows.strokes),
-        };
-
+        // Rows bake per frame from these stacks as shapes come on screen;
+        // the push composites their fills once and counts what the caps drop.
+        self.shape_fields.refresh_fills(stacks);
+        let (fills_dropped, strokes_dropped) = style_rows::dropped(stacks);
+        let strokes = shapes
+            .iter()
+            .filter_map(|shape| stacks.get(shape.style as usize))
+            .map(|stack| style_rows::kept_strokes(&stack.strokes).len())
+            .sum();
         self.flip_if_landed();
         self.rebuild_draw_set();
 
@@ -1716,13 +1672,13 @@ impl Engine {
             retained: self.shape_cache.stats(),
             child_blocks: self.draw_set.child_blocks,
             arcs: self.draw_set.arcs,
-            rows_baked: rows.uploads.len(),
-            rows_in_use: rows.rows_in_use,
-            row_bake: rows.bake,
-            unstyled: self.draw_set.unstyled + rows.over_cap,
-            strokes: self.shape_rows.strokes.len(),
-            strokes_dropped: rows.strokes_dropped,
-            fills_dropped: rows.fills_dropped,
+            rows_baked: 0,
+            rows_in_use: self.shape_fields.rows_in_use(),
+            row_bake: Duration::ZERO,
+            unstyled: self.draw_set.unstyled,
+            strokes,
+            strokes_dropped,
+            fills_dropped,
             instances: self.draw_set.instances,
         }
     }
@@ -1774,16 +1730,10 @@ impl Engine {
             let Some(cached) = self.shape_cache.get(&shape.key) else {
                 continue;
             };
-            let Some(row) = self
-                .shape_rows
-                .row_of
-                .get(shape.style as usize)
-                .copied()
-                .flatten()
-            else {
+            if self.last_stacks.get(shape.style as usize).is_none() {
                 unstyled += 1;
                 continue;
-            };
+            }
             let arc_base = arcs.len() as u32;
             arcs.extend_from_slice(&cached.grid.arcs);
             // The strip's own width names the child count directly — the
@@ -1793,19 +1743,19 @@ impl Engine {
             instances.push(shape_pass::ShapeInstance::new(
                 cached,
                 arc_base,
-                row,
-                self.shape_rows.stroke_run[shape.style as usize],
                 shape.opacity,
             ));
             field_shapes.push(shape_field::FieldShape {
                 key: shape.key.clone(),
+                style: shape.style,
+                depth: cached.depth,
                 half: cached.oriented.half,
                 bounds: (cached.bbox_min + reference, cached.bbox_max + reference),
             });
             quad_shapes.push(DrawnShapeQuad {
                 oriented: cached.oriented,
                 depth: cached.depth,
-                stroke_run: self.shape_rows.stroke_run[shape.style as usize],
+                style: shape.style,
             });
         }
         self.draw_set = DrawSetStats {
@@ -1818,13 +1768,7 @@ impl Engine {
         self.shape_quad_shapes = quad_shapes;
         self.shape_fields_stale = true;
         self.shape_pass_set = (!instances.is_empty()).then(|| {
-            shape_pass::upload_set(
-                &self.device,
-                &self.shape_pass_bindings(),
-                instances,
-                arcs,
-                self.shape_rows.strokes.clone(),
-            )
+            shape_pass::upload_set(&self.device, &self.shape_pass_bindings(), instances, arcs)
         });
     }
 
@@ -1840,19 +1784,24 @@ impl Engine {
         }
     }
 
-    /// Brings the field cache in line with the shapes this camera can see: a
-    /// layer for every drawn shape the view reaches, sized from this frame's
-    /// scale, and the freed layers of every shape that left either. Hands the
-    /// pass the records and the build list.
-    fn reconcile_shape_fields(&mut self, camera: &Camera) -> usize {
+    /// Brings layers and rows in line with the shapes this camera can see,
+    /// rebaking every held row when the scales moved, uploads the rows, and
+    /// hands the pass the records and the build list. Returns the build
+    /// count and the row bake time.
+    fn reconcile_shape_fields(&mut self, camera: &Camera) -> (usize, Duration) {
         let view = Some(quad_bounds(&camera.visible_ground_quad()));
-        let outcome = self
-            .shape_fields
-            .reconcile(&self.shape_field_shapes, view, camera.scale());
+        let scales = row_scales(camera, self.shape_cache.reference());
+        let mut outcome =
+            self.shape_fields
+                .reconcile(&self.shape_field_shapes, view, scales, &self.last_stacks);
+        for (first, rows) in style_rows::row_runs(std::mem::take(&mut outcome.row_bakes)) {
+            self.style_row_texture
+                .upload_rows(&self.queue, first, &rows);
+        }
         let jobs = outcome.jobs.len();
         let Some(mut set) = self.shape_pass_set.take() else {
             self.shape_fields_stale = false;
-            return jobs;
+            return (jobs, outcome.row_bake);
         };
         if self.shape_fields_stale || outcome.changed || set.field_jobs != outcome.jobs {
             set.set_fields(
@@ -1864,7 +1813,7 @@ impl Engine {
         }
         self.shape_fields_stale = false;
         self.shape_pass_set = Some(set);
-        jobs
+        (jobs, outcome.row_bake)
     }
 
     /// Places every bake the pool has finished, uploads what they produced,
@@ -2270,14 +2219,15 @@ impl Engine {
 
         self.ground_bounds = Some(quad_bounds(&camera.visible_ground_quad()));
         self.land_shape_bakes();
-        let shape_field_jobs = self.reconcile_shape_fields(camera);
+        let (shape_field_jobs, shape_row_bake) = self.reconcile_shape_fields(camera);
         self.last_frame_timings.shape_quad_px = shape_quad_screen_px(
             &self.shape_quad_shapes,
-            &self.shape_rows.strokes,
+            &self.last_stacks,
             self.shape_cache.reference(),
             camera,
         );
         self.last_frame_timings.shape_field_jobs = shape_field_jobs;
+        self.last_frame_timings.shape_row_bake = shape_row_bake;
         // Shapes keep the caller ticking on the same terms tiles do: there is
         // more of this frame's content still to come.
         if self.shapes_loading() {
@@ -3379,19 +3329,21 @@ mod offscreen_tests {
         assert_eq!(first.shapes, 2);
         assert_eq!(first.arrivals, 2, "both shapes are new");
         assert_eq!(first.instances, 0, "nothing draws until they land");
-        assert_eq!(first.rows_baked, 1, "one stack, one row");
-        assert_eq!(first.rows_in_use, 1);
+        assert_eq!(first.rows_in_use, 0, "rows bake as shapes come on screen");
         engine.settle_shapes(&pool, &camera);
 
         let landed = engine.set_shapes(&[a.clone(), b.clone()], &stacks);
         assert_eq!(landed.arrivals, 0, "nothing was re-traced or re-baked");
         assert_eq!(landed.instances, 2, "both are drawn now");
+        assert_eq!(
+            landed.rows_in_use, 1,
+            "a row for a, on screen; b sits past this camera's view"
+        );
         assert!(landed.upload_bytes > 0 && landed.atlas.regions > 0);
 
         let again = engine.set_shapes(&[a.clone(), b.clone()], &stacks);
         assert_eq!(again.arrivals, 0);
         assert_eq!(again.upload_bytes, 0, "and nothing was re-uploaded");
-        assert_eq!(again.rows_baked, 0, "nor the row rebaked");
         assert_eq!(again.atlas, landed.atlas, "the atlas is holding the same");
 
         let departed = engine.set_shapes(std::slice::from_ref(&a), &stacks);
@@ -3409,8 +3361,13 @@ mod offscreen_tests {
         let cleared = engine.set_shapes(&[], &stacks);
         assert_eq!(cleared.instances, 0);
         assert_eq!(cleared.atlas.regions, 0, "an empty push frees everything");
-        assert_eq!(cleared.rows_in_use, 0, "and every style row with it");
         assert!(engine.shape_pass_set.is_none());
+        engine.settle_shapes(&pool, &camera);
+        assert_eq!(
+            engine.shape_fields.rows_in_use(),
+            0,
+            "and the next frame gives every style row back"
+        );
     }
 
     #[test]
@@ -3860,22 +3817,21 @@ mod offscreen_tests {
     fn field_mirror(
         grid: &shape_bake::BakeGrid,
         oriented: &shape_bake::OrientedBox,
-        record: &shape_field::FieldRecord,
+        frame: &shape_field::FieldFrame,
         depth: f64,
         p: DVec2,
     ) -> f64 {
-        let frame = record.frame();
         // The shader reads the box off the instance, in f32.
         let centre = oriented.centre.as_vec2().as_dvec2();
         let axis = oriented.axis.as_vec2().as_dvec2();
-        let f = shape_field::texel_at(centre, axis, &frame, p) - DVec2::splat(0.5);
+        let f = shape_field::texel_at(centre, axis, frame, p) - DVec2::splat(0.5);
         let base = f.floor();
         let t = f - base;
         let mut value = 0.0;
         for (di, dj) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
             let weight =
                 (di * t.x + (1.0 - di) * (1.0 - t.x)) * (dj * t.y + (1.0 - dj) * (1.0 - t.y));
-            let q = shape_field::texel_centre(centre, axis, &frame, base.x + di, base.y + dj);
+            let q = shape_field::texel_centre(centre, axis, frame, base.x + di, base.y + dj);
             let stored = shape_bake::candidate_distance(grid, q) / depth;
             value += weight * half::f16::from_f32(stored as f32).to_f64();
         }
@@ -3932,15 +3888,15 @@ mod offscreen_tests {
 
                 let grid = cached.grid.clone();
                 let oriented = cached.oriented;
-                let record = engine
+                let frame = engine
                     .shape_fields
-                    .record_of(&shape_cache::ShapeKey::from(&geometry))
+                    .frame_of(&shape_cache::ShapeKey::from(&geometry))
                     .expect("the drawn shape holds a field");
                 // The read's own hard bound, plus how far a bilinear sample
                 // can sit from the nearest field texel centre it was built
                 // from — both in world units, both over this shape's depth.
                 let bound = (shape_bake::BAKE_CANDIDATE_ERROR_BOUND_TEXELS * texel
-                    + 0.5 * 2f64.sqrt() * record.frame().texel)
+                    + 0.5 * 2f64.sqrt() * frame.texel)
                     / depth;
 
                 for (view, label) in [(&camera, "at zoom"), (&magnified, "magnified")] {
@@ -3967,7 +3923,7 @@ mod offscreen_tests {
                             -distance
                         } / depth;
                         error = error.max((pixel[0] as f64 - want).abs());
-                        let cpu = field_mirror(&grid, &oriented, &record, depth, p);
+                        let cpu = field_mirror(&grid, &oriented, &frame, depth, p);
                         drift = drift.max((pixel[0] as f64 - cpu).abs());
                     }
                     assert!(
@@ -3980,7 +3936,7 @@ mod offscreen_tests {
                         drift,
                         checked,
                         bound,
-                        (record.w, record.h),
+                        (frame.w, frame.h),
                     ));
                 }
             }
@@ -4066,12 +4022,10 @@ mod offscreen_tests {
                     ..geometry.clone()
                 };
                 let (pieces, elements) = shape_bake::resolve(&local);
-                let reach = outward_reach(
-                    &engine.shape_rows.strokes,
-                    engine.shape_rows.stroke_run[0],
+                let reach = style_rows::outward_reach(
+                    &demo_stack().strokes,
                     depth,
-                    world_per_px,
-                    crate::camera::world_units_per_metre(world_y_to_lat(reference.y)),
+                    row_scales(&camera, reference),
                 );
 
                 let pixels = engine.read_shape_depth(&camera, READBACK_SIZE);
@@ -4154,14 +4108,10 @@ mod offscreen_tests {
             .shape_cache
             .get(&shape_cache::ShapeKey::from(&geometry))
             .expect("the shape is retained");
-        let world_per_px = 1.0 / camera.scale();
-        let world_per_m = crate::camera::world_units_per_metre(world_y_to_lat(reference.y));
-        let reach = outward_reach(
-            &engine.shape_rows.strokes,
-            engine.shape_rows.stroke_run[0],
+        let reach = style_rows::outward_reach(
+            &demo_stack().strokes,
             cached.depth,
-            world_per_px,
-            world_per_m,
+            row_scales(&camera, reference),
         );
         let width_px = 2.0 * (cached.oriented.half.x + reach) * camera.scale();
         let height_px = 2.0 * (cached.oriented.half.y + reach) * camera.scale();
@@ -4209,7 +4159,7 @@ mod offscreen_tests {
         engine.settle_shapes(&pool, &camera);
 
         let reported = engine.last_frame_timings().shape_field_jobs;
-        let rechecked = engine.reconcile_shape_fields(&camera);
+        let (rechecked, _) = engine.reconcile_shape_fields(&camera);
         assert_eq!(reported, rechecked);
     }
 
